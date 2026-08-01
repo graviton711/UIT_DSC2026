@@ -2,12 +2,6 @@
 
 Ngày rà soát: 01/08/2026.
 
-## Kết luận
-
-Workspace ban đầu chỉ triển khai Task 1 và tạo sai schema submission. Task 2 chưa có
-code. Sau khi rà soát, cả hai task đã có pipeline chạy được từ dữ liệu đầu vào đến ZIP
-hợp lệ trên fixture.
-
 ## Đã hoàn thành — Task 1 LegalIR
 
 - Đọc đúng question mapping của BTC và trường nhãn `answer`.
