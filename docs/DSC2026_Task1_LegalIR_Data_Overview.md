@@ -58,3 +58,19 @@ Mỗi câu hỏi có 01 văn bản đúng duy nhất. Hệ thống cần trả v
 | --- | --- | --- |
 | MRR | Độ đo chính | Đánh giá vị trí của văn bản đúng trong danh sách kết quả. Văn bản đúng càng ở vị trí cao thì điểm càng lớn. |
 | Recall@3 | Độ đo phụ | Đo tỷ lệ câu hỏi mà văn bản đúng xuất hiện trong 03 kết quả đầu tiên. |
+
+## 5. Định dạng nộp bài
+
+`submission.json` phải là JSON Object; mỗi khóa là `question_id` và mỗi value có
+trường `answer` là danh sách `document_id` đã xếp hạng:
+
+```json
+{
+  "q_000001": {
+    "answer": ["doc_123", "doc_456", "doc_789"]
+  }
+}
+```
+
+Mỗi danh sách có ít nhất 3 ID, không trùng và chỉ chứa ID tồn tại trong corpus. Nén
+duy nhất file này ở thư mục gốc của `submission.zip`.

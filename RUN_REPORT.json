@@ -1,0 +1,57 @@
+{
+  "run_date": "2026-08-01",
+  "scope": "UIT DSC 2026 Task 1 LegalIR and Task 2 LegalQA",
+  "official_dataset_present": false,
+  "warmup_audit": {
+    "task1_questions": 500,
+    "task1_label_count_distribution": {
+      "1": 463,
+      "2": 33,
+      "3": 3,
+      "4": 1
+    },
+    "task1_multi_document_questions": 37,
+    "task2_questions": 500,
+    "question_id_overlap": 0
+  },
+  "fixture": {
+    "documents": 5,
+    "task1": {
+      "train_questions": 4,
+      "test_questions": 2,
+      "cross_validation_folds": 4,
+      "mrr": 1.0,
+      "recall_at_3": 1.0,
+      "submission_zip_members": [
+        "submission.json"
+      ]
+    },
+    "task2": {
+      "train_questions": 3,
+      "validation_questions": 2,
+      "test_questions": 2,
+      "local_meteor": 0.8272932069301945,
+      "local_rouge_l": 0.5766550522648084,
+      "submission_zip_members": [
+        "submission.json"
+      ]
+    }
+  },
+  "verification": {
+    "unit_tests_passed": 12,
+    "static_analysis": "passed",
+    "editable_install_and_cli_entrypoints": "passed",
+    "task1_end_to_end": "passed",
+    "task2_end_to_end": "passed"
+  },
+  "missing_official_files": [
+    "data/shared/selected-contexts.zip",
+    "data/task1/train.json",
+    "data/task1/public-official.json",
+    "data/task1/private-official.json",
+    "data/task2/train.json",
+    "data/task2/public-official.json",
+    "data/task2/private-official.json"
+  ],
+  "warning": "Fixture metrics verify execution only and are not competition scores."
+}

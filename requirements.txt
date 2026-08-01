@@ -1,0 +1,3 @@
+# Core pipeline. Install PyTorch separately with the correct CUDA wheel first.
+-e .[ml,dev]
+

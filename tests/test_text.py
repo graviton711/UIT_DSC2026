@@ -1,0 +1,24 @@
+from legalir.models import Document
+from legalir.text import best_passage, extract_references, reference_match_score, split_legal_text
+
+
+def test_legal_references():
+    refs = extract_references("Khoản 2 Điều 5 Nghị định 12/2024/NĐ-CP")
+    assert "12/2024/NĐ-CP" in refs["numbers"]
+    assert refs["articles"] == {"5"}
+    assert refs["clauses"] == {"2"}
+    assert reference_match_score(
+        "Điều 5 Nghị định 12/2024/NĐ-CP", "Nghị định 12/2024/NĐ-CP. Điều 5. Nội dung"
+    ) == 1.0
+
+
+def test_passage_selection():
+    document = Document(
+        "d",
+        "Luật thử nghiệm",
+        "Điều 1. Nội dung khác.\nĐiều 9. Điều kiện hưởng lương hưu của người lao động.",
+    )
+    passages = split_legal_text(document.content)
+    assert len(passages) == 2
+    assert "lương hưu" in best_passage("Điều kiện hưởng lương hưu", document)
+

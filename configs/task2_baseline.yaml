@@ -1,0 +1,30 @@
+seed: 2026
+data:
+  documents: data/shared/selected-contexts.zip
+  train_questions: data/task2/train.json
+  validation_questions: data/task2/warmup.json
+  test_questions: data/task2/public-official.json
+retrieval:
+  word_weight: 0.55
+  char_weight: 0.35
+  reference_weight: 0.10
+  word_ngram_range: [1, 2]
+  char_ngram_range: [3, 5]
+  max_word_features: 250000
+  max_char_features: 350000
+  candidate_k: 250
+  dense:
+    enabled: false
+    weight: 0.0
+reranker:
+  type: none
+generation:
+  type: extractive
+  top_documents: 3
+  max_passage_chars: 4000
+  max_sentences: 8
+  max_answer_chars: 2200
+  include_source_prefix: false
+memory:
+  enabled: true
+  threshold: 0.95

@@ -1,0 +1,10 @@
+{
+  "qa_valid_001": {
+    "question": "Tổ chức vận động nguồn đóng góp tự nguyện có được ép buộc mức đóng góp tối thiểu không?",
+    "answer": "Không được đặt ra mức đóng góp tối thiểu hoặc ép buộc tổ chức, cá nhân đóng góp."
+  },
+  "qa_valid_002": {
+    "question": "Không có giấy chứng sinh thì đăng ký khai sinh bằng giấy tờ gì?",
+    "answer": "Trường hợp không có giấy chứng sinh thì nộp văn bản của người làm chứng xác nhận về việc sinh; nếu không có người làm chứng thì phải có giấy cam đoan về việc sinh."
+  }
+}

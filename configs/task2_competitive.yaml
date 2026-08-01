@@ -1,0 +1,43 @@
+seed: 2026
+data:
+  documents: data/shared/selected-contexts.zip
+  train_questions: data/task2/train.json
+  validation_questions: data/task2/warmup.json
+  test_questions: data/task2/public-official.json
+retrieval:
+  word_weight: 0.38
+  char_weight: 0.22
+  reference_weight: 0.10
+  word_ngram_range: [1, 2]
+  char_ngram_range: [3, 5]
+  max_word_features: 250000
+  max_char_features: 350000
+  candidate_k: 250
+  dense:
+    enabled: true
+    model: Qwen/Qwen3-Embedding-0.6B
+    query_instruction: "Given a Vietnamese legal question, retrieve passages that contain the answer."
+    weight: 0.40
+    batch_size: 8
+    max_length: 1024
+reranker:
+  type: transformer
+  model_path: BAAI/bge-reranker-v2-m3
+  candidate_k: 80
+  batch_size: 4
+  max_length: 1024
+  retrieval_blend: 0.20
+generation:
+  type: transformer
+  architecture: causal
+  model_path: Qwen/Qwen2.5-3B-Instruct
+  chat_template: true
+  top_documents: 4
+  max_passage_chars: 3500
+  max_input_tokens: 6144
+  max_new_tokens: 900
+  do_sample: false
+  repetition_penalty: 1.05
+memory:
+  enabled: true
+  threshold: 0.95

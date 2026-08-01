@@ -1,0 +1,57 @@
+from __future__ import annotations
+
+from copy import deepcopy
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "seed": 2026,
+    "retrieval": {
+        "word_weight": 0.55,
+        "char_weight": 0.35,
+        "reference_weight": 0.10,
+        "word_ngram_range": [1, 2],
+        "char_ngram_range": [3, 5],
+        "max_word_features": 250_000,
+        "max_char_features": 350_000,
+        "candidate_k": 250,
+        "dense": {"enabled": False, "weight": 0.4, "batch_size": 8, "max_length": 1024},
+    },
+    "reranker": {
+        "type": "none",
+        "candidate_k": 80,
+        "batch_size": 4,
+        "max_length": 1024,
+        "retrieval_blend": 0.2,
+    },
+    "output": {"top_k": 0, "minimum_documents": 3},
+}
+
+
+def _deep_update(base: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
+    for key, value in update.items():
+        if isinstance(value, dict) and isinstance(base.get(key), dict):
+            _deep_update(base[key], value)
+        else:
+            base[key] = value
+    return base
+
+
+def load_config(path: str | Path) -> dict[str, Any]:
+    config_path = Path(path).resolve()
+    with config_path.open("r", encoding="utf-8") as handle:
+        user_config = yaml.safe_load(handle) or {}
+    config = _deep_update(deepcopy(DEFAULT_CONFIG), user_config)
+    config["_config_path"] = str(config_path)
+    config["_project_root"] = str(config_path.parent.parent)
+    return config
+
+
+def project_path(config: dict[str, Any], value: str | Path) -> Path:
+    path = Path(value)
+    if path.is_absolute():
+        return path
+    return Path(config["_project_root"]) / path
+

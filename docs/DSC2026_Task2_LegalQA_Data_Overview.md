@@ -68,3 +68,18 @@ Quy tắc xếp hạng: METEOR là độ đo chính để xếp hạng các đ�
 | --- | --- | --- |
 | METEOR | Độ đo chính | Đánh giá mức độ tương đồng giữa câu trả lời dự đoán và câu trả lời tham chiếu dựa trên mức độ khớp token, kết hợp precision, recall và mức độ liên tục/thứ tự của các token khớp. |
 | ROUGE-L | Độ đo phụ | Đánh giá mức độ tương đồng dựa trên Longest Common Subsequence (LCS), phản ánh mức độ nội dung và thứ tự thông tin được bảo toàn. |
+
+## 5. Định dạng nộp bài
+
+`submission.json` phải là JSON Object; mỗi khóa là `question_id` và mỗi value có
+trường `answer` là đúng một chuỗi tiếng Việt:
+
+```json
+{
+  "147194": {
+    "answer": "Câu trả lời bằng văn xuôi tiếng Việt..."
+  }
+}
+```
+
+Không được thiếu câu hỏi. Nén duy nhất file này ở thư mục gốc của `submission.zip`.

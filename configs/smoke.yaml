@@ -1,0 +1,28 @@
+seed: 2026
+data:
+  documents: data/sample/documents.json
+  train_questions: data/sample/task1_train.json
+  test_questions: data/sample/task1_test.json
+retrieval:
+  word_weight: 0.55
+  char_weight: 0.35
+  reference_weight: 0.10
+  word_ngram_range: [1, 2]
+  char_ngram_range: [3, 5]
+  max_word_features: 80000
+  max_char_features: 120000
+  candidate_k: 50
+  dense:
+    enabled: false
+    model: intfloat/multilingual-e5-base
+    weight: 0.40
+    batch_size: 16
+    max_length: 512
+reranker:
+  type: feature
+  model_path: artifacts/feature_reranker.joblib
+  candidate_k: 20
+  retrieval_blend: 0.25
+output:
+  top_k: 0
+  minimum_documents: 3
