@@ -1,10 +1,7 @@
-from legalir.metrics import evaluate_rankings, reciprocal_rank
+import pytest
+
+from legalir.metrics import evaluate_rankings
 from legalir.models import Question, RankedDocument
-
-
-def test_reciprocal_rank():
-    assert reciprocal_rank(["doc_a", "doc_b", "doc_c"], "doc_b") == 0.5
-    assert reciprocal_rank(["doc_a"], "doc_x") == 0.0
 
 
 def test_official_metrics():
@@ -19,13 +16,29 @@ def test_official_metrics():
         ],
     }
     metrics = evaluate_rankings(questions, rankings)
-    assert metrics["mrr"] == 0.375
-    assert metrics["recall_at_3"] == 0.5
+    assert metrics["recall"] == 1.0
+    assert metrics["precision"] == 0.375
 
 
 def test_multiple_warmup_labels_are_supported():
     question = Question("q", "x", positive_document_ids=("doc_b", "doc_c"))
     rankings = {"q": [RankedDocument("doc_a", 1), RankedDocument("doc_c", 0.5)]}
     metrics = evaluate_rankings([question], rankings)
-    assert metrics["mrr"] == 0.5
-    assert metrics["recall_at_3"] == 0.5
+    assert metrics["recall"] == 0.5
+    assert metrics["precision"] == 0.5
+
+
+def test_metrics_only_consider_top_five():
+    question = Question("q", "x", "doc_correct")
+    rankings = {
+        "q": [
+            RankedDocument(f"doc_{index}", 10 - index)
+            for index in range(1, 6)
+        ]
+        + [RankedDocument("doc_correct", 0.1)]
+    }
+    metrics = evaluate_rankings([question], rankings, top_k=5)
+    assert metrics["recall"] == 0.0
+    assert metrics["precision"] == 0.0
+    with pytest.raises(ValueError, match="1 đến 5"):
+        evaluate_rankings([question], rankings, top_k=6)

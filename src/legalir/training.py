@@ -155,9 +155,33 @@ def cross_validate_feature_reranker(
         pipeline = LegalIRPipeline(fold_config, documents)
         rankings = pipeline.predict(validation_questions)
         all_rankings.update(rankings)
-        fold_metrics.append(evaluate_rankings(validation_questions, rankings))
-    aggregate = evaluate_rankings(questions, all_rankings)
-    return {"folds": n_splits, "aggregate": aggregate, "per_fold": fold_metrics}
+        fold_metrics.append(
+            evaluate_rankings(
+                validation_questions,
+                rankings,
+                top_k=int(config["output"].get("top_k", 5)),
+            )
+        )
+    by_top_k = {
+        str(top_k): evaluate_rankings(questions, all_rankings, top_k=top_k)
+        for top_k in (3, 4, 5)
+    }
+    configured_top_k = int(config["output"].get("top_k", 5))
+    recommended_top_k = max(
+        (3, 4, 5),
+        key=lambda top_k: (
+            by_top_k[str(top_k)]["recall"],
+            by_top_k[str(top_k)]["precision"],
+            -top_k,
+        ),
+    )
+    return {
+        "folds": n_splits,
+        "aggregate": by_top_k[str(configured_top_k)],
+        "by_top_k": by_top_k,
+        "recommended_top_k": recommended_top_k,
+        "per_fold": fold_metrics,
+    }
 
 
 def train_transformer_reranker(

@@ -35,6 +35,8 @@ def test_load_and_submission(tmp_path):
         ]
     }
     payload = rankings_to_submission(questions, rankings)
+    with pytest.raises(ValueError, match="từ 3 đến tối đa 5"):
+        rankings_to_submission(questions, rankings, top_k=6)
     json_path = tmp_path / "submission.json"
     zip_path = tmp_path / "submission.zip"
     create_submission_files(payload, json_path, zip_path)
@@ -61,6 +63,16 @@ def test_duplicate_question_key_rejected(tmp_path):
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="Trùng khóa JSON"):
+        validate_submission(path)
+
+
+def test_more_than_five_documents_rejected(tmp_path):
+    path = tmp_path / "too-many.json"
+    path.write_text(
+        json.dumps({"q1": {"answer": [f"d{index}" for index in range(6)]}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="vượt giới hạn tối đa 5"):
         validate_submission(path)
 
 

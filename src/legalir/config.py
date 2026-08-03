@@ -26,7 +26,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "max_length": 1024,
         "retrieval_blend": 0.2,
     },
-    "output": {"top_k": 0, "minimum_documents": 3},
+    "output": {"top_k": 5, "minimum_documents": 3, "maximum_documents": 5},
 }
 
 
@@ -54,4 +54,3 @@ def project_path(config: dict[str, Any], value: str | Path) -> Path:
     if path.is_absolute():
         return path
     return Path(config["_project_root"]) / path
-

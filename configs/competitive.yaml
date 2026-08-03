@@ -27,6 +27,7 @@ reranker:
   max_length: 1024
   retrieval_blend: 0.20
 output:
-  # 0 means return the complete ranked corpus, as recommended by the organizer.
-  top_k: 0
+  # BTC chấm 0 nếu bất kỳ câu hỏi nào trả hơn 5 document_id.
+  top_k: 5
   minimum_documents: 3
+  maximum_documents: 5

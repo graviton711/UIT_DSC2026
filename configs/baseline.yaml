@@ -21,5 +21,6 @@ reranker:
   candidate_k: 100
   retrieval_blend: 0.25
 output:
-  top_k: 0
+  top_k: 5
   minimum_documents: 3
+  maximum_documents: 5

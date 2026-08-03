@@ -17,7 +17,7 @@ class EvidenceRetriever:
             "_project_root": config["_project_root"],
             "retrieval": config["retrieval"],
             "reranker": config.get("reranker", {"type": "none"}),
-            "output": {"top_k": 0, "minimum_documents": 3},
+            "output": {"top_k": 5, "minimum_documents": 3, "maximum_documents": 5},
         }
         self.documents = documents
         self.by_id = {document.document_id: document for document in documents}

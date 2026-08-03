@@ -27,5 +27,6 @@ reranker:
   max_length: 1024
   retrieval_blend: 0.20
 output:
-  top_k: 0
+  top_k: 5
   minimum_documents: 3
+  maximum_documents: 5

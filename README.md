@@ -2,7 +2,8 @@
 
 Workspace này chứa **hai pipeline độc lập** dùng chung kho khoảng 8.500 văn bản pháp luật:
 
-- **Task 1 — LegalIR:** xếp hạng `document_id`; chấm bằng MRR và Recall@3.
+- **Task 1 — LegalIR:** truy xuất tối đa 5 `document_id`; chấm Recall (chính),
+  Precision (phụ để phân hạng khi Recall bằng nhau).
 - **Task 2 — LegalQA:** sinh câu trả lời tiếng Việt; chấm bằng METEOR và ROUGE-L.
 
 ## Trạng thái
@@ -83,6 +84,11 @@ legalir inspect --config configs/baseline.yaml
 legalir train-feature --config configs/baseline.yaml
 legalir evaluate --config configs/baseline.yaml
 
+# So sánh trade-off Recall/Precision ở số answer hợp lệ 3, 4 và 5
+legalir evaluate --config configs/baseline.yaml --top-k 3
+legalir evaluate --config configs/baseline.yaml --top-k 4
+legalir evaluate --config configs/baseline.yaml --top-k 5
+
 # Tạo và kiểm tra bài nộp
 legalir predict --config configs/baseline.yaml
 legalir validate --config configs/baseline.yaml `
@@ -102,8 +108,21 @@ Schema Task 1:
 }
 ```
 
-Validator bắt buộc JSON Object, đủ question ID, ít nhất 3 document ID hợp lệ, không
-trùng trong một câu và ZIP chỉ chứa `submission.json` ở thư mục gốc.
+Validator bắt buộc JSON Object, đủ question ID, từ 3 đến tối đa 5 document ID hợp lệ,
+không trùng trong một câu và ZIP chỉ chứa `submission.json` ở thư mục gốc. Nếu bất kỳ
+câu nào có hơn 5 answer, BTC sẽ chấm toàn submission bằng 0 cho cả Recall và Precision.
+
+Task 1 hiện đánh giá mỗi câu theo tập kết quả dự đoán:
+
+```text
+Recall    = số văn bản đúng được tìm thấy / tổng số văn bản đúng
+Precision = số văn bản đúng được tìm thấy / số văn bản đã trả về
+```
+
+Vì Recall là metric chính, các cấu hình dữ liệu thật mặc định trả 5 candidate tốt nhất
+để tăng cơ hội bao phủ; không được trả toàn bộ corpus. Khi chọn `top_k`, so sánh
+validation theo thứ tự ưu tiên: Recall cao nhất trước, nếu Recall bằng nhau mới chọn
+Precision cao hơn. `smoke.yaml` dùng Top-3 vì fixture có Recall hòa ở K=3/4/5.
 
 ## Task 2 — LegalQA
 
@@ -146,9 +165,8 @@ thống BTC quyết định vì BTC chưa công bố tokenizer/cấu hình METEO
 
 ## Lưu ý dữ liệu warm-up
 
-- `data/task1/warmup.json`: 500 câu, 37 câu có từ 2 đến 4 document ID dù mô tả vòng
-  chấm hiện tại nói mỗi câu có một văn bản đúng. Loader và metric local giữ toàn bộ nhãn;
-  submission test vẫn tuân thủ schema hiện hành.
+- `data/task1/warmup.json`: 500 câu, 37 câu có từ 2 đến 4 document ID. Loader và metric
+  Recall/Precision local giữ toàn bộ tập nhãn đúng.
 - `data/task2/warmup.json`: 500 câu, tất cả `answer` đều là chuỗi.
 - Hai tập question ID không trùng nhau.
 

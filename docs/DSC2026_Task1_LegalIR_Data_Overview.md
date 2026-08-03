@@ -52,12 +52,28 @@
 
 ## 4. Đánh giá tác vụ
 
-Mỗi câu hỏi có 01 văn bản đúng duy nhất. Hệ thống cần trả về danh sách các `document_id` theo thứ tự giảm dần về mức độ liên quan. Điểm xếp hạng sử dụng MRR làm độ đo chính và Recall@3 làm độ đo phụ.
+> **Cập nhật theo thông báo BTC ngày 03/08/2026:** thông tin MRR/Recall@3 trước đó đã
+> được thay thế. Recall là độ đo chính; Precision là độ đo phụ để phân hạng khi Recall
+> bằng nhau.
+
+Với mỗi câu hỏi, gọi `Relevant` là tập `document_id` đúng và `Predicted` là tập ID hệ
+thống trả về:
+
+```text
+Recall    = |Relevant ∩ Predicted| / |Relevant|
+Precision = |Relevant ∩ Predicted| / |Predicted|
+```
+
+Điểm cuối cùng là trung bình Recall và Precision trên toàn bộ câu hỏi. Nếu hệ thống
+không trả văn bản nào, Precision của câu đó bằng 0.
 
 | Độ đo | Vai trò | Mô tả |
 | --- | --- | --- |
-| MRR | Độ đo chính | Đánh giá vị trí của văn bản đúng trong danh sách kết quả. Văn bản đúng càng ở vị trí cao thì điểm càng lớn. |
-| Recall@3 | Độ đo phụ | Đo tỷ lệ câu hỏi mà văn bản đúng xuất hiện trong 03 kết quả đầu tiên. |
+| Recall | Độ đo chính | Đo tỷ lệ văn bản đúng được hệ thống truy xuất. Recall càng cao càng tốt. |
+| Precision | Độ đo phụ | Đo tỷ lệ văn bản hệ thống trả về là đúng; dùng để phân hạng khi Recall bằng nhau. |
+
+Ràng buộc bắt buộc: nếu bất kỳ câu hỏi nào có hơn 5 `document_id` trong `answer`, toàn
+bộ submission nhận Recall = 0 và Precision = 0.
 
 ## 5. Định dạng nộp bài
 
@@ -72,5 +88,5 @@ trường `answer` là danh sách `document_id` đã xếp hạng:
 }
 ```
 
-Mỗi danh sách có ít nhất 3 ID, không trùng và chỉ chứa ID tồn tại trong corpus. Nén
-duy nhất file này ở thư mục gốc của `submission.zip`.
+Mỗi danh sách có từ 3 đến tối đa 5 ID, không trùng và chỉ chứa ID tồn tại trong corpus.
+Nén duy nhất file này ở thư mục gốc của `submission.zip`.

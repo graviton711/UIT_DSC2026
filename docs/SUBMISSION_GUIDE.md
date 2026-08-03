@@ -18,9 +18,13 @@ Checklist:
 - Root là JSON Object, không phải array.
 - Mỗi `question_id` xuất hiện đúng một lần và không thiếu câu.
 - Mỗi value có đúng trường `answer` dạng `array[string]`.
-- Có ít nhất 3 `document_id`, không trùng và đều tồn tại trong corpus.
-- Thứ tự là thứ hạng giảm dần; phần tử đầu quan trọng nhất đối với MRR.
-- Nên trả toàn bộ corpus đã xếp hạng nếu tài nguyên cho phép.
+- Có từ 3 đến tối đa 5 `document_id`, không trùng và đều tồn tại trong corpus.
+- **Không được trả hơn 5 ID ở bất kỳ câu nào**; nếu vi phạm, BTC chấm toàn bộ
+  submission bằng 0 cho cả Recall và Precision.
+- Recall là metric chính. Nếu các đội có Recall bằng nhau, Precision được dùng để phân
+  hạng.
+- Công thức BTC xem `answer` như tập `Predicted`; vẫn nên giữ thứ tự giảm dần theo độ
+  liên quan để kết quả ổn định, nhưng không được trả toàn bộ corpus.
 
 ## Task 2 — LegalQA
 

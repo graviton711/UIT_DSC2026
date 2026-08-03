@@ -25,13 +25,13 @@ def loads_json_strict(text: str) -> Any:
 def rankings_to_submission(
     questions: list[Question],
     rankings: dict[str, list[RankedDocument]],
-    top_k: int = 0,
+    top_k: int = 5,
 ) -> dict[str, dict[str, list[str]]]:
+    if not 3 <= top_k <= 5:
+        raise ValueError("Mỗi câu LegalIR phải trả từ 3 đến tối đa 5 document_id")
     payload: dict[str, dict[str, list[str]]] = {}
     for question in questions:
-        rows = rankings[question.question_id]
-        if top_k > 0:
-            rows = rows[:top_k]
+        rows = rankings[question.question_id][:top_k]
         payload[question.question_id] = {"answer": [row.document_id for row in rows]}
     return payload
 
@@ -52,7 +52,10 @@ def validate_submission(
     expected_question_ids: set[str] | None = None,
     valid_document_ids: set[str] | None = None,
     minimum_documents: int = 3,
+    maximum_documents: int = 5,
 ) -> dict[str, int]:
+    if minimum_documents < 0 or maximum_documents < minimum_documents:
+        raise ValueError("Giới hạn số document trong submission không hợp lệ")
     path = Path(submission_path)
     zip_members: list[str] | None = None
     if path.suffix.lower() == ".zip":
@@ -83,6 +86,11 @@ def validate_submission(
         seen_questions.add(question_id)
         if not isinstance(documents, list) or len(documents) < minimum_documents:
             raise ValueError(f"Question {question_id} có ít hơn {minimum_documents} document")
+        if len(documents) > maximum_documents:
+            raise ValueError(
+                f"Question {question_id} có {len(documents)} document, vượt giới hạn "
+                f"tối đa {maximum_documents}; submission sẽ bị BTC chấm 0"
+            )
         if not all(isinstance(document_id, str) for document_id in documents):
             raise ValueError(f"documents của {question_id} phải là array[string]")
         if len(documents) != len(set(documents)):
@@ -99,5 +107,6 @@ def validate_submission(
     return {
         "questions": len(payload),
         "minimum_documents": min(answer_lengths, default=0),
+        "maximum_documents": max(answer_lengths, default=0),
         "zip_members": len(zip_members or []),
     }

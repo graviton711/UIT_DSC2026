@@ -1,7 +1,14 @@
 {
-  "run_date": "2026-08-01",
+  "run_date": "2026-08-03",
   "scope": "UIT DSC 2026 Task 1 LegalIR and Task 2 LegalQA",
   "official_dataset_present": false,
+  "legalir_submission_rule": {
+    "primary_metric": "recall",
+    "tie_break_metric": "precision",
+    "minimum_answers_per_question": 3,
+    "maximum_answers_per_question": 5,
+    "more_than_five_penalty": "entire submission receives recall=0 and precision=0"
+  },
   "warmup_audit": {
     "task1_questions": 500,
     "task1_label_count_distribution": {
@@ -20,8 +27,10 @@
       "train_questions": 4,
       "test_questions": 2,
       "cross_validation_folds": 4,
-      "mrr": 1.0,
-      "recall_at_3": 1.0,
+      "recall": 1.0,
+      "precision": 0.3333333333333333,
+      "answers_per_question": 3,
+      "recommended_top_k": 3,
       "submission_zip_members": [
         "submission.json"
       ]
@@ -38,7 +47,7 @@
     }
   },
   "verification": {
-    "unit_tests_passed": 12,
+    "unit_tests_passed": 13,
     "static_analysis": "passed",
     "editable_install_and_cli_entrypoints": "passed",
     "task1_end_to_end": "passed",

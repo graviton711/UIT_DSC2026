@@ -88,7 +88,11 @@ def command_evaluate(args) -> None:
     config = load_config(args.config)
     documents, questions = _load_from_config(config, "train_questions", True)
     pipeline = LegalIRPipeline(config, documents)
-    metrics = evaluate_rankings(questions, pipeline.predict(questions))
+    metrics = evaluate_rankings(
+        questions,
+        pipeline.predict(questions),
+        top_k=args.top_k or int(config["output"].get("top_k", 5)),
+    )
     print(json.dumps(metrics, ensure_ascii=False, indent=2))
 
 
@@ -111,7 +115,7 @@ def command_predict(args) -> None:
     documents, questions = _load_from_config(config, "test_questions", False)
     pipeline = LegalIRPipeline(config, documents)
     rankings = pipeline.predict(questions)
-    top_k = int(config["output"].get("top_k", 0))
+    top_k = int(config["output"].get("top_k", 5))
     payload = rankings_to_submission(questions, rankings, top_k=top_k)
     json_path = project_path(config, args.json_output)
     zip_path = project_path(config, args.zip_output)
@@ -121,6 +125,7 @@ def command_predict(args) -> None:
         expected_question_ids={question.question_id for question in questions},
         valid_document_ids={document.document_id for document in documents},
         minimum_documents=int(config["output"].get("minimum_documents", 3)),
+        maximum_documents=int(config["output"].get("maximum_documents", 5)),
     )
     print(json.dumps({"json": str(json_path), "zip": str(zip_path), **result}, ensure_ascii=False, indent=2))
 
@@ -133,6 +138,7 @@ def command_validate(args) -> None:
         expected_question_ids={question.question_id for question in questions},
         valid_document_ids={document.document_id for document in documents},
         minimum_documents=int(config["output"].get("minimum_documents", 3)),
+        maximum_documents=int(config["output"].get("maximum_documents", 5)),
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
@@ -168,8 +174,16 @@ def build_parser() -> argparse.ArgumentParser:
     transformer_parser.add_argument("--gradient-accumulation", type=int, default=16)
     transformer_parser.set_defaults(func=command_train_transformer)
 
-    evaluate_parser = subparsers.add_parser("evaluate", help="Tính MRR và Recall")
+    evaluate_parser = subparsers.add_parser(
+        "evaluate", help="Tính Recall (chính) và Precision (phụ) với 3-5 answer"
+    )
     evaluate_parser.add_argument("--config", required=True)
+    evaluate_parser.add_argument(
+        "--top-k",
+        type=int,
+        choices=(3, 4, 5),
+        help="Thử số answer mỗi câu; mặc định lấy output.top_k trong YAML",
+    )
     evaluate_parser.set_defaults(func=command_evaluate)
 
     cv_parser = subparsers.add_parser(

@@ -1,6 +1,6 @@
 # Trạng thái bàn giao
 
-Ngày rà soát: 01/08/2026.
+Ngày rà soát: 03/08/2026.
 
 ## Đã hoàn thành — Task 1 LegalIR
 
@@ -12,10 +12,12 @@ Ngày rà soát: 01/08/2026.
 - Chọn passage cho văn bản dài, hard-negative mining, feature reranker, transformer
   reranker và LoRA.
 - Hỗ trợ toàn bộ nhãn ở 37 dòng warm-up có nhiều document ID.
-- MRR, Recall@3, Recall@10, GroupKFold theo tập document đúng.
+- Recall (độ đo chính), Precision (độ đo phụ) và GroupKFold theo tập document đúng.
+- Cross-validation báo đồng thời K=3/4/5 và đề xuất K theo thứ tự Recall trước,
+  Precision sau.
 - Submission đúng schema `question_id -> {"answer": [document_id, ...]}`.
-- Validator kiểm tra đủ ID, tối thiểu 3 văn bản, ID tồn tại, không trùng, UTF-8 và cấu
-  trúc ZIP.
+- Validator kiểm tra đủ ID, từ 3 đến tối đa 5 văn bản, ID tồn tại, không trùng, UTF-8
+  và cấu trúc ZIP. Cấu hình/predict bị chặn nếu cố trả hơn 5 văn bản.
 
 ## Đã hoàn thành — Task 2 LegalQA
 
@@ -40,7 +42,7 @@ Ngày rà soát: 01/08/2026.
 
 - Chưa index/train trên khoảng 8.500 văn bản vì `selected-contexts.zip` chưa có.
 - Chưa có `train.json`, `public-official.json`, `private-official.json` cho từng task.
-- Chưa thể báo MRR/Recall@3 hoặc METEOR/ROUGE-L chính thức.
+- Chưa thể báo Recall/Precision hoặc METEOR/ROUGE-L chính thức.
 - Chưa thể chọn trọng số, checkpoint và ngưỡng cuối cùng bằng validation thật.
 
 Các điểm trên fixture chỉ chứng minh pipeline thực thi đúng, không phải điểm cuộc thi.
