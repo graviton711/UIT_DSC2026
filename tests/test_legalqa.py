@@ -3,11 +3,13 @@ import zipfile
 
 import pytest
 
-from legalqa.io import load_qa_examples
-from legalqa.metrics import evaluate_answers, meteor_score, rouge_l_score
-from legalqa.submission import (
+from legal.qa import (
     answers_to_submission,
     create_submission_files,
+    evaluate_answers,
+    load_qa_examples,
+    meteor_score,
+    rouge_l_score,
     validate_submission,
 )
 

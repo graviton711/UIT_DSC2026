@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "uit-legal-2026"
-version = "0.3.0"
+version = "0.4.0"
 description = "LegalIR and LegalQA pipelines for UIT Data Science Challenge 2026"
 readme = "README.md"
 requires-python = ">=3.10,<3.13"
@@ -24,13 +24,25 @@ ml = [
   "faiss-cpu>=1.9",
   "peft>=0.14",
   "sentence-transformers>=4.0",
+  "torch==2.11.0+cu128",
   "transformers>=4.51",
 ]
 dev = ["pytest>=8.3", "ruff>=0.9"]
 
 [project.scripts]
-legalir = "legalir.cli:main"
-legalqa = "legalqa.cli:main"
+legalir = "legal.ir.cli:main"
+legalqa = "legal.qa.cli:main"
+
+[tool.uv]
+cache-dir = ".uv-cache"
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
 
 [tool.setuptools]
 package-dir = {"" = "src"}

@@ -3,9 +3,8 @@ import zipfile
 
 import pytest
 
-from legalir.io import load_documents, load_questions
-from legalir.models import RankedDocument
-from legalir.submission import create_submission_files, rankings_to_submission, validate_submission
+from legal.core import RankedDocument, load_documents, load_questions
+from legal.ir import create_submission_files, rankings_to_submission, validate_submission
 
 
 def test_load_and_submission(tmp_path):
@@ -76,7 +75,7 @@ def test_more_than_five_documents_rejected(tmp_path):
         validate_submission(path)
 
 
-def test_load_selected_contexts_zip_and_warmup_mapping(tmp_path):
+def test_load_documents_zip_and_questions_mapping(tmp_path):
     context_zip = tmp_path / "selected-contexts.zip"
     with zipfile.ZipFile(context_zip, "w") as archive:
         for index in range(1, 4):
@@ -95,7 +94,7 @@ def test_load_selected_contexts_zip_and_warmup_mapping(tmp_path):
     assert [document.document_id for document in documents] == ["1", "2", "3"]
     assert documents[0].content == "Điều 1. Nội dung 1"
 
-    questions_path = tmp_path / "warmup.json"
+    questions_path = tmp_path / "questions.json"
     questions_path.write_text(
         json.dumps(
             {"q1": {"question": "Nội dung nào?", "answer": ["1", "2"]}},

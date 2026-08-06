@@ -44,4 +44,4 @@ Checklist:
 - Giữ nguyên dấu tiếng Việt, căn cứ, số điều/khoản, ngày tháng và điều kiện quan trọng.
 
 Không dùng chung một `submission.zip` cho hai task. Hai output mặc định nằm ở
-`submissions/task1/` và `submissions/task2/`.
+`submissions/ir/` và `submissions/qa/`.

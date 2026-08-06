@@ -1,5 +1,10 @@
-from legalir.models import Document
-from legalir.text import best_passage, extract_references, reference_match_score, split_legal_text
+from legal.core import (
+    Document,
+    best_passage,
+    extract_references,
+    reference_match_score,
+    split_legal_text,
+)
 
 
 def test_legal_references():

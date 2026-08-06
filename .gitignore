@@ -29,14 +29,27 @@ logs/
 tmp/
 *.log
 
+# Local caches (kept inside the project)
+.cache/
+.uv-cache/
+
 # Organizer datasets (large / released separately)
-data/shared/selected-contexts.zip
-data/task1/train.json
-data/task1/public-official.json
-data/task1/private-official.json
-data/task2/train.json
-data/task2/public-official.json
-data/task2/private-official.json
+data/legalir/train.json
+data/legalir/public_test/
+data/legalir/private-official.json
+data/legalir/selected_contexts/
+data/legalqa/train.json
+data/legalqa/public_test/
+data/legalqa/private-official.json
+data/legalqa/selected_contexts/
+
+# Track only data/README.md and sample fixtures; ignore all organizer data
+data/*
+!data/README.md
+!data/sample/
+
+# AI agent instructions
+AGENTS.md
 
 # Editors and operating systems
 .vscode/

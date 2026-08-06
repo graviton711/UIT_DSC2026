@@ -3,60 +3,59 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections import Counter
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-from legalir.io import load_documents, load_questions
-from legalir.submission import validate_submission as validate_ir_submission
-from legalqa.io import load_qa_examples
-from legalqa.submission import validate_submission as validate_qa_submission
+from legal.core import load_documents, load_questions
+from legal.ir import validate_submission as validate_ir_submission
+from legal.qa import (
+    load_qa_examples,
+)
+from legal.qa import (
+    validate_submission as validate_qa_submission,
+)
+
+OFFICIAL_PATHS = [
+    "data/legalir/train.json",
+    "data/legalir/public_test/public-official.json",
+    "data/legalir/selected_contexts",
+    "data/legalqa/train.json",
+    "data/legalqa/public_test/public-official.json",
+    "data/legalqa/selected_contexts",
+]
 
 
 def _official_files() -> dict[str, bool]:
-    paths = [
-        "data/shared/selected-contexts.zip",
-        "data/task1/train.json",
-        "data/task1/public-official.json",
-        "data/task1/private-official.json",
-        "data/task2/train.json",
-        "data/task2/public-official.json",
-        "data/task2/private-official.json",
+    return {path: (PROJECT_ROOT / path).exists() for path in OFFICIAL_PATHS}
+
+
+def _corpus_summary(path: Path) -> dict | None:
+    if not path.exists():
+        return None
+    json_files = [
+        item for item in path.rglob("*") if item.suffix.lower() in {".json", ".jsonl", ".ndjson"}
     ]
-    return {path: (PROJECT_ROOT / path).exists() for path in paths}
+    return {
+        "files": len(json_files),
+        "total_bytes": sum(item.stat().st_size for item in json_files),
+        "sample_file": json_files[0].name if json_files else None,
+    }
 
 
 def build_report() -> dict:
-    task1 = load_questions(PROJECT_ROOT / "data/task1/warmup.json", require_labels=True)
-    task2 = load_qa_examples(PROJECT_ROOT / "data/task2/warmup.json", require_answers=True)
-    label_counts = Counter(len(question.positive_document_ids) for question in task1)
-    report: dict = {
-        "warmup": {
-            "task1_questions": len(task1),
-            "task1_label_count_distribution": dict(sorted(label_counts.items())),
-            "task1_multi_document_questions": sum(
-                count for labels, count in label_counts.items() if labels > 1
-            ),
-            "task2_questions": len(task2),
-            "question_id_overlap": len(
-                {question.question_id for question in task1}
-                & {example.question_id for example in task2}
-            ),
-        },
-        "official_files": _official_files(),
-        "sample": {},
-    }
-    shared_contexts = PROJECT_ROOT / "data/shared/selected-contexts.zip"
-    if shared_contexts.exists():
-        report["official_corpus_documents"] = len(load_documents(shared_contexts))
+    report: dict = {"official_files": _official_files(), "sample": {}}
+
+    for task in ("legalir", "legalqa"):
+        corpus = PROJECT_ROOT / f"data/{task}/selected_contexts"
+        report[f"{task}_corpus"] = _corpus_summary(corpus)
 
     sample_documents = load_documents(PROJECT_ROOT / "data/sample/documents.json")
     sample_ir_questions = load_questions(PROJECT_ROOT / "data/sample/task1_test.json")
     sample_qa_questions = load_qa_examples(PROJECT_ROOT / "data/sample/task2_test.json")
-    ir_submission = PROJECT_ROOT / "submissions/task1/submission.zip"
-    qa_submission = PROJECT_ROOT / "submissions/task2/submission.zip"
+    ir_submission = PROJECT_ROOT / "submissions/ir/submission.zip"
+    qa_submission = PROJECT_ROOT / "submissions/qa/submission.zip"
     report["sample"] = {
         "documents": len(sample_documents),
         "task1_test_questions": len(sample_ir_questions),
