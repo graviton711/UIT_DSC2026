@@ -8,8 +8,12 @@ retrieval:
   word_weight: 0.55
   char_weight: 0.35
   reference_weight: 0.10
+  metadata_weight: 0.10
   word_ngram_range: [1, 2]
   char_ngram_range: [3, 5]
+  chunking:
+    max_chars: 3500
+    overlap_chars: 250
   max_word_features: 80000
   max_char_features: 120000
   candidate_k: 20

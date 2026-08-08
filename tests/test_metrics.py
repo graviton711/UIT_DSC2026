@@ -1,7 +1,7 @@
 import pytest
 
-from legal.core import Question, RankedDocument
-from legal.ir import evaluate_rankings
+from legal.retrieval import evaluate_rankings
+from legal.utils.models import Question, RankedDocument
 
 
 def test_official_metrics():

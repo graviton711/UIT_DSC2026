@@ -3,13 +3,15 @@ import zipfile
 
 import pytest
 
-from legal.qa import (
-    answers_to_submission,
-    create_submission_files,
+from legal.generation.pipeline import (
     evaluate_answers,
     load_qa_examples,
     meteor_score,
     rouge_l_score,
+)
+from legal.generation.submission import (
+    answers_to_submission,
+    create_submission_files,
     validate_submission,
 )
 

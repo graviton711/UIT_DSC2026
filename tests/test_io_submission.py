@@ -3,8 +3,13 @@ import zipfile
 
 import pytest
 
-from legal.core import RankedDocument, load_documents, load_questions
-from legal.ir import create_submission_files, rankings_to_submission, validate_submission
+from legal.retrieval import (
+    create_submission_files,
+    rankings_to_submission,
+    validate_submission,
+)
+from legal.utils.data import load_documents, load_questions
+from legal.utils.models import RankedDocument
 
 
 def test_load_and_submission(tmp_path):

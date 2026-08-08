@@ -1,8 +1,0 @@
-{
-  "qa_test_001": {
-    "answer": "Trách nhiệm của đơn vị vận hành hệ thống quản lý, giám sát thu phí đường bộ.\nĐơn vị vận hành phải bảo đảm hệ thống hoạt động liên tục, an toàn; bảo mật dữ liệu; giám sát, lưu trữ và cung cấp số liệu thu phí; kịp thời phát hiện, cảnh báo và phối hợp xử lý sự cố theo quy định."
-  },
-  "qa_test_002": {
-    "answer": "Quyền của chủ thể dữ liệu.\nChủ thể dữ liệu có quyền được biết về hoạt động xử lý dữ liệu cá nhân của mình; quyền đồng ý hoặc không đồng ý; quyền truy cập, chỉnh sửa, rút lại sự đồng ý, xóa dữ liệu và yêu cầu hạn chế xử lý dữ liệu theo quy định của pháp luật."
-  }
-}

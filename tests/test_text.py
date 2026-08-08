@@ -1,10 +1,7 @@
-from legal.core import (
-    Document,
-    best_passage,
-    extract_references,
-    reference_match_score,
-    split_legal_text,
-)
+from legal.chunking.chunking import split_legal_text
+from legal.chunking.passage import best_passage
+from legal.utils.models import Document
+from legal.utils.text import extract_references, reference_match_score
 
 
 def test_legal_references():

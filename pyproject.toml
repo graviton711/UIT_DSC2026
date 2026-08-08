@@ -7,8 +7,9 @@ name = "uit-legal-2026"
 version = "0.4.0"
 description = "LegalIR and LegalQA pipelines for UIT Data Science Challenge 2026"
 readme = "README.md"
-requires-python = ">=3.10,<3.13"
+requires-python = ">=3.12,<3.13"
 dependencies = [
+  "duckdb>=1.2",
   "joblib>=1.4",
   "numpy>=1.26",
   "PyYAML>=6.0",
@@ -18,6 +19,17 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Exact pins — nguồn duy nhất cho VM remote (Kaggle kernel): `pip install -e ".[core]"`
+# đảm bảo core versions khớp local để phần lexical deterministic.
+core = [
+  "duckdb==1.5.5",
+  "joblib==1.5.3",
+  "numpy==2.5.1",
+  "PyYAML==6.0.3",
+  "scikit-learn==1.9.0",
+  "scipy==1.18.0",
+  "tqdm==4.70.0",
+]
 ml = [
   "accelerate>=1.2",
   "datasets>=3.2",
@@ -27,11 +39,9 @@ ml = [
   "torch==2.11.0+cu128",
   "transformers>=4.51",
 ]
-dev = ["pytest>=8.3", "ruff>=0.9"]
 
 [project.scripts]
-legalir = "legal.ir.cli:main"
-legalqa = "legal.qa.cli:main"
+legal = "legal.cli:main"
 
 [tool.uv]
 cache-dir = ".uv-cache"
@@ -55,3 +65,10 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 100
+
+[dependency-groups]
+dev = [
+    "kaggle>=2.2.4",
+    "pytest>=8.3",
+    "ruff>=0.9",
+]

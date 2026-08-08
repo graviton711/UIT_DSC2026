@@ -7,8 +7,12 @@ retrieval:
   word_weight: 0.38
   char_weight: 0.22
   reference_weight: 0.10
+  metadata_weight: 0.10
   word_ngram_range: [1, 2]
   char_ngram_range: [3, 5]
+  chunking:
+    max_chars: 3500
+    overlap_chars: 250
   max_word_features: 250000
   max_char_features: 350000
   candidate_k: 250
@@ -18,7 +22,12 @@ retrieval:
     query_instruction: "Given a Vietnamese legal question, retrieve the legal document that answers it."
     weight: 0.40
     batch_size: 8
-    max_length: 1024
+    max_length: 32768
+    token_budget: 4096
+    embed_dim: 512
+    chunking:
+      max_chars: 500
+      overlap_chars: 50
 reranker:
   type: transformer
   model_path: BAAI/bge-reranker-v2-m3

@@ -1,0 +1,6 @@
+# Prompt chuyển đổi câu hỏi thành query retrieval (chưa nối vào pipeline hiện tại).
+template: >-
+  Viết lại câu hỏi sau thành câu truy vấn rõ ràng cho hệ thống tra cứu văn bản pháp luật,
+  giữ nguyên số hiệu, điều khoản, mốc thời gian và thuật ngữ pháp lý. Chỉ trả về câu truy vấn.
+
+  Câu hỏi gốc: {{question}}
