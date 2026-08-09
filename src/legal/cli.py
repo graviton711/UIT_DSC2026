@@ -17,7 +17,7 @@ from legal.generation.submission import (
 from legal.generation.submission import (
     validate_submission as qa_validate_submission,
 )
-from legal.retrieval.evaluation import evaluate_rankings
+from legal.retrieval.evaluation import evaluate_candidate_recall, evaluate_rankings
 from legal.retrieval.pipeline import RetrievalPipeline
 from legal.retrieval.submission import (
     create_submission_files as ir_create_submission_files,
@@ -54,11 +54,19 @@ def _add_override_argument(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _logging_path(config: dict[str, Any], log_file: str | Path) -> Path:
+    """Resolve a configured log path, including config-free training commands."""
+
+    return project_path(config, log_file) if "_project_root" in config else Path(log_file)
+
+
 def _setup_logging(config: dict[str, Any]) -> logging.Logger:
     logging_config = config.get("logging", {})
+    log_file = logging_config.get("file", "artifacts/logs/runtime.log")
+    log_path = _logging_path(config, log_file)
     setup_logging(
         logging_config.get("level", "INFO"),
-        project_path(config, logging_config.get("file", "artifacts/logs/runtime.log")),
+        log_path,
     )
     return get_logger("cli")
 
@@ -164,9 +172,12 @@ def command_ir_train_transformer(args) -> None:
             max_length=args.max_length,
             batch_size=args.batch_size,
             gradient_accumulation_steps=args.gradient_accumulation,
+            max_steps=args.max_steps,
+            max_train_samples=args.max_train_samples,
             resume=args.resume,
             save_steps=args.save_steps,
             save_total_limit=args.save_total_limit,
+            gradient_checkpointing=args.gradient_checkpointing,
         )
 
 
@@ -217,6 +228,25 @@ def command_ir_evaluate(args) -> None:
     _print(metrics)
 
 
+def command_ir_evaluate_candidates(args) -> None:
+    config = load_config(args.config, args.override)
+    logger = _setup_logging(config)
+    documents = _load_documents(config)
+    questions = _load_ir_questions(config, "train_questions", True)
+    with stage(logger, "fit retrieval pipeline"):
+        pipeline = RetrievalPipeline(config, documents)
+    cutoffs = (
+        tuple(int(value) for value in args.cutoffs.split(","))
+        if args.cutoffs
+        else (5, 10, 20, 30, 40, 50, 60, 80, 100, 150, 250)
+    )
+    with stage(logger, "predict + evaluate candidate recall"):
+        metrics = evaluate_candidate_recall(
+            questions, pipeline.predict(questions), cutoffs=cutoffs
+        )
+    _print(metrics)
+
+
 def command_ir_cross_validate(args) -> None:
     config = load_config(args.config, args.override)
     logger = _setup_logging(config)
@@ -239,10 +269,16 @@ def command_ir_predict(args) -> None:
     logger = _setup_logging(config)
     documents = _load_documents(config)
     questions = _load_ir_questions(config, "test_questions", False)
+    if args.max_questions:
+        questions = questions[: args.max_questions]
+        logger.info("Debug: chỉ predict %d câu hỏi đầu", len(questions))
     with stage(logger, "fit retrieval pipeline"):
         pipeline = RetrievalPipeline(config, documents)
     with stage(logger, "predict test set"):
         rankings = pipeline.predict(questions)
+    if args.max_questions:
+        logger.info("Debug mode — bỏ qua ghi/nộp submission")
+        return
     top_k = int(config["output"].get("top_k", 5))
     payload = rankings_to_submission(questions, rankings, top_k=top_k)
     json_path = project_path(config, args.json_output or "submissions/ir/submission.json")
@@ -429,10 +465,22 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--top-k", type=int, choices=(3, 4, 5), help="(IR) Số answer mỗi câu")
     evaluate.set_defaults(func=None)
 
+    evaluate_candidates = subparsers.add_parser(
+        "evaluate-candidates",
+        help="(IR) Đo candidate Recall@K trước reranker (mặc định 5..250)",
+    )
+    _add_common_args(evaluate_candidates)
+    evaluate_candidates.add_argument(
+        "--cutoffs",
+        help="(IR) Các mốc K cách nhau bởi dấu phẩy, vd: 5,40,80,250",
+    )
+    evaluate_candidates.set_defaults(func=command_ir_evaluate_candidates, task="ir")
+
     predict = subparsers.add_parser("predict", help="Tạo submission.json và submission.zip")
     _add_common_args(predict)
     predict.add_argument("--json-output")
     predict.add_argument("--zip-output")
+    predict.add_argument("--max-questions", type=int, help="(IR) Debug: chỉ predict N câu hỏi đầu")
     predict.set_defaults(func=None)
     validate = subparsers.add_parser("validate", help="Kiểm tra bài nộp")
     validate.add_argument("--config", required=True)
@@ -462,9 +510,25 @@ def build_parser() -> argparse.ArgumentParser:
     transformer.add_argument("--max-length", type=int, default=768)
     transformer.add_argument("--batch-size", type=int, default=1)
     transformer.add_argument("--gradient-accumulation", type=int, default=16)
+    transformer.add_argument(
+        "--max-steps",
+        type=int,
+        default=-1,
+        help="Giới hạn số optimizer steps (dùng để benchmark); -1 = toàn bộ epoch",
+    )
+    transformer.add_argument(
+        "--max-train-samples",
+        type=int,
+        help="Chỉ lấy N pairs đầu để microbenchmark; mặc định dùng toàn bộ",
+    )
     transformer.add_argument("--resume", action="store_true")
     transformer.add_argument("--save-steps", type=int)
     transformer.add_argument("--save-total-limit", type=int, default=2)
+    transformer.add_argument(
+        "--gradient-checkpointing",
+        action="store_true",
+        help="Bật gradient checkpointing (tốn ~20-35% throughput; chỉ cần khi memory-bound)",
+    )
     transformer.set_defaults(func=command_ir_train_transformer, task="ir")
 
     index_dense = subparsers.add_parser(

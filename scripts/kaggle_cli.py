@@ -62,7 +62,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         "ir",
         (
             "index-dense --config configs/ir_smoke.yaml "
-            "--override reranker.type=none retrieval.dense.enabled=true"
+            "--override reranker.type=none --override retrieval.dense.enabled=true"
         ),
         1,
         True,
@@ -77,12 +77,77 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data"],
         None,
     ),
+    "evaluate-sparse-candidates": (
+        "ir",
+        (
+            "evaluate-candidates --config configs/ir_baseline.yaml "
+            "--override reranker.type=none "
+            "--cutoffs 5,10,20,30,40,50,60,80,100,150,250"
+        ),
+        3,
+        False,
+        ["data"],
+        None,
+    ),
+    "evaluate-qwen-reranker": (
+        "ir",
+        (
+            "evaluate --config configs/ir_baseline.yaml "
+            "--override reranker.type=qwen "
+            "--override reranker.model_path=Qwen/Qwen3-Reranker-0.6B "
+            "--override reranker.candidate_k=80 "
+            "--override reranker.batch_size=2 "
+            "--override reranker.max_length=2048 "
+            "--override reranker.passage_max_chars=4500 "
+            "--override reranker.max_content_chars=1000000"
+        ),
+        8,
+        True,
+        ["data"],
+        None,
+    ),
     "cross-validate-reranker": (
         "ir",
         "cross-validate --config configs/ir_baseline.yaml --folds 5",
         6,
         False,
         ["data"],
+        None,
+    ),
+    "mine-reranker-pairs": (
+        "ir",
+        "mine-negatives --config configs/ir_baseline.yaml --output artifacts/training_pairs.jsonl",
+        4,
+        False,
+        ["data"],
+        "out-pairs",
+    ),
+    "benchmark-reranker": (
+        "ir",
+        (
+            "train-transformer --pairs artifacts/training_pairs.jsonl "
+            "--output artifacts/benchmarks/reranker-512-b8 "
+            "--epochs 1 --max-length 512 --batch-size 8 "
+            "--gradient-accumulation 2 --max-train-samples 1024 "
+            "--max-steps 30 --save-total-limit 1"
+        ),
+        1,
+        True,
+        ["out-pairs"],
+        None,
+    ),
+    "benchmark-reranker-b16": (
+        "ir",
+        (
+            "train-transformer --pairs artifacts/training_pairs.jsonl "
+            "--output artifacts/benchmarks/reranker-512-b16 "
+            "--epochs 1 --max-length 512 --batch-size 16 "
+            "--gradient-accumulation 1 --max-train-samples 1024 "
+            "--max-steps 30 --save-total-limit 1"
+        ),
+        1,
+        True,
+        ["out-pairs"],
         None,
     ),
     "index-dense": (
@@ -97,11 +162,11 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         "ir",
         (
             "train-transformer --pairs artifacts/training_pairs.jsonl "
-            "--output artifacts/models/reranker-lora --resume"
+            "--output artifacts/models/reranker-lora"
         ),
         8,
         True,
-        ["data", "out-index"],
+        ["out-pairs"],
         "out-reranker",
     ),
     "predict-ir-sparse": (
@@ -109,6 +174,37 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         "predict --config configs/ir_baseline.yaml --override reranker.type=none",
         3,
         False,
+        ["data"],
+        None,
+    ),
+    "predict-ir-qwen": (
+        "ir",
+        (
+            "predict --config configs/ir_baseline.yaml --override reranker.type=qwen "
+            "--override reranker.model_path=Qwen/Qwen3-Reranker-0.6B "
+            "--override reranker.candidate_k=80 "
+            "--override reranker.batch_size=8 "
+            "--override reranker.max_length=2048 "
+            "--override reranker.passage_max_chars=4500 "
+            "--override reranker.max_content_chars=1000000"
+        ),
+        8,
+        True,
+        ["data"],
+        None,
+    ),
+    "predict-ir-bge": (
+        "ir",
+        (
+            "predict --config configs/ir_baseline.yaml --override reranker.type=transformer "
+            "--override reranker.model_path=BAAI/bge-reranker-v2-m3 "
+            "--override reranker.candidate_k=40 "
+            "--override reranker.batch_size=4 "
+            "--override reranker.max_length=2048 "
+            "--override reranker.retrieval_blend=0.25"
+        ),
+        8,
+        True,
         ["data"],
         None,
     ),
@@ -148,6 +244,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
 DATASETS: dict[str, tuple[str, list[Path]]] = {
     "data": ("legalir-data", [ROOT / "data" / "legalir", ROOT / "data" / "legalqa"]),
     "out-index": ("legalir-out-index", [ROOT / "data" / "out" / "index"]),
+    "out-pairs": ("legalir-out-pairs", [ROOT / "data" / "out" / "pairs"]),
     "out-reranker": ("legalir-out-reranker", [ROOT / "data" / "out" / "reranker"]),
 }
 

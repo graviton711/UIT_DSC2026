@@ -102,7 +102,7 @@ legal.utils  <-  legal.chunking  <-  legal.indexing  <-  legal.retrieval
 |---|---|
 | `chunking.py` | `Chunk`, `split_legal_text` (Điều/Chương → numbered → câu), `chunk_documents`, `load_chunks` + fingerprint (JSONL cache) |
 | `metadata.py` | `parse_link_metadata` (doc_type/doc_number/year/category/title từ link bằng regex), `metadata_match_score` (bỏ dấu 2 phía), `strip_diacritics`, `normalize_title` |
-| `passage.py` | `best_passage` — chọn passage tốt nhất cho query (dùng bởi reranker + evidence) |
+| `passage.py` | `best_passage` — chọn passage tốt nhất cho query (dùng bởi reranker + evidence); `max_content_chars` cap nội dung doc trước khi split (doc khổng lồ >1MB) |
 
 ### `legal.indexing` — sparse + dense + db
 

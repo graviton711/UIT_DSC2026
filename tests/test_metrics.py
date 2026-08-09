@@ -1,6 +1,6 @@
 import pytest
 
-from legal.retrieval import evaluate_rankings
+from legal.retrieval import evaluate_candidate_recall, evaluate_rankings
 from legal.utils.models import Question, RankedDocument
 
 
@@ -42,3 +42,16 @@ def test_metrics_only_consider_top_five():
     assert metrics["precision"] == 0.0
     with pytest.raises(ValueError, match="1 đến 5"):
         evaluate_rankings([question], rankings, top_k=6)
+
+
+def test_candidate_recall_supports_cutoffs_above_five():
+    question = Question("q", "x", positive_document_ids=("doc_b", "doc_c"))
+    rankings = {
+        "q": [RankedDocument("doc_a", 1)]
+        + [RankedDocument(f"doc_{index}", 0.9 - index / 100) for index in range(2, 81)]
+        + [RankedDocument("doc_b", 0.1), RankedDocument("doc_c", 0.05)]
+    }
+    metrics = evaluate_candidate_recall([question], rankings, cutoffs=(5, 80, 250))
+    assert metrics["recall_at_5"] == 0.0
+    assert metrics["recall_at_80"] == 0.0
+    assert metrics["recall_at_250"] == 1.0

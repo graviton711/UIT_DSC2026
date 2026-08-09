@@ -8,9 +8,16 @@ from legal.utils.text import normalize_text, reference_match_score, tokenize
 from .chunking import split_legal_text
 
 
-def best_passage(query: str, document: Document, max_chars: int = 3500) -> str:
+def best_passage(
+    query: str, document: Document, max_chars: int = 3500, max_content_chars: int | None = None
+) -> str:
+    content = (
+        document.content
+        if max_content_chars is None
+        else document.content[:max_content_chars]
+    )
     query_tokens = set(tokenize(query))
-    candidates = split_legal_text(document.content, max_chars=max_chars)
+    candidates = split_legal_text(content, max_chars=max_chars)
     best = candidates[0]
     best_score = -1.0
     for passage in candidates:

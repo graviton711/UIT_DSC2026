@@ -174,6 +174,13 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-index → artifacts/ (dense_cache + index)")
         else:
             LOGGER.warning("Không mount được legalir-out-index — bắt đầu không có vector db")
+    if "out-pairs" in MOUNTS:
+        source = find_input("legalir-out-pairs")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-pairs → artifacts/training_pairs.jsonl")
+        else:
+            LOGGER.warning("Không mount được legalir-out-pairs — thiếu training pairs")
     if "out-reranker" in MOUNTS:
         source = find_input("legalir-out-reranker")
         if source is not None:
@@ -184,7 +191,13 @@ def setup_layout() -> None:
 
 
 def install_deps() -> None:
-    """Cài deps. KHÔNG đụng torch — dùng torch có sẵn trong image Kaggle."""
+    """Cài deps, giữ nguyên torch có sẵn trong image Kaggle."""
+    # Kaggle image currently includes torchao 0.10. PEFT discovers any installed
+    # torchao and rejects versions <= 0.16 before reaching its regular Linear
+    # LoRA dispatcher. torchao is optional and this training path does not use
+    # torchao quantized layers, so remove the stale image package only.
+    if run([sys.executable, "-m", "pip", "uninstall", "-y", "torchao"]) != 0:
+        raise RuntimeError("pip uninstall torchao thất bại")
     packages = [
         "peft",
         "accelerate",
@@ -223,6 +236,7 @@ def push_dataset(name: str) -> None:
 
     slug = {
         "out-index": "legalir-out-index",
+        "out-pairs": "legalir-out-pairs",
         "out-reranker": "legalir-out-reranker",
     }[name]
     owner = os.environ.get("KAGGLE_USERNAME", "")
@@ -237,6 +251,10 @@ def push_dataset(name: str) -> None:
         sources = [OUTPUT_DIR / "artifacts" / d for d in ("dense_cache", "index")]
         sources = [s for s in sources if s.is_dir()]
         title = "LegalIR out-index (vector db)"
+    elif name == "out-pairs":
+        sources = [OUTPUT_DIR / "artifacts" / "training_pairs.jsonl"]
+        sources = [s for s in sources if s.is_file()]
+        title = "LegalIR reranker training pairs"
     elif name == "out-reranker":
         # Keep the dataset layout `models/reranker-lora/...`; mounting it into
         # PROJECT_DIR/artifacts restores the CLI path
@@ -257,7 +275,11 @@ def push_dataset(name: str) -> None:
         shutil.rmtree(staging)
     staging.mkdir(parents=True)
     for source in sources:
-        shutil.copytree(source, staging / source.name, dirs_exist_ok=True)
+        destination = staging / source.name
+        if source.is_dir():
+            shutil.copytree(source, destination, dirs_exist_ok=True)
+        else:
+            shutil.copy2(source, destination)
     (staging / ".keep").write_text("keep", encoding="utf-8")
     (staging / "dataset-metadata.json").write_text(
         json_mod.dumps({"id": dataset_full, "title": title, "licenses": [{"name": "unknown"}]}),

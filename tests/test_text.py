@@ -24,3 +24,17 @@ def test_passage_selection():
     assert len(passages) == 2
     assert "lương hưu" in best_passage("Điều kiện hưởng lương hưu", document)
 
+
+def test_passage_max_content_chars_caps_huge_document():
+    huge = Document(
+        "d",
+        "Luật khổng lồ",
+        "Điều 1. Nội dung khác.\n" + ("nội dung xa không liên quan.\n" * 500),
+    )
+    capped = best_passage(
+        "Điều kiện hưởng lương hưu", huge, max_chars=500, max_content_chars=200
+    )
+    assert len(capped) <= 200 + len("Luật khổng lồ") + 1
+    uncapped = best_passage("Điều kiện hưởng lương hưu", huge, max_chars=500)
+    assert len(uncapped) > len(capped)
+

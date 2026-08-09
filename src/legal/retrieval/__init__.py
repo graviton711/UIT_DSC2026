@@ -1,4 +1,4 @@
-from .evaluation import evaluate_rankings
+from .evaluation import evaluate_candidate_recall, evaluate_rankings
 from .pipeline import RetrievalPipeline
 from .ranking import HybridRanker
 from .rerank import build_reranker
@@ -13,6 +13,7 @@ __all__ = [
     "RetrievalPipeline",
     "build_reranker",
     "create_submission_files",
+    "evaluate_candidate_recall",
     "evaluate_rankings",
     "rankings_to_submission",
     "validate_submission",

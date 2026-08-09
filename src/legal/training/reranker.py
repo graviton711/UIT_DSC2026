@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
+import time
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +19,9 @@ from legal.utils.config import project_path
 from legal.utils.models import Document, Question
 
 from .pairs import mine_training_pairs
+
+
+logger = logging.getLogger("legal.training.reranker")
 
 
 def train_feature_reranker(
@@ -139,9 +144,12 @@ def train_transformer_reranker(
     max_length: int = 768,
     batch_size: int = 1,
     gradient_accumulation_steps: int = 16,
+    max_steps: int = -1,
+    max_train_samples: int | None = None,
     resume: bool = False,
     save_steps: int | None = None,
     save_total_limit: int = 2,
+    gradient_checkpointing: bool = False,
 ) -> None:
     try:
         import torch
@@ -164,6 +172,11 @@ def train_transformer_reranker(
                 rows.append(json.loads(line))
     if not rows:
         raise ValueError("File pair rỗng")
+    if max_train_samples is not None:
+        rows = rows[:max_train_samples]
+        if not rows:
+            raise ValueError("max_train_samples phải lớn hơn 0")
+    logger.info("Nạp %d reranker training pairs", len(rows))
     tokenizer = AutoTokenizer.from_pretrained(base_model, trust_remote_code=True)
     model = AutoModelForSequenceClassification.from_pretrained(
         base_model, num_labels=1, trust_remote_code=True
@@ -177,7 +190,7 @@ def train_transformer_reranker(
         modules_to_save=["classifier"],
     )
     model = get_peft_model(model, lora_config)
-    if hasattr(model, "gradient_checkpointing_enable"):
+    if gradient_checkpointing and hasattr(model, "gradient_checkpointing_enable"):
         model.gradient_checkpointing_enable()
 
     dataset = Dataset.from_list(rows)
@@ -192,7 +205,9 @@ def train_transformer_reranker(
         encoded["labels"] = [float(value) for value in batch["label"]]
         return encoded
 
+    tokenization_started = time.perf_counter()
     tokenized = dataset.map(tokenize_batch, batched=True, remove_columns=dataset.column_names)
+    logger.info("Tokenize %d pairs sau %.1fs", len(tokenized), time.perf_counter() - tokenization_started)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     bf16 = bool(torch.cuda.is_available() and torch.cuda.is_bf16_supported())
@@ -205,6 +220,7 @@ def train_transformer_reranker(
         num_train_epochs=epochs,
         per_device_train_batch_size=batch_size,
         gradient_accumulation_steps=gradient_accumulation_steps,
+        max_steps=max_steps,
         learning_rate=2e-4,
         warmup_ratio=0.1,
         weight_decay=0.01,
@@ -243,6 +259,11 @@ def train_transformer_reranker(
         train_dataset=tokenized,
         data_collator=DataCollatorWithPadding(tokenizer, pad_to_multiple_of=8),
     )
-    trainer.train(resume_from_checkpoint=True if resume else None)
+    train_result = trainer.train(resume_from_checkpoint=True if resume else None)
+    logger.info(
+        "Transformer train runtime %.1fs (%s steps/s)",
+        train_result.metrics.get("train_runtime", 0.0),
+        train_result.metrics.get("train_steps_per_second", 0.0),
+    )
     trainer.save_model(str(output_dir))
     tokenizer.save_pretrained(str(output_dir))

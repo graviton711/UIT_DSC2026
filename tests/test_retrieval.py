@@ -1,6 +1,7 @@
 import numpy as np
 
 from legal.indexing.dense import resolve_dense_config
+from legal.retrieval.rerank import qwen_reranker_prompt
 from legal.utils.io import write_atomic
 
 
@@ -56,3 +57,8 @@ def test_write_atomic_npz_roundtrip(tmp_path):
     assert loaded["embeddings"].shape == (5, 768)
     assert loaded["embeddings"].dtype == np.float32
     assert not list(tmp_path.glob("*.tmp*"))
+
+
+def test_qwen_reranker_prompt_contains_the_three_relevance_fields():
+    prompt = qwen_reranker_prompt("instruction", "question", "passage")
+    assert prompt == "<Instruct>: instruction\n<Query>: question\n<Document>: passage"

@@ -1,11 +1,17 @@
 import logging
+from pathlib import Path
 
+from legal.cli import _logging_path
 from legal.utils.io import write_atomic
 from legal.utils.logging import _FallbackProgress, get_logger, setup_logging, stage
 
 
 def test_get_logger_name_prefix():
     assert get_logger("test") is logging.getLogger("legal.test")
+
+
+def test_config_free_cli_logging_uses_a_relative_path():
+    assert _logging_path({}, "artifacts/logs/runtime.log") == Path("artifacts/logs/runtime.log")
 
 
 def test_setup_logging_idempotent(tmp_path, caplog):

@@ -44,6 +44,41 @@ def evaluate_rankings(
     }
 
 
+def evaluate_candidate_recall(
+    questions: list[Question],
+    rankings: dict[str, list[RankedDocument] | list[str]],
+    cutoffs: tuple[int, ...] = (5, 80, 250),
+) -> dict[str, float]:
+    """Measure retrieval candidate recall before reranking.
+
+    Unlike the official IR metric, this diagnostic accepts cutoffs above five.
+    It answers whether a later reranker could still recover the relevant
+    document from the sparse candidate list.
+    """
+
+    valid_cutoffs = tuple(sorted(set(cutoffs)))
+    if not valid_cutoffs or any(cutoff < 1 for cutoff in valid_cutoffs):
+        raise ValueError("Candidate cutoffs phải là các số nguyên dương")
+    recalls = {cutoff: [] for cutoff in valid_cutoffs}
+    for question in questions:
+        if not question.positive_document_ids:
+            raise ValueError(f"Question {question.question_id} không có nhãn")
+        rows = rankings[question.question_id]
+        ranked_ids = [
+            row.document_id if isinstance(row, RankedDocument) else row for row in rows
+        ]
+        relevant = set(question.positive_document_ids)
+        for cutoff in valid_cutoffs:
+            recalls[cutoff].append(len(relevant & set(ranked_ids[:cutoff])) / len(relevant))
+    return {
+        **{
+            f"recall_at_{cutoff}": float(np.mean(values)) if values else 0.0
+            for cutoff, values in recalls.items()
+        },
+        "questions": float(len(questions)),
+    }
+
+
 def rankings_to_submission(
     questions: list[Question],
     rankings: dict[str, list[RankedDocument]],

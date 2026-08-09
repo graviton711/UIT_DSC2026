@@ -8,7 +8,7 @@ import numpy as np
 
 from legal.indexing.dense import DenseRetriever, resolve_dense_config
 from legal.indexing.sparse import LexicalRetriever
-from legal.utils.logging import get_logger, progress
+from legal.utils.logging import get_logger
 from legal.utils.models import Document, Question, RankedDocument
 
 
@@ -40,14 +40,17 @@ class HybridRanker:
             get_logger("retrieval").info("Dense retriever tắt — chỉ dùng lexical + reference + metadata")
         self.reranker = reranker
         self.reranker_config = config.get("reranker", {})
+        self._stage_times: dict[str, float] = {"score_all": 0.0, "rerank": 0.0}
 
     def _retrieval_scores(self, query: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         retrieval_config = self.config["retrieval"]
+        started = time.perf_counter()
         word, char, references = self.lexical.score_all(query)
         metadata_scores = self.lexical.metadata_scores_all(query)
         dense = np.zeros(len(self.documents), dtype=np.float32)
         if self.dense is not None:
             dense = self.dense.score_all(query, int(retrieval_config.get("candidate_k", 250)))
+        self._stage_times["score_all"] = time.perf_counter() - started
         combined = (
             float(retrieval_config.get("word_weight", 0.55)) * word
             + float(retrieval_config.get("char_weight", 0.35)) * char
@@ -63,6 +66,7 @@ class HybridRanker:
         final_scores = combined.copy()
         reranker_scores = np.zeros(len(self.documents), dtype=np.float32)
         if self.reranker is not None:
+            rerank_started = time.perf_counter()
             candidate_k = min(
                 len(self.documents), int(self.reranker_config.get("candidate_k", 80))
             )
@@ -76,6 +80,7 @@ class HybridRanker:
             # configured retrieval weights sum to more than one.
             final_scores[candidate_indices] = candidate_final + float(combined.max()) + 1e-3
             reranker_scores[candidate_indices] = scored
+            self._stage_times["rerank"] = time.perf_counter() - rerank_started
         order = np.argsort(-final_scores, kind="stable")
         return [
             RankedDocument(
@@ -95,7 +100,21 @@ class HybridRanker:
         logger.info("Predict %d câu hỏi", len(questions))
         started = time.perf_counter()
         results: dict[str, list[RankedDocument]] = {}
-        for question in progress(questions, "predict", total=len(questions), unit="cau"):
+        total = len(questions)
+        for index, question in enumerate(questions, start=1):
             results[question.question_id] = self.rank(question.text)
-        logger.info("Predict xong %d câu sau %.1fs", len(questions), time.perf_counter() - started)
+            if index % 10 == 0:
+                per_question = (time.perf_counter() - started) / index
+                remaining_minutes = per_question * (total - index) / 60
+                logger.info(
+                    "predict: %d/%d (tb %.1fs/câu, score_all %.2fs + rerank %.1fs, "
+                    "còn ~%.0f phút)",
+                    index,
+                    total,
+                    per_question,
+                    self._stage_times["score_all"],
+                    self._stage_times["rerank"],
+                    remaining_minutes,
+                )
+        logger.info("Predict xong %d câu sau %.1fs", total, time.perf_counter() - started)
         return results

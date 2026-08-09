@@ -28,11 +28,11 @@ python scripts/kaggle_cli.py push-dataset data
 ## Luồng chạy
 
 ```
-push-dataset data → run verify → run index-dense → run train-reranker → run predict-ir
-                        ↑              ↑                   ↑
-                   CPU smoke      T4 encode           T4 train lora
-                                  kernel push         kernel push
-                                  out-index           out-reranker
+push-dataset data → run mine-reranker-pairs → run train-reranker → run predict-ir-rerank
+                           ↑                         ↑
+                    CPU sparse mine            T4 train LoRA
+                    kernel push                 kernel push
+                    out-pairs                   out-reranker
 ```
 
 ### Lệnh cụ thể
@@ -41,10 +41,17 @@ push-dataset data → run verify → run index-dense → run train-reranker → 
 python scripts/kaggle_cli.py run verify           # smoke CPU (5 docs)
 python scripts/kaggle_cli.py run verify-gpu       # smoke T4 (dense enabled)
 python scripts/kaggle_cli.py run evaluate-sparse  # benchmark full sparse-only trên train
+python scripts/kaggle_cli.py run evaluate-sparse-candidates  # Recall@5..@250 sparse (mốc: 5,10,20,30,40,50,60,80,100,150,250)
+python scripts/kaggle_cli.py run evaluate-qwen-reranker       # Qwen reranker zero-shot, context dài
 python scripts/kaggle_cli.py run cross-validate-reranker  # 5-fold sparse + feature reranker
+python scripts/kaggle_cli.py run mine-reranker-pairs  # mine positive + hard-negative pairs
+python scripts/kaggle_cli.py run benchmark-reranker    # batch 8/GPU, 30 steps: đo throughput/OOM, không push model
+python scripts/kaggle_cli.py run benchmark-reranker-b16  # batch 16/GPU: chỉ chạy nếu benchmark-reranker không OOM
 python scripts/kaggle_cli.py run index-dense      # encode dense (~2-4h T4)
-python scripts/kaggle_cli.py run train-reranker   # train lora (~8h)
+python scripts/kaggle_cli.py run train-reranker   # train lora (~8-10h)
 python scripts/kaggle_cli.py run predict-ir-sparse  # submission sparse-only
+python scripts/kaggle_cli.py run predict-ir-qwen     # submission sparse + Qwen reranker zero-shot (~4-7h T4)
+python scripts/kaggle_cli.py run predict-ir-bge       # submission sparse + BGE-reranker-v2-m3 zero-shot (~2h T4)
 python scripts/kaggle_cli.py run predict-ir       # submission (không rerank)
 python scripts/kaggle_cli.py run predict-ir-rerank  # submission (có rerank)
 python scripts/kaggle_cli.py run predict-qa       # submission QA
@@ -62,6 +69,7 @@ Mỗi lần `run <step>`:
 3. `kaggle kernels push` → poll status → complete → pull output → unpack → clear state.
 
 Step `index-dense` tự push `out-index` sau khi xong.
+Step `mine-reranker-pairs` tự push `out-pairs` sau khi xong.
 Step `train-reranker` tự push `out-reranker` sau khi xong.
 
 ## Các step
@@ -71,10 +79,17 @@ Step `train-reranker` tự push `out-reranker` sau khi xong.
 | `verify` | CPU | data | metrics |
 | `verify-gpu` | T4 | data | metrics |
 | `evaluate-sparse` | CPU | data | Recall/Precision sparse-only trên train |
+| `evaluate-sparse-candidates` | CPU | data | Candidate Recall@5..@250 sparse-only (mốc 5,10,20,30,40,50,60,80,100,150,250) — chốt `candidate_k` cho reranker |
+| `evaluate-qwen-reranker` | T4 | data | Sparse candidates + Qwen3-Reranker-0.6B zero-shot, 2048 tokens |
 | `cross-validate-reranker` | CPU | data | OOF Recall/Precision@3/@4/@5 + top-k đề xuất |
+| `mine-reranker-pairs` | CPU | data | → push `out-pairs` |
+| `benchmark-reranker` | T4 | out-pairs | 1,024 pairs + 30 steps, max_length=512, batch=8/GPU, **gradient checkpointing OFF**; log tokenize/train riêng, không push adapter |
+| `benchmark-reranker-b16` | T4 | out-pairs | như trên với batch=16/GPU, grad-acc=1; chạy khi b8 không OOM |
 | `index-dense` | T4 | data | → push `out-index` |
-| `train-reranker` | T4 | data, out-index | → push `out-reranker` |
+| `train-reranker` | T4 | out-pairs | → push `out-reranker` |
 | `predict-ir-sparse` | CPU | data | submission sparse-only |
+| `predict-ir-qwen` | T4 | data | submission sparse + Qwen3-Reranker-0.6B zero-shot (80 candidate, 2048 tokens, passage 4500 chars, content cap 1MB, không cần train/index) |
+| `predict-ir-bge` | T4 | data | submission sparse + BGE-reranker-v2-m3 zero-shot (40 candidate theo benchmark, 2048 tokens, blend 0.25) |
 | `predict-ir` | T4 | data, out-index | submission |
 | `predict-ir-rerank` | T4 | data, out-index, out-reranker | submission |
 | `predict-qa` | T4 | data | submission |
@@ -84,17 +99,52 @@ Step `train-reranker` tự push `out-reranker` sau khi xong.
 | Dataset | Nội dung | Push từ | Dùng cho |
 |---|---|---|---|
 | `legalir-data` | data (legalir + legalqa) | local `push-dataset data` | tất cả |
-| `legalir-out-index` | vector db (dense_cache + index) | kernel (index-dense) | train, predict |
+| `legalir-out-index` | vector db (dense_cache + index) | kernel (index-dense) | predict dense |
+| `legalir-out-pairs` | `training_pairs.jsonl` | kernel (mine-reranker-pairs) | train-reranker |
 | `legalir-out-reranker` | `models/reranker-lora/` (LoRA adapter) | kernel (train-reranker) | predict-ir-rerank |
 
 `evaluate-sparse` và `predict-ir-sparse` dùng `ir_baseline.yaml` với
 `reranker.type=none`. Dense retrieval đã tắt trong config baseline nên hai step
 không mount `legalir-out-index` và không thể tự encode embedding.
 
+`predict-ir-qwen` cũng dùng `ir_baseline.yaml` (sparse-only), nhưng xếp lại 80
+candidate đầu bằng `Qwen/Qwen3-Reranker-0.6B` zero-shot từ HuggingFace — không
+cần out-index, không cần adapter. Prompt Qwen có instruction tiếng Anh cho
+truy hồi luật Việt; passage dài tối đa 4500 ký tự (đo tokenizer Qwen ≈ 1550
+token, dưới mức cắt 2048 tokens — trước đây passage 10000 ký tự ≈ 3400 token
+bị cắt về 2048, tốn compute vô ích), nội dung doc được cap 1MB trước khi trích
+passage vì 5 doc >1MB (max 7,9MB) làm `best_passage` mất tới 5s/call; điểm
+cuối = 75% Qwen score + 25% sparse. Đây là đường nộp nhanh nhất khi chưa
+có model fine-tune; `predict-ir-rerank` dành cho submission sau khi train LoRA.
+
+`predict-ir-qwen` đã chứng minh thất bại trên public test (Recall@5 0.7698 vs
+sparse 0.8153) — xem `docs/benchmark.md`. `predict-ir-bge` là đường thay thế:
+vẫn sparse-only nhưng xếp lại 40 candidate đầu (chốt từ benchmark candidate
+recall, xem `docs/benchmark.md`) bằng `BAAI/bge-reranker-v2-m3` zero-shot
+(transformer classifier, 2048 tokens, blend 0.25) — ~2h T4. Cũng thất bại trên
+public test (0.7923, xem `docs/benchmark.md`): hơn Qwen nhưng vẫn thua sparse.
+Kết luận: zero-shot không đi được — đích còn lại là fine-tune BGE với
+hard-negative pairs (`train-reranker` → `predict-ir-rerank`).
+
+`evaluate-qwen-reranker` cũng dùng sparse-only retrieval, nhưng xếp lại 80
+candidate đầu bằng `Qwen/Qwen3-Reranker-0.6B` zero-shot. Prompt của Qwen có
+instruction tiếng Anh cho truy hồi luật Việt; passage được phép dài đến 4500
+ký tự (≈ 1550 token, dưới mức cắt 2048) và input được cắt ở 2048 tokens. Step
+này là control trước fine-tune:
+chỉ khi nó hoặc một adapter đánh giá trên dev tăng điểm thì mới tạo submission
+rerank.
+
 `cross-validate-reranker` cũng dùng `ir_baseline.yaml`, nhưng train feature
 reranker trong từng fold và chỉ chấm các câu hỏi ngoài fold train. Kết quả là
 out-of-fold metrics ở top-k 3/4/5, không phải điểm train/evaluate trên cùng dữ
 liệu.
+
+### Contract artifact pairs
+
+`mine-reranker-pairs` tạo `artifacts/training_pairs.jsonl` từ top candidate
+sparse, gồm positive và hard-negative passages. Dataset `out-pairs` lưu file ở
+root; khi mount vào kernel train, file được khôi phục tại
+`artifacts/training_pairs.jsonl`, đúng path của `train-reranker`.
 
 ### Contract artifact reranker
 
@@ -118,6 +168,8 @@ kernel. Khi đóng dataset, thư mục này được lưu với layout
 | Kernel `queued` lâu | Kaggle bận — chờ |
 | Kernel `error` | `pull-output` → xem `artifacts/logs/runtime.log` |
 | `kaggle ... 403` | Kiểm tra `.env` |
+| `torchao 0.10.0` incompatible khi `train-reranker` | Runtime tự gỡ `torchao` có sẵn trong image trước khi cài PEFT. Đây là dependency tùy chọn, không dùng trong LoRA training. |
+| Train 0.6s/pair (568M cross-encoder, T4) | Gradient checkpointing mặc định **OFF** ở batch ≤ 16/GPU (không memory-bound → phí 20-35% throughput). Chỉ bật bằng `--gradient-checkpointing` khi cần batch lớn hơn. |
 
 ## Hạn chế
 
