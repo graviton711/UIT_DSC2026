@@ -122,14 +122,22 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data"],
         "out-pairs",
     ),
+    "sweep-chunk-n": (
+        "ir",
+        "mine-negatives --config configs/ir_baseline.yaml --sweep --max-questions 1000",
+        1,
+        False,
+        ["data"],
+        None,
+    ),
     "benchmark-reranker": (
         "ir",
         (
             "train-transformer --pairs artifacts/training_pairs.jsonl "
-            "--output artifacts/benchmarks/reranker-512-b8 "
-            "--epochs 1 --max-length 512 --batch-size 8 "
+            "--output artifacts/benchmarks/reranker-2048-b8 "
+            "--epochs 1 --max-length 2048 --batch-size 8 "
             "--gradient-accumulation 2 --max-train-samples 1024 "
-            "--max-steps 30 --save-total-limit 1"
+            "--gradient-checkpointing --max-steps 30 --save-total-limit 1"
         ),
         1,
         True,
@@ -140,10 +148,10 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         "ir",
         (
             "train-transformer --pairs artifacts/training_pairs.jsonl "
-            "--output artifacts/benchmarks/reranker-512-b16 "
-            "--epochs 1 --max-length 512 --batch-size 16 "
+            "--output artifacts/benchmarks/reranker-2048-b16 "
+            "--epochs 1 --max-length 2048 --batch-size 16 "
             "--gradient-accumulation 1 --max-train-samples 1024 "
-            "--max-steps 30 --save-total-limit 1"
+            "--gradient-checkpointing --max-steps 30 --save-total-limit 1"
         ),
         1,
         True,
@@ -162,7 +170,9 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         "ir",
         (
             "train-transformer --pairs artifacts/training_pairs.jsonl "
-            "--output artifacts/models/reranker-lora"
+            "--output artifacts/models/reranker-lora --max-length 2048 "
+            "--gradient-checkpointing --epochs 1 "
+            "--pos-per-question 1 --neg-per-question 1"
         ),
         8,
         True,

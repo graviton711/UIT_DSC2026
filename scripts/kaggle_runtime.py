@@ -205,7 +205,7 @@ def install_deps() -> None:
         "datasets",
         "faiss-cpu",
         "sentence-transformers",
-        "kaggle",
+        "kaggle>=2.2",
     ]
     if run([sys.executable, "-m", "pip", "install", "-q", "-e", ".[core]", *packages]) != 0:
         raise RuntimeError("pip install thất bại")

@@ -33,7 +33,8 @@ reranker:
   model_path: BAAI/bge-reranker-v2-m3
   candidate_k: 80
   batch_size: 4
-  max_length: 1024
+  max_length: 2048
+  chunk_k: 1
   retrieval_blend: 0.20
 output:
   # BTC chấm 0 nếu bất kỳ câu hỏi nào trả hơn 5 document_id.

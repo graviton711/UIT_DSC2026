@@ -122,8 +122,15 @@ class TransformerReranker:
     ) -> np.ndarray:
         del retrieval_scores
         passages = [best_passage(query, document, max_chars=4500) for document in documents]
+        return self._score_passages(query, passages)
+
+    def score_chunks(self, query: str, passages: list[str]) -> np.ndarray:
+        """Score các passage/chunk đã được chọn sẵn (bởi sparse index)."""
+        return self._score_passages(query, passages)
+
+    def _score_passages(self, query: str, passages: list[str]) -> np.ndarray:
         scores: list[float] = []
-        for start in range(0, len(documents), self.batch_size):
+        for start in range(0, len(passages), self.batch_size):
             batch_passages = passages[start : start + self.batch_size]
             queries = [query] * len(batch_passages)
             encoded = self.tokenizer(
@@ -212,6 +219,10 @@ class QwenReranker:
             )
             for document in documents
         ]
+        return self.score_chunks(query, passages)
+
+    def score_chunks(self, query: str, passages: list[str]) -> np.ndarray:
+        """Score các passage/chunk đã được chọn sẵn (bởi sparse index)."""
         scores: list[float] = []
         for start in range(0, len(passages), self.batch_size):
             prompts = [

@@ -1,8 +1,69 @@
 import numpy as np
 
 from legal.indexing.dense import resolve_dense_config
+from legal.indexing.sparse import LexicalRetriever
 from legal.retrieval.rerank import qwen_reranker_prompt
 from legal.utils.io import write_atomic
+from legal.utils.models import Document
+
+
+def _tiny_lexical(cache_dir=None):
+    documents = [
+        Document(
+            document_id="d1",
+            title="T1",
+            content=(
+                "Điều 1. Mức lương tối thiểu vùng được quy định theo tháng.\n"
+                "Điều 2. Mức phụ cấp độc hại tính theo phần trăm."
+            ),
+        ),
+        Document(
+            document_id="d2",
+            title="T2",
+            content=(
+                "Điều 1. Quy định về thuế thu nhập cá nhân.\n"
+                "Điều 2. Miễn thuế cho người thu nhập thấp."
+            ),
+        ),
+    ]
+    config = {
+        "word_ngram_range": [1, 2],
+        "char_ngram_range": [3, 5],
+        "max_word_features": 100000,
+        "max_char_features": 100000,
+        "chunking": {"max_chars": 3500, "overlap_chars": 250},
+    }
+    return LexicalRetriever(config, cache_dir=cache_dir).fit(documents), documents
+
+
+def test_score_chunks_returns_one_score_per_chunk(tmp_path):
+    lexical, _ = _tiny_lexical(tmp_path)
+    scores = lexical.score_chunks("mức lương tối thiểu")
+    assert len(scores) == len(lexical.chunks)
+    assert scores[lexical.chunk_document_indices == 0].max() > 0
+
+
+def test_best_chunk_texts_picks_most_relevant_chunk(tmp_path):
+    lexical, documents = _tiny_lexical(tmp_path)
+    groups = lexical.best_chunk_texts("phụ cấp độc hại", documents, k=1)
+    assert len(groups) == 2
+    assert len(groups[0]) == 1
+    assert "phụ cấp" in groups[0][0]
+
+
+def test_best_chunk_texts_k_larger_than_chunk_count(tmp_path):
+    lexical, documents = _tiny_lexical(tmp_path)
+    groups = lexical.best_chunk_texts("thuế", documents[:1], k=5)
+    assert len(groups[0]) == 2
+
+
+def test_best_chunk_texts_rejects_non_positive_k(tmp_path):
+    lexical, documents = _tiny_lexical(tmp_path)
+    try:
+        lexical.best_chunk_texts("thuế", documents[:1], k=0)
+        assert False, "k=0 phải bị từ chối"
+    except ValueError:
+        pass
 
 
 def test_resolve_dense_config_empty():

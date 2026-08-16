@@ -33,6 +33,7 @@ from legal.training import (
     mine_training_pairs,
     prepare_sft_records,
     save_training_pairs,
+    sweep_chunk_n,
     train_feature_reranker,
     train_generator,
     train_transformer_reranker,
@@ -151,9 +152,54 @@ def command_ir_mine(args) -> None:
     logger = _setup_logging(config)
     documents = _load_documents(config)
     questions = _load_ir_questions(config, "train_questions", True)
+    if args.sweep:
+        ns = [int(item) for item in args.sweep_ns.split(",") if item.strip()]
+        with stage(logger, "sweep chunk N candidates"):
+            stats = sweep_chunk_n(
+                config,
+                documents,
+                questions,
+                ns=ns,
+                max_questions=args.max_questions,
+                negatives_per_query=args.negatives,
+                dedup_per_doc=args.sweep_dedup,
+                neg_min_rank=args.neg_min_rank,
+            )
+        logger.info(
+            "%-5s %-10s %-12s %-12s %-12s %s",
+            "N",
+            "retained%",
+            "med_pos",
+            "med_neg_rank",
+            "med_pairs",
+            "questions",
+        )
+        for row in stats["per_n"]:
+            logger.info(
+                "%-5d %-10s %-12s %-12s %-12s %d",
+                row["n"],
+                f"{row['retained_pct']:.1f}",
+                f"{row['median_positive_chunks']:.1f}",
+                f"{row['median_negative_rank']:.0f}",
+                f"{row['median_pairs_per_question']:.1f}",
+                row["retained_questions"],
+            )
+        output = project_path(config, args.sweep_output)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(stats, ensure_ascii=False, indent=2), encoding="utf-8")
+        logger.info("Đã ghi kết quả sweep vào %s", output)
+        _print(stats)
+        return
     with stage(logger, "mine training pairs"):
         records = mine_training_pairs(
-            config, documents, questions, negatives_per_query=args.negatives, random_negatives=args.random
+            config,
+            documents,
+            questions,
+            negatives_per_query=args.negatives,
+            random_negatives=args.random,
+            chunk_n=args.chunk_n,
+            dedup_per_doc=args.dedup,
+            neg_min_rank=args.neg_min_rank,
         )
     output = project_path(config, args.output)
     save_training_pairs(output, records)
@@ -178,6 +224,8 @@ def command_ir_train_transformer(args) -> None:
             save_steps=args.save_steps,
             save_total_limit=args.save_total_limit,
             gradient_checkpointing=args.gradient_checkpointing,
+            pos_per_question=args.pos_per_question,
+            neg_per_question=args.neg_per_question,
         )
 
 
@@ -500,6 +548,30 @@ def build_parser() -> argparse.ArgumentParser:
     mine.add_argument("--output", default="artifacts/training_pairs.jsonl")
     mine.add_argument("--negatives", type=int, default=12)
     mine.add_argument("--random", type=int, default=2)
+    mine.add_argument(
+        "--chunk-n",
+        type=int,
+        help="Số chunk candidate/query (mặc định reranker.chunk_n=100)",
+    )
+    mine.add_argument(
+        "--dedup",
+        type=int,
+        help="Số chunk tối đa/doc cho negative (mặc định reranker.chunk_neg_dedup=2)",
+    )
+    mine.add_argument(
+        "--neg-min-rank",
+        type=int,
+        help="Bỏ qua K chunk hạng đầu khi lấy negative (mặc định reranker.chunk_neg_min_rank=5)",
+    )
+    mine.add_argument(
+        "--sweep",
+        action="store_true",
+        help="Khảo sát N chunk candidate cho chunk-level mining (không ghi pairs)",
+    )
+    mine.add_argument("--sweep-ns", default="20,40,60,100,200,400,1000")
+    mine.add_argument("--sweep-output", default="artifacts/sweep_chunk_n.json")
+    mine.add_argument("--sweep-dedup", type=int, default=2)
+    mine.add_argument("--max-questions", type=int, default=0, help="Giới hạn số câu khảo sát (0 = hết)")
     mine.set_defaults(func=command_ir_mine, task="ir")
 
     transformer = subparsers.add_parser("train-transformer", help="(IR) Fine-tune LoRA reranker")
@@ -528,6 +600,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--gradient-checkpointing",
         action="store_true",
         help="Bật gradient checkpointing (tốn ~20-35% throughput; chỉ cần khi memory-bound)",
+    )
+    transformer.add_argument(
+        "--pos-per-question",
+        type=int,
+        help="Giữ tối đa N positive đầu tiên mỗi câu (coverage 100% thay vì cắt ngang file)",
+    )
+    transformer.add_argument(
+        "--neg-per-question",
+        type=int,
+        help="Giữ tối đa N negative đầu tiên mỗi câu (coverage 100% thay vì cắt ngang file)",
     )
     transformer.set_defaults(func=command_ir_train_transformer, task="ir")
 

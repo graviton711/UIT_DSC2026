@@ -45,10 +45,11 @@ python scripts/kaggle_cli.py run evaluate-sparse-candidates  # Recall@5..@250 sp
 python scripts/kaggle_cli.py run evaluate-qwen-reranker       # Qwen reranker zero-shot, context dài
 python scripts/kaggle_cli.py run cross-validate-reranker  # 5-fold sparse + feature reranker
 python scripts/kaggle_cli.py run mine-reranker-pairs  # mine positive + hard-negative pairs
-python scripts/kaggle_cli.py run benchmark-reranker    # batch 8/GPU, 30 steps: đo throughput/OOM, không push model
+python scripts/kaggle_cli.py run sweep-chunk-n         # khảo sát N chunk candidate (chunk-level mining)
+python scripts/kaggle_cli.py run benchmark-reranker    # batch 8/GPU + gradient checkpointing, 30 steps: đo throughput/OOM, không push model
 python scripts/kaggle_cli.py run benchmark-reranker-b16  # batch 16/GPU: chỉ chạy nếu benchmark-reranker không OOM
 python scripts/kaggle_cli.py run index-dense      # encode dense (~2-4h T4)
-python scripts/kaggle_cli.py run train-reranker   # train lora (~8-10h)
+python scripts/kaggle_cli.py run train-reranker   # train lora 1 epoch, 1 pos + 1 neg/câu (13.5K pairs, ~6h T4)
 python scripts/kaggle_cli.py run predict-ir-sparse  # submission sparse-only
 python scripts/kaggle_cli.py run predict-ir-qwen     # submission sparse + Qwen reranker zero-shot (~4-7h T4)
 python scripts/kaggle_cli.py run predict-ir-bge       # submission sparse + BGE-reranker-v2-m3 zero-shot (~2h T4)
@@ -83,10 +84,11 @@ Step `train-reranker` tự push `out-reranker` sau khi xong.
 | `evaluate-qwen-reranker` | T4 | data | Sparse candidates + Qwen3-Reranker-0.6B zero-shot, 2048 tokens |
 | `cross-validate-reranker` | CPU | data | OOF Recall/Precision@3/@4/@5 + top-k đề xuất |
 | `mine-reranker-pairs` | CPU | data | → push `out-pairs` |
-| `benchmark-reranker` | T4 | out-pairs | 1,024 pairs + 30 steps, max_length=512, batch=8/GPU, **gradient checkpointing OFF**; log tokenize/train riêng, không push adapter |
-| `benchmark-reranker-b16` | T4 | out-pairs | như trên với batch=16/GPU, grad-acc=1; chạy khi b8 không OOM |
+| `sweep-chunk-n` | CPU | data | khảo sát N ∈ {20,40,60,100,200,400,1000} trên 1,000 câu sample: % câu có ≥1 positive chunk, median positives/câu, median rank negative (skip 5 hạng đầu, dedup 2 chunk/doc, cap 14) → `artifacts/sweep_chunk_n.json`; chốt N trước khi đổi mining sang chunk-level |
+| `benchmark-reranker` | T4 | out-pairs | 1,024 pairs + 30 steps, max_length=2048 (khớp chunk), batch=8/GPU, **gradient checkpointing ON** (lần chạy đầu không bật → OOM 14.34/14.56 GiB ngay step 0); log tokenize/train riêng, không push adapter |
+| `benchmark-reranker-b16` | T4 | out-pairs | như trên với batch=16/GPU, grad-acc=1, gradient checkpointing ON; chạy khi b8 không OOM |
 | `index-dense` | T4 | data | → push `out-index` |
-| `train-reranker` | T4 | out-pairs | → push `out-reranker` |
+| `train-reranker` | T4 | out-pairs | LoRA q/k/v r=16, 1 epoch, **1 pos + 1 neg/câu** (`--pos-per-question 1 --neg-per-question 1` → 13,496 pairs từ 6,748 câu, coverage 100%, ~6h), max_length=2048, batch 8, gradient checkpointing; → push `out-reranker` |
 | `predict-ir-sparse` | CPU | data | submission sparse-only |
 | `predict-ir-qwen` | T4 | data | submission sparse + Qwen3-Reranker-0.6B zero-shot (80 candidate, 2048 tokens, passage 4500 chars, content cap 1MB, không cần train/index) |
 | `predict-ir-bge` | T4 | data | submission sparse + BGE-reranker-v2-m3 zero-shot (40 candidate theo benchmark, 2048 tokens, blend 0.25) |
@@ -141,10 +143,17 @@ liệu.
 
 ### Contract artifact pairs
 
-`mine-reranker-pairs` tạo `artifacts/training_pairs.jsonl` từ top candidate
-sparse, gồm positive và hard-negative passages. Dataset `out-pairs` lưu file ở
-root; khi mount vào kernel train, file được khôi phục tại
-`artifacts/training_pairs.jsonl`, đúng path của `train-reranker`.
+`mine-reranker-pairs` tạo `artifacts/training_pairs.jsonl` bằng **chunk-level
+mining** (chốt N=100 từ step `sweep-chunk-n`): với mỗi câu hỏi lấy top-100
+chunk theo điểm sparse (`score_chunks`), chunk thuộc doc trong answer →
+positive (giữ mọi chunk, không dedup — dạy max-pool), chunk sai → negative
+(skip 5 chunk hạng đầu — `chunk_neg_min_rank`, tránh false negative
+near-duplicate theo recipe FlagEmbedding/DRILL; dedup 2 chunk/doc; random
+sample 14 trong window, seed từ config); câu không có chunk positive nào trong
+top-100 bị skip (không fabricate). `retrieval_score` = điểm word+char raw của
+chunk. Dataset `out-pairs` lưu file ở root; khi mount vào kernel train, file
+được khôi phục tại `artifacts/training_pairs.jsonl`, đúng path của
+`train-reranker`.
 
 ### Contract artifact reranker
 

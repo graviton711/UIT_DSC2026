@@ -73,7 +73,24 @@ class HybridRanker:
             candidate_indices = initial_order[:candidate_k]
             candidate_documents = [self.documents[index] for index in candidate_indices]
             candidate_retrieval = [float(combined[index]) for index in candidate_indices]
-            scored = self.reranker.score(query, candidate_documents, candidate_retrieval)
+            chunk_k = int(self.reranker_config.get("chunk_k", 0))
+            if chunk_k > 0 and hasattr(self.reranker, "score_chunks"):
+                chunk_scores = self.lexical.score_chunks(query)
+                groups = self.lexical.best_chunk_texts(
+                    query, candidate_documents, k=chunk_k, scores=chunk_scores
+                )
+                flat_passages = [text for group in groups for text in group]
+                flat_scores = self.reranker.score_chunks(query, flat_passages)
+                scored = np.empty(len(candidate_documents), dtype=np.float32)
+                offset = 0
+                for index, group in enumerate(groups):
+                    if not group:
+                        scored[index] = 0.0
+                        continue
+                    scored[index] = flat_scores[offset : offset + len(group)].max()
+                    offset += len(group)
+            else:
+                scored = self.reranker.score(query, candidate_documents, candidate_retrieval)
             blend = float(self.reranker_config.get("retrieval_blend", 0.2))
             candidate_final = (1.0 - blend) * scored + blend * combined[candidate_indices]
             # Every reranked candidate must remain above the un-reranked tail even when

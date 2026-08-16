@@ -23,6 +23,10 @@ reranker:
   type: feature
   model_path: artifacts/feature_reranker.joblib
   candidate_k: 100
+  chunk_k: 1
+  chunk_n: 100
+  chunk_neg_dedup: 2
+  chunk_neg_min_rank: 5
   retrieval_blend: 0.25
 output:
   top_k: 5

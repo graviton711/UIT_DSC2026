@@ -123,6 +123,7 @@ class LexicalRetriever:
         self.config = config
         self.cache_dir = Path(cache_dir) if cache_dir else None
         self.documents: list[Document] = []
+        self.chunks: list[Any] = []
         self.word_vectorizer = TfidfVectorizer(
             tokenizer=tokenize,
             token_pattern=None,
@@ -153,6 +154,7 @@ class LexicalRetriever:
         logger = get_logger("indexing")
         self.documents = documents
         chunks, _ = load_chunks(documents, self.config.get("chunking"), self.cache_dir)
+        self.chunks = chunks
         doc_index = {document.document_id: index for index, document in enumerate(documents)}
         self.chunk_document_indices = np.asarray(
             [doc_index[chunk.doc_id] for chunk in chunks], dtype=np.int32
@@ -232,6 +234,49 @@ class LexicalRetriever:
         chunk_char = np.asarray((self.char_matrix @ char_query).toarray()).reshape(-1)
         references = _reference_scores(query, self.reference_index, len(self.documents))
         return _minmax(self._pool_chunks(chunk_word)), _minmax(self._pool_chunks(chunk_char)), references
+
+    def score_chunks(self, query: str) -> np.ndarray:
+        """Điểm word+char của TỪNG chunk (trước max-pool) — dùng chọn passage cho reranker."""
+        if self.word_matrix is None or self.char_matrix is None:
+            raise RuntimeError("LexicalRetriever chưa được fit")
+        word_query = self.word_vectorizer.transform([query]).T.tocsc()
+        char_query = self.char_vectorizer.transform([normalize_text(query)]).T.tocsc()
+        chunk_word = np.asarray((self.word_matrix @ word_query).toarray()).reshape(-1)
+        chunk_char = np.asarray((self.char_matrix @ char_query).toarray()).reshape(-1)
+        return chunk_word + chunk_char
+
+    def best_chunk_texts(
+        self,
+        query: str,
+        documents: list[Document],
+        k: int = 1,
+        scores: np.ndarray | None = None,
+    ) -> list[list[str]]:
+        """Top-k chunk text của mỗi doc theo điểm sparse — nguyên liệu trực tiếp cho reranker.
+
+        `scores` tùy chọn tránh tính lại matmul khi caller đã gọi `score_chunks`
+        (xem `HybridRanker.rank`). Text trả về dạng `"title\\ncontent"`.
+        """
+        if k < 1:
+            raise ValueError("k phải là số nguyên dương")
+        if scores is None:
+            scores = self.score_chunks(query)
+        doc_index = {document.document_id: index for index, document in enumerate(documents)}
+        texts: list[list[str]] = []
+        for document in documents:
+            mask = self.chunk_document_indices == doc_index[document.document_id]
+            candidates = np.nonzero(mask)[0]
+            if not len(candidates):
+                fallback = f"{document.title}\n{document.content[:3000]}".strip()
+                texts.append([fallback])
+                continue
+            top = min(k, len(candidates))
+            selected = candidates[np.argpartition(-scores[candidates], top - 1)[:top]]
+            selected = selected[np.argsort(-scores[selected])]
+            texts.append(
+                [f"{self.chunks[int(i)].title}\n{self.chunks[int(i)].content}".strip() for i in selected]
+            )
+        return texts
 
     def metadata_scores_all(self, query: str) -> np.ndarray:
         if self.metadata_active is None:

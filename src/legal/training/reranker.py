@@ -20,8 +20,38 @@ from legal.utils.models import Document, Question
 
 from .pairs import mine_training_pairs
 
-
 logger = logging.getLogger("legal.training.reranker")
+
+
+def _cap_pairs_per_question(
+    rows: list[dict[str, Any]],
+    pos_per_question: int | None,
+    neg_per_question: int | None,
+) -> list[dict[str, Any]]:
+    """Giữ tối đa P positive + N negative đầu tiên của mỗi câu.
+
+    Duy trì 100% coverage câu thay vì cắt ngang file (`--max-train-samples`).
+    Thứ tự trong file: random negatives → positive chunks (theo sparse rank)
+    → negative chunks (đã random sample khi mine) — nên vị trí đầu của mỗi
+    nhóm chính là mẫu ưu tiên thiết kế.
+    """
+    if pos_per_question is None and neg_per_question is None:
+        return rows
+    kept: list[dict[str, Any]] = []
+    seen_pos: dict[str, int] = {}
+    seen_neg: dict[str, int] = {}
+    for row in rows:
+        key = row["question_id"]
+        if int(row["label"]):
+            limit = pos_per_question
+            seen = seen_pos
+        else:
+            limit = neg_per_question
+            seen = seen_neg
+        if limit is None or seen.get(key, 0) < limit:
+            seen[key] = seen.get(key, 0) + 1
+            kept.append(row)
+    return kept
 
 
 def train_feature_reranker(
@@ -150,6 +180,8 @@ def train_transformer_reranker(
     save_steps: int | None = None,
     save_total_limit: int = 2,
     gradient_checkpointing: bool = False,
+    pos_per_question: int | None = None,
+    neg_per_question: int | None = None,
 ) -> None:
     try:
         import torch
@@ -172,6 +204,7 @@ def train_transformer_reranker(
                 rows.append(json.loads(line))
     if not rows:
         raise ValueError("File pair rỗng")
+    rows = _cap_pairs_per_question(rows, pos_per_question, neg_per_question)
     if max_train_samples is not None:
         rows = rows[:max_train_samples]
         if not rows:
