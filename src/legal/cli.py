@@ -17,6 +17,7 @@ from legal.generation.submission import (
 from legal.generation.submission import (
     validate_submission as qa_validate_submission,
 )
+from legal.retrieval.audit import run_audit
 from legal.retrieval.evaluation import evaluate_candidate_recall, evaluate_rankings
 from legal.retrieval.pipeline import RetrievalPipeline
 from legal.retrieval.submission import (
@@ -302,6 +303,33 @@ def command_ir_evaluate_candidates(args) -> None:
     _print(metrics)
 
 
+def command_ir_audit(args) -> None:
+    config = load_config(args.config, args.override)
+    logger = _setup_logging(config)
+    documents = _load_documents(config)
+    if args.questions:
+        with stage(logger, f"load {args.questions}"):
+            questions = load_questions(
+                project_path(config, args.questions), require_labels=True
+            )
+    else:
+        questions = _load_ir_questions(config, "train_questions", True)
+    with stage(logger, "fit retrieval pipeline"):
+        pipeline = RetrievalPipeline(config, documents)
+    reranker_config = config.get("reranker", {})
+    with stage(logger, "audit misses + xuất samples"):
+        report = run_audit(
+            pipeline,
+            questions,
+            project_path(config, args.output),
+            candidate_k=int(reranker_config.get("candidate_k", 80)),
+            top_k=args.top_k or int(config["output"].get("top_k", 5)),
+            sample_non_gold=args.sample_non_gold,
+            sample_gold_chunks=args.sample_gold_chunks,
+        )
+    _print(report)
+
+
 def command_ir_cross_validate(args) -> None:
     config = load_config(args.config, args.override)
     logger = _setup_logging(config)
@@ -530,6 +558,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="(IR) Các mốc K cách nhau bởi dấu phẩy, vd: 5,40,80,250",
     )
     evaluate_candidates.set_defaults(func=command_ir_evaluate_candidates, task="ir")
+
+    audit = subparsers.add_parser(
+        "audit",
+        help="(IR) Audit misses trên dev: phân loại nguyên nhân + xuất samples đọc tay",
+    )
+    _add_common_args(audit)
+    audit.add_argument("--questions", help="(IR) File câu hỏi dev (vd data/legalir/dev_500.json)")
+    audit.add_argument("--output", default="artifacts/audit", help="Thư mục chứa report + samples")
+    audit.add_argument("--top-k", type=int, choices=(3, 4, 5), help="(IR) Số answer mỗi câu")
+    audit.add_argument(
+        "--sample-non-gold",
+        type=int,
+        default=30,
+        help="Số mẫu doc chiếm chỗ top-5 (non-gold) để review tay",
+    )
+    audit.add_argument(
+        "--sample-gold-chunks",
+        type=int,
+        default=50,
+        help="Số mẫu passage đại diện của gold bị miss để đo label noise",
+    )
+    audit.set_defaults(func=command_ir_audit, task="ir")
 
     predict = subparsers.add_parser("predict", help="Tạo submission.json và submission.zip")
     _add_common_args(predict)

@@ -211,6 +211,25 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-reranker-micro"],
         None,
     ),
+    "audit-ir-dev": (
+        "ir",
+        (
+            "audit --config configs/ir_baseline.yaml "
+            "--override reranker.type=transformer "
+            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
+            "--override reranker.candidate_k=40 "
+            "--override reranker.batch_size=4 "
+            "--override reranker.max_length=2048 "
+            "--override reranker.retrieval_blend=0.25 "
+            "--questions data/legalir/dev_500.json "
+            "--output artifacts/audit "
+            "--sample-non-gold 30 --sample-gold-chunks 50"
+        ),
+        3,
+        True,
+        ["data", "out-reranker-micro"],
+        None,
+    ),
     "predict-ir-sparse": (
         "ir",
         "predict --config configs/ir_baseline.yaml --override reranker.type=none",
