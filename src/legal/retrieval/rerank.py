@@ -108,7 +108,9 @@ class TransformerReranker:
                 from peft import AutoPeftModelForSequenceClassification
             except ImportError as exc:
                 raise RuntimeError("Model là PEFT adapter; cần cài package peft") from exc
-            self.model = AutoPeftModelForSequenceClassification.from_pretrained(model_path)
+            self.model = AutoPeftModelForSequenceClassification.from_pretrained(
+                model_path, num_labels=1
+            )
         else:
             self.model = AutoModelForSequenceClassification.from_pretrained(
                 model_path, trust_remote_code=True

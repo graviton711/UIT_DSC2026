@@ -146,6 +146,7 @@ class LexicalRetriever:
         self.word_matrix = None
         self.char_matrix = None
         self.chunk_document_indices: np.ndarray | None = None
+        self.document_indices: dict[str, int] = {}
         self.reference_index: dict[str, dict[str, list[int]]] = {}
         self.metadata_index: dict[str, dict[str, list[int]]] = {}
         self.metadata_active: np.ndarray | None = None
@@ -156,6 +157,7 @@ class LexicalRetriever:
         chunks, _ = load_chunks(documents, self.config.get("chunking"), self.cache_dir)
         self.chunks = chunks
         doc_index = {document.document_id: index for index, document in enumerate(documents)}
+        self.document_indices = doc_index
         self.chunk_document_indices = np.asarray(
             [doc_index[chunk.doc_id] for chunk in chunks], dtype=np.int32
         )
@@ -261,10 +263,17 @@ class LexicalRetriever:
             raise ValueError("k phải là số nguyên dương")
         if scores is None:
             scores = self.score_chunks(query)
-        doc_index = {document.document_id: index for index, document in enumerate(documents)}
         texts: list[list[str]] = []
         for document in documents:
-            mask = self.chunk_document_indices == doc_index[document.document_id]
+            # BUG cũ: map theo enumerate(documents) (input 40 candidates → index
+            # 0..39) trong khi chunk_document_indices là index GLOBAL trong corpus
+            # → lấy nhầm chunks của corpus[0..39]. Phải map qua self.document_indices.
+            index = self.document_indices.get(document.document_id)
+            if index is None:
+                fallback = f"{document.title}\n{document.content[:3000]}".strip()
+                texts.append([fallback])
+                continue
+            mask = self.chunk_document_indices == index
             candidates = np.nonzero(mask)[0]
             if not len(candidates):
                 fallback = f"{document.title}\n{document.content[:3000]}".strip()

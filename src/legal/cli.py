@@ -225,7 +225,8 @@ def command_ir_train_transformer(args) -> None:
             save_total_limit=args.save_total_limit,
             gradient_checkpointing=args.gradient_checkpointing,
             pos_per_question=args.pos_per_question,
-            neg_per_question=args.neg_per_question,
+            neg_hard_per_question=args.neg_hard_per_question,
+            neg_random_per_question=args.neg_random_per_question,
         )
 
 
@@ -267,7 +268,13 @@ def command_ir_evaluate(args) -> None:
     config = load_config(args.config, args.override)
     logger = _setup_logging(config)
     documents = _load_documents(config)
-    questions = _load_ir_questions(config, "train_questions", True)
+    if args.questions:
+        with stage(logger, f"load {args.questions}"):
+            questions = load_questions(
+                project_path(config, args.questions), require_labels=True
+            )
+    else:
+        questions = _load_ir_questions(config, "train_questions", True)
     top_k = args.top_k or int(config["output"].get("top_k", 5))
     with stage(logger, "fit retrieval pipeline"):
         pipeline = RetrievalPipeline(config, documents)
@@ -508,7 +515,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     evaluate = subparsers.add_parser("evaluate", help="Đánh giá trên train/validation set")
     _add_common_args(evaluate)
-    evaluate.add_argument("--questions", help="(QA) File câu hỏi để đánh giá")
+    evaluate.add_argument("--questions", help="(QA/IR) File câu hỏi để đánh giá (IR: thay thế train_questions, vd dev set)")
     evaluate.add_argument("--submission", help="(QA) Đánh giá submission có sẵn thay vì predict")
     evaluate.add_argument("--top-k", type=int, choices=(3, 4, 5), help="(IR) Số answer mỗi câu")
     evaluate.set_defaults(func=None)
@@ -599,17 +606,22 @@ def build_parser() -> argparse.ArgumentParser:
     transformer.add_argument(
         "--gradient-checkpointing",
         action="store_true",
-        help="Bật gradient checkpointing (tốn ~20-35% throughput; chỉ cần khi memory-bound)",
+        help="Bật gradient checkpointing (tốn ~20-35%% throughput; chỉ cần khi memory-bound)",
     )
     transformer.add_argument(
         "--pos-per-question",
         type=int,
-        help="Giữ tối đa N positive đầu tiên mỗi câu (coverage 100% thay vì cắt ngang file)",
+        help="Giữ tối đa N positive đầu tiên mỗi câu (coverage 100%% thay vì cắt ngang file)",
     )
     transformer.add_argument(
-        "--neg-per-question",
+        "--neg-hard-per-question",
         type=int,
-        help="Giữ tối đa N negative đầu tiên mỗi câu (coverage 100% thay vì cắt ngang file)",
+        help="Giữ tối đa N hard negative đầu tiên mỗi câu (retrieval_score > 0; coverage 100%%)",
+    )
+    transformer.add_argument(
+        "--neg-random-per-question",
+        type=int,
+        help="Giữ tối đa N random negative đầu tiên mỗi câu (retrieval_score == 0; coverage 100%%)",
     )
     transformer.set_defaults(func=command_ir_train_transformer, task="ir")
 
