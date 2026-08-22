@@ -52,14 +52,113 @@ Lưu ý: `configs/ir_competitive.yaml` mặc định `candidate_k=80` — khi d�
 | sparse-only | tranminhkhoi | 2026-08-08 23:24 | 882812 | 0.8153 | 0.174 |
 | Qwen3-Reranker-0.6B zero-shot top-80 (75% Qwen + 25% sparse) | — | 2026-08-09 | — | 0.7698 | 0.1636 |
 | BGE-reranker-v2-m3 zero-shot top-40 (75% BGE + 25% sparse) | — | 2026-08-09 | — | 0.7923 | 0.1692 |
+| BGE LoRA v1 — 1 pos + 1 neg/câu (844 steps) | — | 2026-08-16 | — | **0.1209** | 0.027 |
+| BGE LoRA v2 — 1 pos + 1 hard neg/câu, 844 steps, fix num_labels | — | 2026-08-17 | — | **0.8091** | 0.1728 |
+| BGE LoRA micro — 1 pos + 5 hard/câu, 844 steps, pairs v3, post-fix | — | 2026-08-17 | — | **0.8782** | 0.1886 |
 
-**Kết luận:** cả 2 reranker zero-shot đều thua sparse-only. BGE hơn Qwen
-(+2.25 recall) nhưng vẫn thấp hơn sparse (-2.3 recall). Xác nhận: zero-shot
-cross-encoder trên domain pháp luật Việt gây tác dụng ngược — relevant doc
-có trong top-40 (Recall@40 = 0.9597) nhưng reranker chưa train xếp hạng tệ
-hơn thứ tự sparse. Đường còn lại: fine-tune với hard-negative pairs
-(paper chuẩn, +13-23% MRR). Lưu ý: bản BGE này chạy fp32 + batch 4 + passage
-không cap — không phải config đã tối ưu, nhưng hướng đi không đổi.
+> ⚠️ Các số 0.7698 / 0.7923 / 0.8091 / 0.1209 đo trên input CHUNKS RÁC
+> (bug `best_chunk_texts` — xem section bên dưới) → không còn ý nghĩa đánh
+> giá model. Số tin cậy: sparse 0.8153 (public) + micro 0.8727 (dev post-fix)
+> + micro 0.8782 (public post-fix).
+
+**Kết luận:** fine-tune hard-negative pairs là đường đúng — micro post-fix
+vượt sparse-only +6.29 điểm public (0.8782 vs 0.8153), precision cũng tăng
+(0.1886 > 0.174). Zero-shot (0.7698/0.7923) từng gây tác dụng ngược do
+domain pháp luật Việt — nhưng số đó đo trên input rác nên không còn ý nghĩa
+so sánh; mấu chốt: relevant doc nằm trong top-40 (Recall@40 = 0.9597) và
+fine-tune tận dụng được ceiling đó.
+
+LoRA v1 (0.1209 ≈ random top-5 trong 40 candidates) là hậu quả 2 fatal bugs
+đã sửa, KHÔNG phải bằng chứng fine-tune vô dụng:
+1. **Head mismatch**: train `num_labels=1` nhưng predict load adapter không
+   truyền `num_labels=1` → head 2 chiều mặc định → classifier đã train bị bỏ
+   qua/khởi tạo sai → score nhiễu. Đã fix: `rerank.py` load adapter với
+   `num_labels=1`.
+2. **Cắt mất 100% hard negatives**: thứ tự file = [random negs → pos → hard
+   negs], `_cap_pairs_per_question` giữ neg đầu = random (14.3% negatives) →
+   model chỉ học "pos vs chunk không liên quan hoàn toàn", loss tụt 7.9e-6
+   (học vẹt 13.5K cặp). Đã fix: tách `--neg-hard-per-question`/`--neg-random-
+   per-question` (phân nhóm theo `retrieval_score`); train v2 = 1 pos + 1 hard
+   neg/câu, `--max-steps 844` (tránh `--epochs` bị transformers 5.x nuốt).
+
+LoRA v2 (0.8091, precision 0.1728) đã fix cả 2 bug → vượt zero-shot (+1.68)
+nhưng vẫn thua sparse (-0.62, ~6 câu/1000). Số này đo trên input chunks rác
+(bug best_chunk_texts) → không phản ánh model thật. Hướng đúng đã được xác
+nhận bằng micro post-fix (0.8782 public): 5 hard/câu tốt hơn 1 hard, và sau
+khi fix sparse chunk extraction, cùng 844 steps nhảy từ 0.8091 lên 0.8782.
+
+## Dev protocol (smoke test trước khi train full)
+
+Đo trên dev set 500 câu tách khỏi train (seed 2026) — KHÔNG đo trên train
+questions (bị nhiễm memorize, v1 đã chứng minh recall train vô nghĩa):
+
+| Setup | Recall@5 | Ghi chú |
+|---|---|---|
+| sparse-only anchor (local CPU, `evaluate --questions data/legalir/dev_500.json`) | **0.815** | khớp public 0.8153 |
+| v3-micro — 844 steps pairs v3 (1 pos + 5 hard, 37,619 pairs) | **0.818** | đo SAI: input chunks rác (bug best_chunk_texts) — số vô hiệu |
+| **v3-micro (sau fix bug chunk)** | **0.8727** | precision 0.1816; cùng adapter micro, chỉ eval lại trên input đúng — GPU 62 phút |
+
+Kết quả post-fix (2026-08-17): **0.8727 / 0.1816** trên 500 câu dev —
+**+5.7 so anchor sparse** (+5.5 so bản đo sai). Precision cũng tăng
+(0.1816 > 0.1696) → xếp hạng thật sự tốt hơn, không phải nhiễu. Bug chunk là
+nguyên nhân duy nhất của "trần 0.80" — xác nhận hướng fine-tune đúng.
+
+Lưu ý: mọi số public cũ (zero-shot 0.7923/0.7698, v2 0.8091, v1 0.1209) đều
+đo trên input sai → KHÔNG còn ý nghĩa đánh giá model. Số tin cậy:
+sparse 0.8153 (public), micro 0.8727 (dev post-fix), **micro 0.8782 (public
+post-fix)**.
+
+Tương quan dev↔public rất chặt: micro 0.8727 (dev 500 câu) vs 0.8782
+(public 2,000 câu) — chênh +0.0055, nhỏ hơn nhiễu 1σ của dev (≈±1.7%).
+→ dev protocol đủ tin cậy để dự đoán full v3.
+
+## ⚠️ BUG CHÍ MẠNG: best_chunk_texts đọc nhầm chunks lúc inference (đã fix 2026-08-17)
+
+`LexicalRetriever.best_chunk_texts` (src/legal/indexing/sparse.py) map
+`document_id → index` theo `enumerate(documents)` của **input** (40 candidates
+→ index 0..39), trong khi `chunk_document_indices` fit trên TOÀN corpus
+(0..8531) → mask khớp nhầm chunks của **corpus[0..39]** (40 docs cố định đầu
+thư viện) thay vì candidates thật.
+
+**Ảnh hưởng:** MỌI inference dùng `chunk_k > 0` — zero-shot BGE/Qwen
+(0.7923/0.7698), LoRA v2 (0.8091), micro-v3 (0.818): reranker chấm 75% điểm
+(blend 0.25) trên chunks rác cố định → giải thích chính xác vì sao mọi bản
+thọt quanh 0.80–0.82 dù ceiling 0.9597.
+
+**Training KHÔNG dính:** positives + hard negatives (`pairs.py` lấy
+`chunk_texts[chunk_index]` theo global index) → model v2/micro đã học ĐÚNG.
+Chỉ random negatives (`pairs.py` gọi `best_chunk_texts`) dính — 13,496 rows
+có passage = chunk của corpus[0..1] (đã verify bằng chứng cứng: 13,494/13,496
+mang document_id khác) — nhưng v2/v3 train `--neg-random-per-question 0` nên
+không ảnh hưởng.
+
+**Fix (1 dòng):** map qua `self.document_indices` (build trong `fit`) thay vì
+`enumerate(input)`. Đã fix + 61 tests pass. Adapter đã train (v2/micro) học
+ĐÚNG — chỉ inference bị nhìn input rác → eval lại dev sau fix: **0.8727**
+(xem dev protocol bên trên).
+
+Kỳ vọng cập nhật (sau khi có số post-fix 0.8727): micro chỉ thấy **1/3 dữ
+liệu** (844/2530 steps) mà đã +5.7 so sparse → full v3 (2530 steps, 3x pairs,
+5 hard đã sort theo retrieval_score) kỳ vọng **0.88–0.90**, mục tiêu 0.89+
+khả thi. Lever còn lại nếu thiếu: pos chunks 2–3/câu (median 11 pos, mới dùng
+1), random negatives (chuẩn paper BGE), 2 lượt data, dense retrieval (nâng
+ceiling > 0.9597). Model lớn hơn (Qwen3-Reranker-4B/8B / ensemble) chỉ cần
+khi các lever trên hết tác dụng.
+
+Quyết định (2026-08-17): micro post-fix dev **0.8727 ≥ 0.815** → vượt gating.
+Đã submit public: **micro = 0.8782 / 0.1886** (+6.29 so sparse) — xác nhận
+tương quan dev↔public. Bước kế: full v3 (`train-reranker`: `--max-steps 2530`,
+`--pairs training_pairs_v3_full.jsonl` = 40,475 pairs = 6,748 câu × 1 pos +
+5 hard đã sort theo retrieval_score, ≈ 9-10h) → `predict-ir-rerank` → submit.
+
+Dự đoán gain full v3 khiêm tốn hơn "3x data" (câu mới chỉ +7.6%, còn lại là
+hard đa dạng cho câu cũ; cross-encoder fine-tune diminishing returns nhanh):
+**+0.5 đến +2.0** → full v3 ≈ 0.883-0.898. Nếu chưa đủ 0.90, lever theo thứ tự
+gain/cost: pos chunks 2-3/câu (+0.8-1.8, ~11h), 2 lượt data 5,060 steps
+(+0.5-1.5, ~19h 2 session), blend tune 0.25→0.30-0.35 (+0.2-0.4, ~1h predict
+lại), ensemble micro + full (+0.3-0.5), cuối cùng mới là model lớn hơn
+(Qwen3-Reranker-4B LoRA — 8GB bf16 có thể fit T4 16GB với gradient
+checkpointing, chưa benchmark, rủi ro OOM).
 
 ## Sweep N chunk candidate (chunk-level mining)
 

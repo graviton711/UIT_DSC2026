@@ -56,6 +56,8 @@ def run(command: list[str], timeout: int | None = None) -> int:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         bufsize=1,
     )
     assert process.stdout is not None
@@ -181,6 +183,13 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-pairs → artifacts/training_pairs.jsonl")
         else:
             LOGGER.warning("Không mount được legalir-out-pairs — thiếu training pairs")
+    if "out-pairs-v3" in MOUNTS:
+        source = find_input("legalir-out-pairs-v3")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-pairs-v3 → artifacts/training_pairs_v3.jsonl")
+        else:
+            LOGGER.warning("Không mount được legalir-out-pairs-v3 — thiếu training pairs v3")
     if "out-reranker" in MOUNTS:
         source = find_input("legalir-out-reranker")
         if source is not None:
@@ -188,6 +197,13 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-reranker → artifacts/models/")
         else:
             LOGGER.warning("Không mount được legalir-out-reranker — bắt đầu không có model")
+    if "out-reranker-micro" in MOUNTS:
+        source = find_input("legalir-out-reranker-micro")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-reranker-micro → artifacts/models/")
+        else:
+            LOGGER.warning("Không mount được legalir-out-reranker-micro — bắt đầu không có model micro")
 
 
 def install_deps() -> None:
@@ -237,7 +253,9 @@ def push_dataset(name: str) -> None:
     slug = {
         "out-index": "legalir-out-index",
         "out-pairs": "legalir-out-pairs",
+        "out-pairs-v3": "legalir-out-pairs-v3",
         "out-reranker": "legalir-out-reranker",
+        "out-reranker-micro": "legalir-out-reranker-micro",
     }[name]
     owner = os.environ.get("KAGGLE_USERNAME", "")
     if not owner:
@@ -255,7 +273,11 @@ def push_dataset(name: str) -> None:
         sources = [OUTPUT_DIR / "artifacts" / "training_pairs.jsonl"]
         sources = [s for s in sources if s.is_file()]
         title = "LegalIR reranker training pairs"
-    elif name == "out-reranker":
+    elif name == "out-pairs-v3":
+        sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v3.jsonl"]
+        sources = [s for s in sources if s.is_file()]
+        title = "LegalIR reranker training pairs v3 (pos 1 + hard 5)"
+    elif name == "out-reranker" or name == "out-reranker-micro":
         # Keep the dataset layout `models/reranker-lora/...`; mounting it into
         # PROJECT_DIR/artifacts restores the CLI path
         # `artifacts/models/reranker-lora` used by predict-ir-rerank.
@@ -317,6 +339,8 @@ def push_dataset(name: str) -> None:
             ["kaggle", "datasets", "status", dataset_full, "--format", "json"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
             check=False,
         )

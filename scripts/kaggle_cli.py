@@ -169,15 +169,47 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     "train-reranker": (
         "ir",
         (
-            "train-transformer --pairs artifacts/training_pairs.jsonl "
+            "train-transformer --pairs artifacts/training_pairs_v3_full.jsonl "
             "--output artifacts/models/reranker-lora --max-length 2048 "
-            "--gradient-checkpointing --epochs 1 "
-            "--pos-per-question 1 --neg-per-question 1"
+            "--gradient-checkpointing --max-steps 2530 --batch-size 16 "
+            "--gradient-accumulation 1 --save-steps 400 "
+            "--pos-per-question 1 --neg-hard-per-question 5 --neg-random-per-question 0"
         ),
         8,
         True,
-        ["out-pairs"],
+        ["data", "out-pairs-v3"],
         "out-reranker",
+    ),
+    "train-reranker-micro": (
+        "ir",
+        (
+            "train-transformer --pairs artifacts/training_pairs_v3.jsonl "
+            "--output artifacts/models/reranker-lora-micro --max-length 2048 "
+            "--gradient-checkpointing --max-steps 844 --batch-size 16 "
+            "--gradient-accumulation 1 --save-steps 400 "
+            "--pos-per-question 1 --neg-hard-per-question 5 --neg-random-per-question 0"
+        ),
+        8,
+        True,
+        ["data", "out-pairs-v3"],
+        "out-reranker-micro",
+    ),
+    "eval-ir-reranker-dev": (
+        "ir",
+        (
+            "evaluate --config configs/ir_baseline.yaml "
+            "--override reranker.type=transformer "
+            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
+            "--override reranker.candidate_k=40 "
+            "--override reranker.batch_size=4 "
+            "--override reranker.max_length=2048 "
+            "--override reranker.retrieval_blend=0.25 "
+            "--questions data/legalir/dev_500.json"
+        ),
+        3,
+        True,
+        ["data", "out-reranker-micro"],
+        None,
     ),
     "predict-ir-sparse": (
         "ir",
@@ -229,12 +261,33 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     "predict-ir-rerank": (
         "ir",
         (
-            "predict --config configs/ir_competitive.yaml "
-            "--override reranker.model_path=artifacts/models/reranker-lora"
+            "predict --config configs/ir_baseline.yaml "
+            "--override reranker.type=transformer "
+            "--override reranker.model_path=artifacts/models/reranker-lora "
+            "--override reranker.candidate_k=40 "
+            "--override reranker.batch_size=4 "
+            "--override reranker.max_length=2048 "
+            "--override reranker.retrieval_blend=0.25"
         ),
         8,
         True,
-        ["data", "out-index", "out-reranker"],
+        ["data", "out-reranker"],
+        None,
+    ),
+    "predict-ir-rerank-micro": (
+        "ir",
+        (
+            "predict --config configs/ir_baseline.yaml "
+            "--override reranker.type=transformer "
+            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
+            "--override reranker.candidate_k=40 "
+            "--override reranker.batch_size=4 "
+            "--override reranker.max_length=2048 "
+            "--override reranker.retrieval_blend=0.25"
+        ),
+        8,
+        True,
+        ["data", "out-reranker-micro"],
         None,
     ),
     "predict-qa": (
@@ -255,7 +308,18 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
     "data": ("legalir-data", [ROOT / "data" / "legalir", ROOT / "data" / "legalqa"]),
     "out-index": ("legalir-out-index", [ROOT / "data" / "out" / "index"]),
     "out-pairs": ("legalir-out-pairs", [ROOT / "data" / "out" / "pairs"]),
+    "out-pairs-v3": (
+        "legalir-out-pairs-v3",
+        [
+            ROOT / "data" / "out" / "pairs-v3" / "training_pairs_v3.jsonl",
+            ROOT / "data" / "out" / "pairs-v3" / "training_pairs_v3_full.jsonl",
+        ],
+    ),
     "out-reranker": ("legalir-out-reranker", [ROOT / "data" / "out" / "reranker"]),
+    "out-reranker-micro": (
+        "legalir-out-reranker-micro",
+        [ROOT / "data" / "out" / "reranker-micro"],
+    ),
 }
 
 
@@ -301,6 +365,8 @@ def kaggle(
         ["kaggle", *args],
         env=kaggle_env(),
         text=True,
+        encoding="utf-8",
+        errors="replace",
         capture_output=capture,
         check=False,
     )
@@ -453,6 +519,12 @@ def cmd_push_dataset(name: str) -> None:
     staging = KAGGLE_DIR / "dataset-stage" / slug
     staging.mkdir(parents=True, exist_ok=True)
     for source in sources:
+        if source.is_file():
+            target = staging / source.name
+            if target.exists():
+                target.unlink()
+            shutil.copy2(source, target)
+            continue
         if not source.is_dir():
             logger.warning("Bỏ qua %s (chưa tồn tại)", source)
             continue
