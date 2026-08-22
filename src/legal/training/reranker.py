@@ -26,31 +26,36 @@ logger = logging.getLogger("legal.training.reranker")
 def _cap_pairs_per_question(
     rows: list[dict[str, Any]],
     pos_per_question: int | None,
-    neg_per_question: int | None,
+    neg_hard_per_question: int | None,
+    neg_random_per_question: int | None,
 ) -> list[dict[str, Any]]:
-    """Giữ tối đa P positive + N negative đầu tiên của mỗi câu.
+    """Giữ tối đa P positive + H hard negative + R random negative mỗi câu.
 
     Duy trì 100% coverage câu thay vì cắt ngang file (`--max-train-samples`).
-    Thứ tự trong file: random negatives → positive chunks (theo sparse rank)
-    → negative chunks (đã random sample khi mine) — nên vị trí đầu của mỗi
-    nhóm chính là mẫu ưu tiên thiết kế.
+    Positives giữ theo thứ tự sparse rank (file đã sort desc). Hard negatives
+    mỗi câu được sort theo `retrieval_score` DESC rồi giữ H đầu — lấy 5 hard
+    cạnh tranh nhất (thứ tự gốc trong file là random sample từ window, KHÔNG
+    phản ánh độ khó). Hard/random phân nhóm theo `retrieval_score`: score > 0
+    = hard (liên quan vừa phải), score == 0 = random (không liên quan hoàn
+    toàn). Thứ tự rows xuất ra không quan trọng (Trainer shuffle).
     """
-    if pos_per_question is None and neg_per_question is None:
+    if pos_per_question is None and neg_hard_per_question is None and neg_random_per_question is None:
         return rows
-    kept: list[dict[str, Any]] = []
-    seen_pos: dict[str, int] = {}
-    seen_neg: dict[str, int] = {}
+    by_question: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
-        key = row["question_id"]
-        if int(row["label"]):
-            limit = pos_per_question
-            seen = seen_pos
-        else:
-            limit = neg_per_question
-            seen = seen_neg
-        if limit is None or seen.get(key, 0) < limit:
-            seen[key] = seen.get(key, 0) + 1
-            kept.append(row)
+        by_question.setdefault(row["question_id"], []).append(row)
+    kept: list[dict[str, Any]] = []
+    for group in by_question.values():
+        positives = [row for row in group if int(row["label"])]
+        hard = [row for row in group if not int(row["label"]) and row.get("retrieval_score", 0.0) > 0]
+        random_neg = [row for row in group if not int(row["label"]) and row.get("retrieval_score", 0.0) == 0]
+        if pos_per_question is not None:
+            kept.extend(positives[:pos_per_question])
+        if neg_hard_per_question is not None:
+            hard.sort(key=lambda row: row.get("retrieval_score", 0.0), reverse=True)
+            kept.extend(hard[:neg_hard_per_question])
+        if neg_random_per_question is not None:
+            kept.extend(random_neg[:neg_random_per_question])
     return kept
 
 
@@ -181,7 +186,8 @@ def train_transformer_reranker(
     save_total_limit: int = 2,
     gradient_checkpointing: bool = False,
     pos_per_question: int | None = None,
-    neg_per_question: int | None = None,
+    neg_hard_per_question: int | None = None,
+    neg_random_per_question: int | None = None,
 ) -> None:
     try:
         import torch
@@ -204,7 +210,9 @@ def train_transformer_reranker(
                 rows.append(json.loads(line))
     if not rows:
         raise ValueError("File pair rỗng")
-    rows = _cap_pairs_per_question(rows, pos_per_question, neg_per_question)
+    rows = _cap_pairs_per_question(
+        rows, pos_per_question, neg_hard_per_question, neg_random_per_question
+    )
     if max_train_samples is not None:
         rows = rows[:max_train_samples]
         if not rows:
