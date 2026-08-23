@@ -112,6 +112,39 @@ Tương quan dev↔public rất chặt: micro 0.8727 (dev 500 câu) vs 0.8782
 (public 2,000 câu) — chênh +0.0055, nhỏ hơn nhiễu 1σ của dev (≈±1.7%).
 → dev protocol đủ tin cậy để dự đoán full v3.
 
+## Audit dev misses (micro adapter, 2026-08-22)
+
+`audit-ir-dev` trên 500 câu dev (cùng config eval micro) — phân loại 71 miss:
+
+| Bucket | Số câu | Chẩn đoán |
+|---|---|---|
+| **rank_6_20** | **51** | Gold TRONG top-40 candidates, được rerank, bị xếp rank 6-20 (median 10) → **bệnh reranker thua sát nút** — lever reranker (pos 2-3, MaxP, chất liệu) đúng hướng |
+| rank_21_40 | 1 | Gold bị đẩy xuống sâu |
+| outside_candidates | 19 | Gold ngoài top-40 sparse → bệnh retrieval (nới candidate_k / cải thiện first-stage) |
+
+15/71 câu có best-gold rank ≤ 5 = **miss một phần** (câu nhiều golds, hit 1/2).
+
+**Phát hiện định tính (sample_top5_non_gold, 30 mẫu):** nhiều blocker top-5 là
+docs **liên quan thật và trả lời đúng câu hỏi** (Luật phòng chống BLGĐ 2022
+Điều 23, Luật tố tụng hành chính 2015 Điều 215 "Hậu quả kháng cáo", Luật GD
+2005 Điều 49, Thông tư 23/2019 khoảng cách chăn nuôi 150m...) nhưng KHÔNG
+được BTC đánh dấu gold → một phần miss là **label noise phía gold set**,
+không model nào cứu được. Sample gold chunks (1 mẫu do bug sparse-rank cũ):
+QCVN 02-30:2018 passage = phần tiêu đề, không chứa nội dung trả lời → xác
+nhận **label noise single-chunk** (chunk top-1 theo sparse không phải đoạn
+evidence) có thật; câu 13426 (máu gà) blocker chunk = "biểu hiện bệnh" thay
+vì "nhiệt độ bảo quản" → minh chứng thêm lúc inference.
+
+⚠️ Lần chạy đầu của `audit` phân loại sai (70/71 outside_candidates): audit
+tính lại sparse rank bằng `_retrieval_scores` sau predict — không khớp thứ
+tự thật (vd gold final_rank 1 nhưng "sparse_rank" 5957). Đã fix: phân loại
+bằng `reranker_score > 0` + `final_rank` từ rankings thật.
+
+Kết luận cho mining v4: tập trung vào **phân biệt rank 6-20** (chính là 51
+miss), không phải nới candidate — pos chunks 2-3 + MaxP + random negs + đa
+dạng hard negatives đúng trọng tâm; gold-expansion chỉ đáng làm nếu chấp
+nhận label noise BTC (bloat dữ liệu, gain không chắc).
+
 ## ⚠️ BUG CHÍ MẠNG: best_chunk_texts đọc nhầm chunks lúc inference (đã fix 2026-08-17)
 
 `LexicalRetriever.best_chunk_texts` (src/legal/indexing/sparse.py) map
