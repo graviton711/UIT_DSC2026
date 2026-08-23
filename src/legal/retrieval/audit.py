@@ -36,11 +36,14 @@ def run_audit(
     """Audit per-question misses: phân loại nguyên nhân + xuất samples đọc tay.
 
     Mỗi câu miss được xếp vào 1 bucket theo vị trí của gold doc:
-    - `outside_candidates`: gold nằm ngoài top-`candidate_k` sparse → reranker
-      không bao giờ nhìn thấy; bệnh thuộc first-stage retrieval.
-    - `rank_6_20` / `rank_21_40`: gold nằm trong candidates nhưng bị rerank
-      đẩy xuống — bệnh thuộc reranker (chunk đại diện hoặc thiếu tín hiệu
-      phân biệt gold vs non-gold tương đồng).
+    - `outside_candidates`: mọi gold không được reranker chấm (`reranker_score`
+      bằng 0 — nằm ngoài top-`candidate_k` sparse) → bệnh thuộc first-stage
+      retrieval, reranker chưa bao giờ nhìn thấy.
+    - `rank_6_20` / `rank_21_40`: gold được rerank (trong candidates) nhưng bị
+      xếp xuống dưới top-5 — bệnh thuộc reranker (chunk đại diện hoặc thiếu
+      tín hiệu phân biệt gold vs non-gold tương đồng). Phân loại dựa trên
+      `reranker_score > 0` (không gọi lại scoring — tránh sai lệch như bản cũ
+      dùng sparse rank tính lại).
 
     Hai file sample phục vụ kiểm chứng thủ công:
     - `sample_top5_non_gold.jsonl`: doc chiếm chỗ top-5 của câu miss kèm
@@ -93,30 +96,23 @@ def run_audit(
                 continue
 
             final_position = {doc_id: position + 1 for position, doc_id in enumerate(ranked_ids)}
-            combined, _, _, _, _ = hybrid._retrieval_scores(question.text)
-            sparse_position = {
-                hybrid.document_ids[int(index)]: int(index) + 1
-                for index in np.argsort(-combined, kind="stable")
-            }
+            rerank_by_id = {row.document_id: row.reranker_score for row in rows}
             gold_positions = [
                 {
                     "document_id": gold_id,
                     "final_rank": final_position.get(gold_id),
-                    "sparse_rank": sparse_position.get(gold_id),
+                    "reranked": rerank_by_id.get(gold_id, 0.0) > 0.0,
                 }
                 for gold_id in sorted(relevant)
             ]
             present = [item for item in gold_positions if item["final_rank"] is not None]
-            best_sparse_rank = min(
-                (item["sparse_rank"] for item in present if item["sparse_rank"] is not None),
-                default=None,
-            )
-            if best_sparse_rank is None:
+            reranked = [item for item in present if item["reranked"]]
+            if not present:
                 bucket = "gold_missing_from_corpus"
-            elif best_sparse_rank > candidate_k:
+            elif not reranked:
                 bucket = "outside_candidates"
             else:
-                best_final_rank = min(item["final_rank"] for item in present)
+                best_final_rank = min(item["final_rank"] for item in reranked)
                 bucket = "rank_6_20" if best_final_rank <= 20 else "rank_21_40"
             bucket_counts[bucket] += 1
 
@@ -131,7 +127,7 @@ def run_audit(
             for blocker in top_blockers:
                 if blocker["document_id"] not in relevant:
                     non_gold_rerank_scores.append(blocker["reranker_score"])
-            for item in present:
+            for item in reranked:
                 gold_row = rows[item["final_rank"] - 1]
                 gold_rerank_scores.append(gold_row.reranker_score)
 
@@ -177,11 +173,7 @@ def run_audit(
                     )
                     samples_non_gold_count += 1
             if samples_gold_count < sample_gold_chunks:
-                missed_in_candidates = [
-                    item
-                    for item in present
-                    if item["sparse_rank"] is not None and item["sparse_rank"] <= candidate_k
-                ]
+                missed_in_candidates = [item for item in reranked]
                 if missed_in_candidates:
                     item = missed_in_candidates[0]
                     gold_id = item["document_id"]
@@ -198,7 +190,7 @@ def run_audit(
                             "title": document.title,
                             "passage": passages[0][0] if passages and passages[0] else "",
                             "final_rank": item["final_rank"],
-                            "sparse_rank": item["sparse_rank"],
+                            "reranked": item["reranked"],
                             "reranker_score": round(
                                 rankings[question.question_id][item["final_rank"] - 1].reranker_score,
                                 6,
