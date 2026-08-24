@@ -99,6 +99,7 @@ questions (bị nhiễm memorize, v1 đã chứng minh recall train vô nghĩa):
 | v3-micro — 844 steps pairs v3 (1 pos + 5 hard, 37,619 pairs) | **0.818** | đo SAI: input chunks rác (bug best_chunk_texts) — số vô hiệu |
 | **v3-micro (sau fix bug chunk)** | **0.8727** | precision 0.1816; cùng adapter micro, chỉ eval lại trên input đúng — GPU 62 phút |
 | **v3-micro + MaxP chunk_k=3** (`eval-ir-reranker-dev-maxp`, batch 4) | **0.9017** | precision 0.1876; mỗi doc chấm 3 đoạn hay nhất, lấy max — xác nhận single-chunk bottleneck; ~2.4h GPU |
+| v4-micro + MaxP chunk_k=3 (`eval-ir-reranker-dev-maxp-v4`, batch 8) | 0.8957 | precision 0.1864; 2 pos + 5 hard + 1 random/câu, 49,879 pairs, DDP 1,045 steps = 2h22 — **thua mốc v3, không qua gating → bỏ hướng training-side** |
 
 Kết quả post-fix (2026-08-17): **0.8727 / 0.1816** trên 500 câu dev —
 **+5.7 so anchor sparse** (+5.5 so bản đo sai). Precision cũng tăng
@@ -158,6 +159,30 @@ Kỳ vọng v4 (thành thật): MaxP đã ăn phần lớn gain đa đoạn → 
 +0.3 đến +1.0 điểm thêm (dev ~0.905-0.915), phần còn lại của miss là label
 noise BTC + gold ngoài top-40. Tiêu chí: micro-v4 dev ≥ 0.908 → full v4;
 < 0.905 → giữ submission hiện tại.
+
+## Kết quả micro-v4: KHÔNG qua gating (2026-08-24) — dừng hướng training-side
+
+micro-v4 (2 pos + 5 hard + 1 random/câu, 49,879 pairs, 1,045 steps DDP
+2×T4 = 2h22, speedup ~1.65x vs 1 GPU) + MaxP chunk_k=3, eval dev:
+**0.8957 / 0.1864** — **thua mốc v3-MaxP (0.9017) 0.6 điểm**, dưới ngưỡng
+0.905 → không train full v4.
+
+Phân tích khả dĩ: chênh -0.6 nằm trong nhiễu dev (±1.7% 1σ) — không kết luận
+"tệ hơn" nhưng chắc chắn **không chứng minh tốt hơn**. Nguyên nhân khả dĩ:
+(a) chunk thứ 2 của doc đúng cũng có thể không chứa evidence (label noise
+không chỉ ở chunk 1) → thêm tín hiệu nhiễu; (b) random neg quá dễ loãng
+gradient hard-negatives (pos:neg đổi 1:6 → 1:7); (c) MaxP inference đã chiếm
+phần lớn gain đa đoạn — tầng training không còn dư địa dễ.
+
+Bài học: gain đa đoạn nằm ở tầng inference (MaxP), không phải tầng data.
+Submission tốt nhất giữ nguyên: **public 0.9157** (micro-v3 + MaxP).
+
+Khoảng cách tới top-1 leaderboard (~0.96): cần +4.4 — vượt trần candidate
+sparse (~0.962 trên dev, suy từ audit: 19/500 câu mọi gold ngoài top-40).
+Các lever còn lại xếp theo tiềm năng: (1) dense hybrid retrieval (code sẵn,
+config tắt — ceiling lên ~0.97-0.98), (2) fine-tune reranker lớn hơn
+(Qwen3-Reranker-4B LoRA), (3) ensemble v3+v4 + tune chunk_k/blend. Chi tiết
+chưa chốt.
 
 ## ⚠️ BUG CHÍ MẠNG: best_chunk_texts đọc nhầm chunks lúc inference (đã fix 2026-08-17)
 
