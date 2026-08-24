@@ -54,12 +54,13 @@ Lưu ý: `configs/ir_competitive.yaml` mặc định `candidate_k=80` — khi d�
 | BGE-reranker-v2-m3 zero-shot top-40 (75% BGE + 25% sparse) | — | 2026-08-09 | — | 0.7923 | 0.1692 |
 | BGE LoRA v1 — 1 pos + 1 neg/câu (844 steps) | — | 2026-08-16 | — | **0.1209** | 0.027 |
 | BGE LoRA v2 — 1 pos + 1 hard neg/câu, 844 steps, fix num_labels | — | 2026-08-17 | — | **0.8091** | 0.1728 |
+| **BGE LoRA micro + MaxP chunk_k=3** — 1 pos + 5 hard/câu, batch 8 | — | 2026-08-23 | — | **0.9157** | 0.1974 |
 | BGE LoRA micro — 1 pos + 5 hard/câu, 844 steps, pairs v3, post-fix | — | 2026-08-17 | — | **0.8782** | 0.1886 |
 
 > ⚠️ Các số 0.7698 / 0.7923 / 0.8091 / 0.1209 đo trên input CHUNKS RÁC
 > (bug `best_chunk_texts` — xem section bên dưới) → không còn ý nghĩa đánh
-> giá model. Số tin cậy: sparse 0.8153 (public) + micro 0.8727 (dev post-fix)
-> + micro 0.8782 (public post-fix).
+> giá model. Số tin cậy: sparse 0.8153 (public), micro 0.8782 (public),
+> **micro + MaxP 0.9157 (public)** — vượt mục tiêu Recall@5 ≥ 0.90.
 
 **Kết luận:** fine-tune hard-negative pairs là đường đúng — micro post-fix
 vượt sparse-only +6.29 điểm public (0.8782 vs 0.8153), precision cũng tăng
@@ -97,6 +98,7 @@ questions (bị nhiễm memorize, v1 đã chứng minh recall train vô nghĩa):
 | sparse-only anchor (local CPU, `evaluate --questions data/legalir/dev_500.json`) | **0.815** | khớp public 0.8153 |
 | v3-micro — 844 steps pairs v3 (1 pos + 5 hard, 37,619 pairs) | **0.818** | đo SAI: input chunks rác (bug best_chunk_texts) — số vô hiệu |
 | **v3-micro (sau fix bug chunk)** | **0.8727** | precision 0.1816; cùng adapter micro, chỉ eval lại trên input đúng — GPU 62 phút |
+| **v3-micro + MaxP chunk_k=3** (`eval-ir-reranker-dev-maxp`, batch 4) | **0.9017** | precision 0.1876; mỗi doc chấm 3 đoạn hay nhất, lấy max — xác nhận single-chunk bottleneck; ~2.4h GPU |
 
 Kết quả post-fix (2026-08-17): **0.8727 / 0.1816** trên 500 câu dev —
 **+5.7 so anchor sparse** (+5.5 so bản đo sai). Precision cũng tăng
@@ -144,6 +146,18 @@ Kết luận cho mining v4: tập trung vào **phân biệt rank 6-20** (chính 
 miss), không phải nới candidate — pos chunks 2-3 + MaxP + random negs + đa
 dạng hard negatives đúng trọng tâm; gold-expansion chỉ đáng làm nếu chấp
 nhận label noise BTC (bloat dữ liệu, gain không chắc).
+
+**Xác nhận thực nghiệm single-chunk bottleneck (2026-08-23):** eval dev với
+`chunk_k=3` (MaxP, KHÔNG retrain) = **0.9017** (+2.9 so 0.8727); submit
+public = **0.9157 / 0.1974** (+3.75 so micro thường) → vượt mục tiêu Recall@5
+≥ 0.90. Giả thuyết "chunk đại diện sai/ít" từ audit giờ là bằng chứng cứng.
+MaxP hiện chỉ là inference trick trên model train single-chunk → mining v4
+(pos 2/câu + random negs) dạy model trực tiếp trên đa đoạn để hợp nhất gain.
+
+Kỳ vọng v4 (thành thật): MaxP đã ăn phần lớn gain đa đoạn → v4 kỳ vọng chỉ
++0.3 đến +1.0 điểm thêm (dev ~0.905-0.915), phần còn lại của miss là label
+noise BTC + gold ngoài top-40. Tiêu chí: micro-v4 dev ≥ 0.908 → full v4;
+< 0.905 → giữ submission hiện tại.
 
 ## ⚠️ BUG CHÍ MẠNG: best_chunk_texts đọc nhầm chunks lúc inference (đã fix 2026-08-17)
 

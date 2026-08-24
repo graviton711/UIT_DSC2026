@@ -92,7 +92,10 @@ Step `train-reranker` tự push `out-reranker` sau khi xong.
 | `index-dense` | T4 | data | → push `out-index` |
 | `train-reranker` | T4 | data, out-pairs-v3 | LoRA q/k/v r=16, batch 16 + grad-acc 1 (effective 16), **1 pos + 5 hard/câu đã sort theo retrieval_score** (`--pos-per-question 1 --neg-hard-per-question 5 --neg-random-per-question 0` → 40,475 pairs = 6,748 pos + 33,727 hard từ 6,748 câu, coverage 99.9%), max_length=2048, gradient checkpointing, `--save-steps 400` (fallback resume), **`--max-steps 2530` = đúng 1 lượt data, ~9-10h**; → push `out-reranker`. ⚠️ transformers 5.x nuốt `--epochs` (trainer ghi `epoch: 2.0` nhưng chạy đúng 1 lượt) — không dùng `--epochs`, dùng `--max-steps` |
 | `train-reranker-micro` | T4 | out-pairs-v3 | smoke v3: **844 steps trên pairs v3** (1 pos + 5 hard = 37,619 pairs từ 6,272 câu, loại 500 câu dev), cùng config train-reranker, `--output artifacts/models/reranker-lora-micro`; → push `out-reranker-micro`. So sánh với v2 (844 steps, 1 hard) để đo tác động hard negatives |
+| `train-reranker-micro-v4` | T4 | out-pairs-v4 | micro v4: **1,045 steps (= 1/3 lượt 3,136)** trên pairs v4 (**2 pos + 5 hard + 1 random = ~50K pairs** từ 6,272 câu, loại dev), batch 16, `--output artifacts/models/reranker-lora-micro-v4`, ≈ 4h; → push `out-reranker-micro-v4`. Random negs sinh MỚI local (`build_pairs_v4.py`) vì rows cũ hỏng do bug chunk |
 | `eval-ir-reranker-dev` | T4 | out-reranker-micro | `evaluate --questions data/legalir/dev_500.json` với transformer reranker (adapter micro, candidate_k 40, batch 4, max_length 2048, blend 0.25) → Recall@5 trên 500 câu dev, so với anchor sparse-dev = **0.815 / 0.1696** (chạy local CPU) |
+| `eval-ir-reranker-dev-maxp` | T4 | out-reranker-micro | như eval-ir-reranker-dev + `--override reranker.chunk_k=3` — mỗi doc chấm 3 đoạn hay nhất theo sparse, lấy max (MaxP, ranking.py chunk path). Kiểm chứng giả thuyết single-chunk bottleneck: nếu recall tăng rõ so mốc **0.8727** → đáng train mining v4 pos 2-3; không tăng → bỏ hướng. Chi phí ~2-2.5h (3×40 passages/câu) |
+| `eval-ir-reranker-dev-maxp-v4` | T4 | out-reranker-micro-v4 | eval dev MaxP với adapter micro-v4: chunk_k=3, candidate_k 40, **batch 8**, blend 0.25 → so mốc micro-v3 MaxP = **0.9017**. Tiêu chí: ≥ 0.908 → train full v4; < 0.905 → giữ submission public 0.9157 |
 | `audit-ir-dev` | T4 | out-reranker-micro | `audit --questions data/legalir/dev_500.json` cùng override như eval-ir-reranker-dev → `artifacts/audit/`: `report.json` (phân loại miss: outside_candidates / rank_6_20 / rank_21_40 + mean rerank score gold vs non-gold), `misses.jsonl`, `sample_top5_non_gold.jsonl` (30 mẫu review tay giả thuyết non-gold-relevant), `sample_gold_chunks.jsonl` (50 mẫu đo label noise single-chunk). Chạy 1 lần trước khi thiết kế mining v4 |
 | `predict-ir-sparse` | CPU | data | submission sparse-only |
 | `predict-ir-qwen` | T4 | data | submission sparse + Qwen3-Reranker-0.6B zero-shot (80 candidate, 2048 tokens, passage 4500 chars, content cap 1MB, không cần train/index) |
@@ -100,6 +103,7 @@ Step `train-reranker` tự push `out-reranker` sau khi xong.
 | `predict-ir` | T4 | data, out-index | submission |
 | `predict-ir-rerank` | T4 | data, out-reranker | sparse + LoRA fine-tuned (ir_baseline.yaml, dense tắt, candidate_k=40, batch 4, max_length 2048, blend 0.25) |
 | `predict-ir-rerank-micro` | T4 | data, out-reranker-micro | như predict-ir-rerank nhưng dùng adapter `artifacts/models/reranker-lora-micro` — submission thử micro post-fix (dev 0.8727) trước khi quyết định full v3 |
+| `predict-ir-rerank-micro-maxp` | T4 | data, out-reranker-micro | submission micro + MaxP: thêm `--override reranker.chunk_k=3` và `batch_size=8` (rút ~9h xuống ~5h). Dev đo được **0.9017** (chunk_k=3, 2026-08-23) — kỳ vọng public ~0.89-0.91; ghi đè submissions/ir/ |
 | `predict-qa` | T4 | data | submission |
 
 ## Dataset
@@ -110,7 +114,10 @@ Step `train-reranker` tự push `out-reranker` sau khi xong.
 | `legalir-out-index` | vector db (dense_cache + index) | kernel (index-dense) | predict dense |
 | `legalir-out-pairs` | `training_pairs.jsonl` | kernel (mine-reranker-pairs) | train-reranker |
 | `legalir-out-pairs-v3` | `training_pairs_v3.jsonl` (1 pos + 5 hard, 37,619 pairs, loại 500 câu dev — cho train-reranker-micro) + `training_pairs_v3_full.jsonl` (1 pos + 5 hard đã sort theo retrieval_score, 40,475 pairs = 6,748 câu × 6, coverage 99.9% — cho full v3) | local `push-dataset out-pairs-v3` (data/out/pairs-v3) | train-reranker-micro, train-reranker (full v3) |
-| `legalir-out-reranker` | `models/reranker-lora/` (LoRA adapter) | kernel (train-reranker) | predict-ir-rerank || `legalir-out-reranker-micro` | `models/reranker-lora-micro/` (LoRA adapter) | kernel (train-reranker-micro) | eval-ir-reranker-dev |
+| `legalir-out-pairs-v4` | `training_pairs_v4.jsonl` (2 pos + 5 hard + 1 random/câu sinh MỚI local vì random cũ hỏng do bug chunk; ~50K pairs từ 6,272 câu loại dev) | local `build_pairs_v4.py` + `push-dataset out-pairs-v4` (data/out/pairs-v4) | train-reranker-micro-v4 |
+| `legalir-out-reranker` | `models/reranker-lora/` (LoRA adapter) | kernel (train-reranker) | predict-ir-rerank |
+| `legalir-out-reranker-micro` | `models/reranker-lora-micro/` (LoRA adapter) | kernel (train-reranker-micro) | eval-ir-reranker-dev |
+| `legalir-out-reranker-micro-v4` | `models/reranker-lora-micro-v4/` (LoRA adapter) | kernel (train-reranker-micro-v4) | eval-ir-reranker-dev-maxp-v4 |
 
 `evaluate-sparse` và `predict-ir-sparse` dùng `ir_baseline.yaml` với
 `reranker.type=none`. Dense retrieval đã tắt trong config baseline nên hai step

@@ -194,6 +194,20 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-pairs-v3"],
         "out-reranker-micro",
     ),
+    "train-reranker-micro-v4": (
+        "ir",
+        (
+            "train-transformer --pairs artifacts/training_pairs_v4.jsonl "
+            "--output artifacts/models/reranker-lora-micro-v4 --max-length 2048 "
+            "--gradient-checkpointing --max-steps 1045 --batch-size 16 "
+            "--gradient-accumulation 1 --save-steps 400 "
+            "--pos-per-question 2 --neg-hard-per-question 5 --neg-random-per-question 1"
+        ),
+        8,
+        True,
+        ["data", "out-pairs-v4"],
+        "out-reranker-micro-v4",
+    ),
     "eval-ir-reranker-dev": (
         "ir",
         (
@@ -209,6 +223,42 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         3,
         True,
         ["data", "out-reranker-micro"],
+        None,
+    ),
+    "eval-ir-reranker-dev-maxp": (
+        "ir",
+        (
+            "evaluate --config configs/ir_baseline.yaml "
+            "--override reranker.type=transformer "
+            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
+            "--override reranker.candidate_k=40 "
+            "--override reranker.batch_size=4 "
+            "--override reranker.max_length=2048 "
+            "--override reranker.retrieval_blend=0.25 "
+            "--override reranker.chunk_k=3 "
+            "--questions data/legalir/dev_500.json"
+        ),
+        3,
+        True,
+        ["data", "out-reranker-micro"],
+        None,
+    ),
+    "eval-ir-reranker-dev-maxp-v4": (
+        "ir",
+        (
+            "evaluate --config configs/ir_baseline.yaml "
+            "--override reranker.type=transformer "
+            "--override reranker.model_path=artifacts/models/reranker-lora-micro-v4 "
+            "--override reranker.candidate_k=40 "
+            "--override reranker.batch_size=8 "
+            "--override reranker.max_length=2048 "
+            "--override reranker.retrieval_blend=0.25 "
+            "--override reranker.chunk_k=3 "
+            "--questions data/legalir/dev_500.json"
+        ),
+        3,
+        True,
+        ["data", "out-reranker-micro-v4"],
         None,
     ),
     "audit-ir-dev": (
@@ -309,6 +359,23 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-reranker-micro"],
         None,
     ),
+    "predict-ir-rerank-micro-maxp": (
+        "ir",
+        (
+            "predict --config configs/ir_baseline.yaml "
+            "--override reranker.type=transformer "
+            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
+            "--override reranker.candidate_k=40 "
+            "--override reranker.batch_size=8 "
+            "--override reranker.max_length=2048 "
+            "--override reranker.retrieval_blend=0.25 "
+            "--override reranker.chunk_k=3"
+        ),
+        8,
+        True,
+        ["data", "out-reranker-micro"],
+        None,
+    ),
     "predict-qa": (
         "qa",
         (
@@ -338,6 +405,14 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
     "out-reranker-micro": (
         "legalir-out-reranker-micro",
         [ROOT / "data" / "out" / "reranker-micro"],
+    ),
+    "out-pairs-v4": (
+        "legalir-out-pairs-v4",
+        [ROOT / "data" / "out" / "pairs-v4" / "training_pairs_v4.jsonl"],
+    ),
+    "out-reranker-micro-v4": (
+        "legalir-out-reranker-micro-v4",
+        [ROOT / "data" / "out" / "reranker-micro-v4"],
     ),
 }
 

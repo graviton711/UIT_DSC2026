@@ -190,6 +190,13 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-pairs-v3 → artifacts/training_pairs_v3.jsonl")
         else:
             LOGGER.warning("Không mount được legalir-out-pairs-v3 — thiếu training pairs v3")
+    if "out-pairs-v4" in MOUNTS:
+        source = find_input("legalir-out-pairs-v4")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-pairs-v4 → artifacts/training_pairs_v4.jsonl")
+        else:
+            LOGGER.warning("Không mount được legalir-out-pairs-v4 — thiếu training pairs v4")
     if "out-reranker" in MOUNTS:
         source = find_input("legalir-out-reranker")
         if source is not None:
@@ -204,6 +211,15 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-reranker-micro → artifacts/models/")
         else:
             LOGGER.warning("Không mount được legalir-out-reranker-micro — bắt đầu không có model micro")
+    if "out-reranker-micro-v4" in MOUNTS:
+        source = find_input("legalir-out-reranker-micro-v4")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-reranker-micro-v4 → artifacts/models/")
+        else:
+            LOGGER.warning(
+                "Không mount được legalir-out-reranker-micro-v4 — bắt đầu không có model micro v4"
+            )
 
 
 def install_deps() -> None:
@@ -254,8 +270,10 @@ def push_dataset(name: str) -> None:
         "out-index": "legalir-out-index",
         "out-pairs": "legalir-out-pairs",
         "out-pairs-v3": "legalir-out-pairs-v3",
+        "out-pairs-v4": "legalir-out-pairs-v4",
         "out-reranker": "legalir-out-reranker",
         "out-reranker-micro": "legalir-out-reranker-micro",
+        "out-reranker-micro-v4": "legalir-out-reranker-micro-v4",
     }[name]
     owner = os.environ.get("KAGGLE_USERNAME", "")
     if not owner:
@@ -277,7 +295,11 @@ def push_dataset(name: str) -> None:
         sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v3.jsonl"]
         sources = [s for s in sources if s.is_file()]
         title = "LegalIR reranker training pairs v3 (pos 1 + hard 5)"
-    elif name == "out-reranker" or name == "out-reranker-micro":
+    elif name == "out-pairs-v4":
+        sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v4.jsonl"]
+        sources = [s for s in sources if s.is_file()]
+        title = "LegalIR reranker training pairs v4 (pos 2 + hard 5 + random 1)"
+    elif name == "out-reranker" or name in ("out-reranker-micro", "out-reranker-micro-v4"):
         # Keep the dataset layout `models/reranker-lora/...`; mounting it into
         # PROJECT_DIR/artifacts restores the CLI path
         # `artifacts/models/reranker-lora` used by predict-ir-rerank.
