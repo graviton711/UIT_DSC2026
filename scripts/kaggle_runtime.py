@@ -176,6 +176,13 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-index → artifacts/ (dense_cache + index)")
         else:
             LOGGER.warning("Không mount được legalir-out-index — bắt đầu không có vector db")
+    if "out-lexical" in MOUNTS:
+        source = find_input("legalir-out-lexical")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts" / "dense_cache")
+            LOGGER.info("Copy out-lexical → artifacts/dense_cache/ (lexical cache — bỏ fit TF-IDF)")
+        else:
+            LOGGER.warning("Không mount được legalir-out-lexical — lexical sẽ fit từ đầu (~10-12 phút/shard)")
     if "out-pairs" in MOUNTS:
         source = find_input("legalir-out-pairs")
         if source is not None:
@@ -197,6 +204,20 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-pairs-v4 → artifacts/training_pairs_v4.jsonl")
         else:
             LOGGER.warning("Không mount được legalir-out-pairs-v4 — thiếu training pairs v4")
+    if "out-pairs-v5" in MOUNTS:
+        source = find_input("legalir-out-pairs-v5")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-pairs-v5 → artifacts/training_pairs_v5.jsonl")
+        else:
+            LOGGER.warning("Không mount được legalir-out-pairs-v5 — thiếu training pairs v5")
+    if "out-rankings" in MOUNTS:
+        source = find_input("legalir-out-rankings")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-rankings → artifacts/ (rankings_dev_full.json + ltr_rerank.txt)")
+        else:
+            LOGGER.warning("Không mount được legalir-out-rankings — thiếu rankings dump")
     if "out-reranker" in MOUNTS:
         source = find_input("legalir-out-reranker")
         if source is not None:
@@ -220,6 +241,15 @@ def setup_layout() -> None:
             LOGGER.warning(
                 "Không mount được legalir-out-reranker-micro-v4 — bắt đầu không có model micro v4"
             )
+    if "out-reranker-micro-v5" in MOUNTS:
+        source = find_input("legalir-out-reranker-micro-v5")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-reranker-micro-v5 → artifacts/models/")
+        else:
+            LOGGER.warning(
+                "Không mount được legalir-out-reranker-micro-v5 — bắt đầu không có model micro v5"
+            )
 
 
 def install_deps() -> None:
@@ -237,6 +267,7 @@ def install_deps() -> None:
         "datasets",
         "faiss-cpu",
         "sentence-transformers",
+        "lightgbm",
         "kaggle>=2.2",
     ]
     if run([sys.executable, "-m", "pip", "install", "-q", "-e", ".[core]", *packages]) != 0:
@@ -244,7 +275,40 @@ def install_deps() -> None:
 
 
 def run_job() -> int:
-    command = [sys.executable, "-m", "legal.cli", "--task", MODULE, *ARGS]
+    # Train steps chạy qua `accelerate launch` để dùng cả 2× T4 của kernel
+    # (plain `python -m` chỉ thấy cuda:0). Accelerate tự detect số GPU và chỉ
+    # launch 1 process nếu máy có 1 GPU. Các steps khác (evaluate/predict/
+    # audit) vẫn single-process — chạy DDP sẽ nhân đôi công việc vô ích.
+    is_migrate = bool(ARGS) and ARGS[0] == "migrate-datasets"
+    is_diag = bool(ARGS) and ARGS[0] == "diagnose-download"
+    is_ltr = bool(ARGS) and ARGS[0] == "train-ltr"
+    is_gate_judge = bool(ARGS) and ARGS[0] in ("gate-llm-judge", "gate-llm-judge-smoke")
+    is_training = bool(ARGS) and ARGS[0] == "train-transformer"
+    if is_migrate:
+        # Migration datasets giữa accounts — script độc lập đọc env
+        # (KAGGLE_* = acc đích, MIGRATE_SOURCE_* = acc nguồn từ .env).
+        command = [sys.executable, str(PROJECT_DIR / "scripts" / "kaggle_migrate.py")]
+    elif is_diag:
+        # Micro-kernel chẩn đoán download/unzip trên kernel (CPU, không mount).
+        command = [sys.executable, str(PROJECT_DIR / "scripts" / "kaggle_diagnose_download.py")]
+    elif is_ltr:
+        # LTR combiner — train LightGBM OOF trên rankings dump (CPU).
+        command = [sys.executable, str(PROJECT_DIR / "scripts" / "train_ltr.py")]
+    elif is_gate_judge:
+        # Gate LLM judge — script độc lập (dump + booster + Qwen3-1.7B);
+        # args sau tên step truyền thẳng cho script (--max-questions...).
+        command = [
+            sys.executable,
+            str(PROJECT_DIR / "scripts" / "gate_llm_judge.py"),
+            *ARGS[1:],
+        ]
+    elif is_training:
+        launcher = shutil.which("accelerate") or str(Path(sys.executable).parent / "accelerate")
+        command = [launcher, "launch", "-m", "legal.cli", "--task", MODULE, *ARGS]
+        # Giảm fragmentation VRAM — train batch động trên T4 14.56 GiB sát trần
+        os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
+    else:
+        command = [sys.executable, "-m", "legal.cli", "--task", MODULE, *ARGS]
     LOGGER.info("+ %s", subprocess.list2cmdline(command))
     started = time.perf_counter()
     exit_code = run(command, timeout=11 * 3600)
@@ -252,14 +316,74 @@ def run_job() -> int:
     return exit_code
 
 
+# Sub-path trong artifacts/ mà setup_layout extract TỪ dataset mount — không
+# phải sản phẩm của step, lần mount sau dataset cung cấp lại. collect_outputs
+# bỏ qua để pull chỉ tải sản phẩm thật (vài MB thay vì ~3.5GB dense/index).
+_MOUNT_SKIP: dict[str, tuple[str, ...]] = {
+    "out-index": ("dense_cache", "index"),
+    "out-lexical": ("dense_cache",),
+    "out-pairs": ("training_pairs.jsonl",),
+    "out-pairs-v3": ("training_pairs_v3.jsonl", "training_pairs_v3_full.jsonl"),
+    "out-pairs-v4": ("training_pairs_v4.jsonl",),
+    "out-pairs-v5": ("training_pairs_v5.jsonl",),
+    "out-rankings": ("rankings_dev_full.json",),
+    "out-reranker": ("models/reranker-lora",),
+    "out-reranker-micro": ("models/reranker-lora-micro",),
+    "out-reranker-micro-v4": ("models/reranker-lora-micro-v4",),
+    "out-reranker-micro-v5": ("models/reranker-lora-micro-v5",),
+}
+
+
 def collect_outputs() -> None:
     """Gom kết quả (artifacts/models/submissions) → /kaggle/working/output/."""
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    skip_top_level: set[str] = set()
+    for mount in MOUNTS:
+        skip_top_level.update(_MOUNT_SKIP.get(mount, ()))
     for name in ("artifacts", "models", "submissions"):
         source = PROJECT_DIR / name
         if source.is_dir() and any(source.iterdir()):
-            shutil.copytree(source, OUTPUT_DIR / name, dirs_exist_ok=True)
+
+            def _ignore(directory: str, entries: list[str]) -> list[str]:
+                if Path(directory) != source:
+                    return []
+                return [entry for entry in entries if entry in skip_top_level]
+
+            shutil.copytree(source, OUTPUT_DIR / name, dirs_exist_ok=True, ignore=_ignore)
             LOGGER.info("Gom %s/ → output/", name)
+
+
+def _resolve_username() -> str:
+    """KAGGLE_USERNAME có thể thiếu trong .env (local CLI tự suy qua token).
+
+    Kernel-side suy từ `kaggle datasets list --mine` — env đã có
+    KAGGLE_API_TOKEN; stdout chứa JSON với ref `user/slug`.
+    """
+    user = os.environ.get("KAGGLE_USERNAME", "")
+    if user:
+        return user
+    try:
+        import json as json_mod
+
+        result = subprocess.run(
+            ["kaggle", "datasets", "list", "--mine", "--format", "json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+        text = result.stdout or ""
+        start = text.find("[")
+        if result.returncode == 0 and start >= 0:
+            items = json_mod.loads(text[start:])
+            for item in items:
+                ref = item.get("ref") or ""
+                if "/" in ref:
+                    return ref.split("/", 1)[0]
+    except Exception:  # noqa: BLE001 — fallback chịu lỗi mọi thứ, rỗng là skip
+        pass
+    return ""
 
 
 def push_dataset(name: str) -> None:
@@ -268,16 +392,23 @@ def push_dataset(name: str) -> None:
 
     slug = {
         "out-index": "legalir-out-index",
+        "out-lexical": "legalir-out-lexical",
         "out-pairs": "legalir-out-pairs",
         "out-pairs-v3": "legalir-out-pairs-v3",
         "out-pairs-v4": "legalir-out-pairs-v4",
+        "out-pairs-v5": "legalir-out-pairs-v5",
+        "out-rankings": "legalir-out-rankings",
         "out-reranker": "legalir-out-reranker",
         "out-reranker-micro": "legalir-out-reranker-micro",
         "out-reranker-micro-v4": "legalir-out-reranker-micro-v4",
+        "out-reranker-micro-v5": "legalir-out-reranker-micro-v5",
     }[name]
-    owner = os.environ.get("KAGGLE_USERNAME", "")
+    owner = _resolve_username()
     if not owner:
-        LOGGER.warning("Thiếu KAGGLE_USERNAME — bỏ qua push dataset")
+        LOGGER.warning(
+            "Không suy ra được KAGGLE_USERNAME (env thiếu + list --mine rỗng) — "
+            "bỏ qua push dataset"
+        )
         return
 
     dataset_full = f"{owner}/{slug}"
@@ -291,15 +422,32 @@ def push_dataset(name: str) -> None:
         sources = [OUTPUT_DIR / "artifacts" / "training_pairs.jsonl"]
         sources = [s for s in sources if s.is_file()]
         title = "LegalIR reranker training pairs"
+    elif name == "out-rankings":
+        # rankings_dev_full.json (dump) + ltr_rerank.txt (booster từ step
+        # train-ltr) — push những file nào đang tồn tại.
+        sources = [
+            OUTPUT_DIR / "artifacts" / f
+            for f in ("rankings_dev_full.json", "ltr_rerank.txt")
+        ]
+        sources = [s for s in sources if s.is_file()]
+        title = "LegalIR out-rankings"
     elif name == "out-pairs-v3":
         sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v3.jsonl"]
         sources = [s for s in sources if s.is_file()]
-        title = "LegalIR reranker training pairs v3 (pos 1 + hard 5)"
+        title = "LegalIR reranker training pairs v3"
     elif name == "out-pairs-v4":
         sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v4.jsonl"]
         sources = [s for s in sources if s.is_file()]
-        title = "LegalIR reranker training pairs v4 (pos 2 + hard 5 + random 1)"
-    elif name == "out-reranker" or name in ("out-reranker-micro", "out-reranker-micro-v4"):
+        title = "LegalIR reranker training pairs v4"
+    elif name == "out-pairs-v5":
+        sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v5.jsonl"]
+        sources = [s for s in sources if s.is_file()]
+        title = "LegalIR reranker training pairs v5"
+    elif name == "out-reranker" or name in (
+        "out-reranker-micro",
+        "out-reranker-micro-v4",
+        "out-reranker-micro-v5",
+    ):
         # Keep the dataset layout `models/reranker-lora/...`; mounting it into
         # PROJECT_DIR/artifacts restores the CLI path
         # `artifacts/models/reranker-lora` used by predict-ir-rerank.

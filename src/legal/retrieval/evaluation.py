@@ -11,6 +11,15 @@ from legal.utils.logging import get_logger
 from legal.utils.models import Question, RankedDocument
 
 
+def _ranked_id(row: RankedDocument | dict | str) -> str:
+    """Row có thể là RankedDocument (predict), dict (dump rankings-out) hoặc str id."""
+    if isinstance(row, RankedDocument):
+        return row.document_id
+    if isinstance(row, dict):
+        return row["document_id"]
+    return row
+
+
 def evaluate_rankings(
     questions: list[Question],
     rankings: dict[str, list[RankedDocument] | list[str]],
@@ -28,10 +37,7 @@ def evaluate_rankings(
         if not question.positive_document_ids:
             raise ValueError(f"Question {question.question_id} không có nhãn")
         rows = rankings[question.question_id]
-        ranked_ids = [
-            row.document_id if isinstance(row, RankedDocument) else row
-            for row in rows[:top_k]
-        ]
+        ranked_ids = [_ranked_id(row) for row in rows[:top_k]]
         relevant = set(question.positive_document_ids)
         predicted = set(ranked_ids)
         matches = len(relevant & predicted)
@@ -64,9 +70,7 @@ def evaluate_candidate_recall(
         if not question.positive_document_ids:
             raise ValueError(f"Question {question.question_id} không có nhãn")
         rows = rankings[question.question_id]
-        ranked_ids = [
-            row.document_id if isinstance(row, RankedDocument) else row for row in rows
-        ]
+        ranked_ids = [_ranked_id(row) for row in rows]
         relevant = set(question.positive_document_ids)
         for cutoff in valid_cutoffs:
             recalls[cutoff].append(len(relevant & set(ranked_ids[:cutoff])) / len(relevant))

@@ -7,7 +7,7 @@ from typing import Any
 import numpy as np
 
 from legal.indexing.dense import DenseRetriever, resolve_dense_config
-from legal.indexing.sparse import LexicalRetriever
+from legal.indexing.sparse import LexicalRetriever, _minmax
 from legal.utils.logging import get_logger
 from legal.utils.models import Document, Question, RankedDocument
 
@@ -40,7 +40,23 @@ class HybridRanker:
             get_logger("retrieval").info("Dense retriever tắt — chỉ dùng lexical + reference + metadata")
         self.reranker = reranker
         self.reranker_config = config.get("reranker", {})
-        self._stage_times: dict[str, float] = {"score_all": 0.0, "rerank": 0.0}
+        self.documents_by_id = {document.document_id: document for document in documents}
+        self.ltr = None
+        ltr_model = self.reranker_config.get("ltr_model")
+        if ltr_model:
+            # Import muộn — tránh kéo lightgbm vào các pipeline không dùng LTR.
+            from legal.retrieval.ltr import LTRRescorer
+            from legal.utils.config import project_path
+
+            ltr_path = project_path(config, ltr_model)
+            if not Path(ltr_path).is_file():
+                raise FileNotFoundError(f"reranker.ltr_model không tồn tại: {ltr_path}")
+            self.ltr = LTRRescorer(ltr_path)
+        self._stage_times: dict[str, float] = {
+            "score_all": 0.0,
+            "rerank": 0.0,
+            "ltr": 0.0,
+        }
 
     def _retrieval_scores(self, query: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         retrieval_config = self.config["retrieval"]
@@ -50,14 +66,35 @@ class HybridRanker:
         dense = np.zeros(len(self.documents), dtype=np.float32)
         if self.dense is not None:
             dense = self.dense.score_all(query, int(retrieval_config.get("candidate_k", 250)))
-        self._stage_times["score_all"] = time.perf_counter() - started
-        combined = (
+        sparse_combined = (
             float(retrieval_config.get("word_weight", 0.55)) * word
             + float(retrieval_config.get("char_weight", 0.35)) * char
             + float(retrieval_config.get("reference_weight", 0.10)) * references
             + float(retrieval_config.get("metadata_weight", 0.10)) * metadata_scores
-            + float(retrieval_config.get("dense", {}).get("weight", 0.0)) * dense
         )
+        if self.dense is not None:
+            dense_config = retrieval_config.get("dense", {})
+            fusion = str(dense_config.get("fusion", "weighted"))
+            if fusion == "rrf":
+                # Reciprocal Rank Fusion: cộng 1/(60+rank) theo HẠNG của từng
+                # retriever — gold mà MỘT retriever tin (hạng cao) vẫn được giữ
+                # dù retriever kia chấm thấp, khắc phục weighted-sum trừ lẫn
+                # (debug 200 câu: weighted-sum 30/70 ròng -2 câu).
+                rrf = np.zeros(len(self.documents), dtype=np.float32)
+                for scores in (sparse_combined, dense):
+                    order = np.argsort(-scores, kind="stable")
+                    ranks = np.empty(len(scores), dtype=np.float32)
+                    ranks[order] = np.arange(1, len(scores) + 1, dtype=np.float32)
+                    rrf += 1.0 / (60.0 + ranks)
+                combined = rrf
+            else:
+                # Weighted fusion: minmax từng luồng rồi blend theo dense.weight
+                # (debug 200 câu: hybrid 189 vs sparse 191 matches — hơi âm).
+                dense_weight = float(dense_config.get("weight", 0.7))
+                combined = (1.0 - dense_weight) * _minmax(sparse_combined) + dense_weight * _minmax(dense)
+        else:
+            combined = sparse_combined
+        self._stage_times["score_all"] = time.perf_counter() - started
         return combined, word + char, dense, references, metadata_scores
 
     def rank(self, query: str) -> list[RankedDocument]:
@@ -99,7 +136,7 @@ class HybridRanker:
             reranker_scores[candidate_indices] = scored
             self._stage_times["rerank"] = time.perf_counter() - rerank_started
         order = np.argsort(-final_scores, kind="stable")
-        return [
+        ranked = [
             RankedDocument(
                 document_id=self.document_ids[index],
                 score=float(final_scores[index]),
@@ -111,6 +148,25 @@ class HybridRanker:
             )
             for index in order
         ]
+        if self.ltr is not None:
+            ranked = self._ltr_rescore(query, ranked)
+        return ranked
+
+    def _ltr_rescore(
+        self, query: str, ranked: list[RankedDocument]
+    ) -> list[RankedDocument]:
+        """Xếp lại head candidates bằng LTR, tail giữ nguyên thứ tự.
+
+        head = top `ltr_candidate_k` (mặc định 40 — khớp số rows/câu trong
+        rankings dump mà model được train). Chỉ REORDER, không đổi score.
+        """
+        started = time.perf_counter()
+        head_k = min(len(ranked), int(self.reranker_config.get("ltr_candidate_k", 40)))
+        head, tail = ranked[:head_k], ranked[head_k:]
+        scores = self.ltr.rescore(query, head, self.documents_by_id)
+        order = np.argsort(-scores, kind="stable")
+        self._stage_times["ltr"] = time.perf_counter() - started
+        return [head[index] for index in order] + tail
 
     def predict(self, questions: list[Question]) -> dict[str, list[RankedDocument]]:
         logger = get_logger("retrieval")

@@ -102,6 +102,9 @@ class TransformerReranker:
         self.max_length = max_length
         model_path = str(model_path)
         self.tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+        load_kwargs: dict[str, Any] = {}
+        if torch.cuda.is_available():
+            load_kwargs["torch_dtype"] = torch.float16
         adapter_config = Path(model_path) / "adapter_config.json"
         if adapter_config.exists():
             try:
@@ -109,11 +112,11 @@ class TransformerReranker:
             except ImportError as exc:
                 raise RuntimeError("Model là PEFT adapter; cần cài package peft") from exc
             self.model = AutoPeftModelForSequenceClassification.from_pretrained(
-                model_path, num_labels=1
+                model_path, num_labels=1, **load_kwargs
             )
         else:
             self.model = AutoModelForSequenceClassification.from_pretrained(
-                model_path, trust_remote_code=True
+                model_path, trust_remote_code=True, **load_kwargs
             )
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.model.to(self.device)

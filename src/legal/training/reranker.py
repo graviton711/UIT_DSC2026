@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import os
 import time
 from pathlib import Path
 from typing import Any
@@ -306,5 +307,8 @@ def train_transformer_reranker(
         train_result.metrics.get("train_runtime", 0.0),
         train_result.metrics.get("train_steps_per_second", 0.0),
     )
-    trainer.save_model(str(output_dir))
-    tokenizer.save_pretrained(str(output_dir))
+    if os.environ.get("LOCAL_RANK", "0") == "0":
+        trainer.save_model(str(output_dir))
+        tokenizer.save_pretrained(str(output_dir))
+    else:
+        logger.info("Rank phụ — bỏ qua save adapter (rank 0 đã ghi)")

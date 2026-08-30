@@ -1,6 +1,6 @@
 # Kiến trúc hệ thống
 
-Ngày cập nhật: 07/08/2026.
+Ngày cập nhật: 2026-08-31.
 
 ## 1. Tổng quan
 
@@ -118,8 +118,10 @@ Chung fingerprint từ `chunking.load_chunks` → artifact build trên Kaggle co
 
 | File | Trách nhiệm |
 |---|---|
-| `ranking.py` | `HybridRanker` — blend lexical+dense+reference+metadata, offset bảo toàn thứ tự candidate; nhận reranker qua DI |
-| `rerank.py` | `pair_features` (10 đặc trưng) + `FEATURE_NAMES`, `FeatureReranker`, `TransformerReranker`, `build_reranker` |
+| `ranking.py` | `HybridRanker` — blend lexical+dense+reference+metadata, offset bảo toàn thứ tự candidate; nhận reranker qua DI; `_ltr_rescore` reorder head qua `LTRRescorer` |
+| `ltr.py` | `LTRRescorer` — booster LightGBM xếp lại head-40 candidates theo 17 features (6 scores + 11 `pair_features`), model flat `artifacts/ltr_rerank.txt` qua `reranker.ltr_model` |
+| `judge.py` | `LLMJudge` — Qwen3-1.7B chấm p_yes yes/no cho passage (tầng 3 xếp hạng — đang gate, chưa vào inference) |
+| `rerank.py` | `pair_features` (10 đặc trưng) + `FEATURE_NAMES`, `FeatureReranker`, `TransformerReranker`, `QwenReranker` (causal yes/no), `build_reranker` |
 | `evaluation.py` | `evaluate_rankings` — Recall/Precision top_k 1-5 (metric chính thức IR) |
 | `submission.py` | `rankings_to_submission`, `create_submission_files`, `validate_submission` (3-5 doc/câu) |
 

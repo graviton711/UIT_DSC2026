@@ -103,9 +103,23 @@ class DenseRetriever:
         return self.model
 
     def fit(self, documents: list[Document]) -> DenseRetriever:
+        chunks, _ = load_chunks(documents, self.config.get("chunking"), self.cache_dir)
+        return self.fit_chunks(chunks, documents)
+
+    def fit_chunks(
+        self,
+        chunks: list[Any],
+        documents: list[Document],
+        write_cache: bool = True,
+        build_index: bool = True,
+    ) -> DenseRetriever:
+        """Encode danh sách chunks cho sẵn — dùng bởi fit() và smoke (--limit).
+
+        ``write_cache=False``: không đọc/ghi cache npz (smoke không đụng cache
+        chính). ``build_index=False``: bỏ qua faiss (smoke không cần index).
+        """
         logger = get_logger("indexing")
         self.num_documents = len(documents)
-        chunks, _ = load_chunks(documents, self.config.get("chunking"), self.cache_dir)
         doc_index = {document.document_id: index for index, document in enumerate(documents)}
         self.chunk_document_indices = np.asarray(
             [doc_index[chunk.doc_id] for chunk in chunks], dtype=np.int32
@@ -121,7 +135,7 @@ class DenseRetriever:
             sort_keys=True,
         )
         cache_path = self.cache_dir / f"dense_{chunks_fingerprint(chunks, model_extra)}.npz"
-        if cache_path.exists():
+        if write_cache and cache_path.exists():
             self.cache_path = cache_path
             logger.info("Cache dense hit: %s", cache_path.name)
             cached = np.load(cache_path)
@@ -130,42 +144,73 @@ class DenseRetriever:
         else:
             logger.info("Cache dense miss — encode %d chunks bằng %s", len(chunks), self.config.get("model"))
             with stage(logger, "encode dense embeddings"):
+                import torch
+
                 texts = _chunk_texts(chunks)
-                model = self._load_model()
-                token_budget = int(self.config.get("token_budget", 0))
-                batches = _batch_by_token_budget(
-                    texts, model, token_budget, int(self.config.get("batch_size", 8))
-                )
-                all_embeddings: list[np.ndarray] = []
-                total = len(texts)
-                for batch_idx, batch_indices in enumerate(batches):
-                    batch_texts = [texts[i] for i in batch_indices]
+                max_length = int(self.config.get("max_length", 512))
+                # Pre-truncate theo heuristic XLM-R tiếng Việt (~3 chars/token)
+                # để worker multi-process không encode text dài hơn max_length.
+                truncated = [text[: max_length * 3] for text in texts]
+                model_name = str(self.config.get("model"))
+                batch_size = int(self.config.get("batch_size", 64))
+
+                num_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+                if num_gpus > 1:
+                    # Multi-GPU: workers kế thừa model object qua shared memory
+                    # (spawn) — half() TRƯỚC start pool để mọi worker chạy fp16.
+                    # Model gốc bị mutate về CPU vĩnh viễn bởi start pool;
+                    # query-time: _load_model() load lại instance trên cuda.
+                    logger.info(
+                        "Encode đa GPU: %d devices qua encode_multi_process", num_gpus
+                    )
+                    from sentence_transformers import SentenceTransformer
+
+                    st_cpu = SentenceTransformer(model_name, trust_remote_code=True, device="cpu")
+                    st_cpu.max_seq_length = max_length
+                    st_cpu.half()
+                    pool = st_cpu.start_multi_process_pool(
+                        target_devices=[f"cuda:{gpu}" for gpu in range(num_gpus)]
+                    )
+                    try:
+                        # precision="float32" = không quantize; compute vẫn fp16
+                        # vì weights model đã half().
+                        stacked_fp16 = st_cpu.encode_multi_process(
+                            truncated,
+                            pool,
+                            batch_size=batch_size,
+                            normalize_embeddings=True,
+                            show_progress_bar=True,
+                            precision="float32",
+                        )
+                    finally:
+                        st_cpu.stop_multi_process_pool(pool)
+                    stacked = np.asarray(stacked_fp16, dtype=np.float32)
+                    self.model = None  # query-time: _load_model() load lại trên cuda
+                else:
+                    model = self._load_model()
+                    model.max_seq_length = max_length
+                    if torch.cuda.is_available():
+                        model.half()
                     emb = model.encode(
-                        batch_texts,
+                        truncated,
+                        batch_size=batch_size,
                         normalize_embeddings=True,
-                        show_progress_bar=False,
+                        show_progress_bar=True,
                         convert_to_numpy=True,
                     )
-                    all_embeddings.append(emb)
-                    done = sum(len(b) for b in batches[: batch_idx + 1])
-                    if (batch_idx + 1) % 50 == 0 or done >= total:
-                        logger.info("Encode batch %d/%d (%d/%d chunks)", batch_idx + 1, len(batches), done, total)
+                    stacked = np.asarray(emb, dtype=np.float32)
+                    self.model = model
 
-                orig_order = np.empty(total, dtype=np.int32)
-                offset = 0
-                for batch_indices in batches:
-                    for pos, orig_idx in enumerate(batch_indices):
-                        orig_order[orig_idx] = offset + pos
-                    offset += len(batch_indices)
-
-                stacked = np.concatenate(all_embeddings, axis=0)
-                self.embeddings = np.asarray(stacked[orig_order], dtype=np.float32)
+                # encode_multi_process không normalize — renorm luôn (idempotent)
+                norms = np.linalg.norm(stacked, axis=1, keepdims=True)
+                stacked /= np.maximum(norms, 1e-12)
+                self.embeddings = stacked
                 if embed_dim and embed_dim < self.embeddings.shape[1]:
                     self.embeddings = self.embeddings[:, :embed_dim]
                     norms = np.linalg.norm(self.embeddings, axis=1, keepdims=True)
                     self.embeddings = self.embeddings / np.maximum(norms, 1e-12)
                     logger.info("MRL truncate embeddings: %d → %d dims", stacked.shape[1], embed_dim)
-            if cache_path:
+            if cache_path and write_cache:
                 logger.info("Ghi cache dense: %s", cache_path.name)
 
                 def _save_npz(path: Path) -> None:
@@ -174,13 +219,14 @@ class DenseRetriever:
 
                 write_atomic(cache_path, _save_npz)
                 self.cache_path = cache_path
-        try:
-            import faiss
+        if build_index:
+            try:
+                import faiss
 
-            self.index = faiss.IndexFlatIP(self.embeddings.shape[1])
-            self.index.add(self.embeddings)
-        except ImportError:
-            self.index = None
+                self.index = faiss.IndexFlatIP(self.embeddings.shape[1])
+                self.index.add(self.embeddings)
+            except ImportError:
+                self.index = None
         return self
 
     def score_all(self, query: str, candidate_k: int) -> np.ndarray:

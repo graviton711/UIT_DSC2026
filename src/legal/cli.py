@@ -1,10 +1,16 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import logging
+import os
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
+
+import numpy as np
 
 from legal.generation.pipeline import QAPipeline, evaluate_answers, load_qa_examples
 from legal.generation.submission import (
@@ -18,6 +24,7 @@ from legal.generation.submission import (
     validate_submission as qa_validate_submission,
 )
 from legal.retrieval.audit import run_audit
+from legal.retrieval.bench_dense import run_bench_dense
 from legal.retrieval.evaluation import evaluate_candidate_recall, evaluate_rankings
 from legal.retrieval.pipeline import RetrievalPipeline
 from legal.retrieval.submission import (
@@ -39,6 +46,7 @@ from legal.training import (
     train_generator,
     train_transformer_reranker,
 )
+from legal.training.mine_dense import mine_dense_pairs_v5
 from legal.utils.config import load_config, project_path
 from legal.utils.data import load_documents, load_questions
 from legal.utils.graceful import force_utf8_stdio, run_cli
@@ -242,16 +250,33 @@ def command_ir_index_dense(args) -> None:
     if not dense_config.get("enabled", False):
         logger.error("retrieval.dense.enabled=false — index-dense không làm gì cả")
         raise SystemExit(2)
+    limit = getattr(args, "limit", None)
+    skip_store = bool(getattr(args, "skip_store", False))
     documents = _load_documents(config)
     cache_dir = project_path(config, "artifacts/dense_cache")
-    with stage(logger, "build chunk store (DuckDB)"):
-        chunks, fingerprint = load_chunks(
-            documents, config.get("chunking") or config["retrieval"].get("chunking"), cache_dir
-        )
-        store = ChunkStore(project_path(config, config.get("indexing", {}).get("db_path", "artifacts/index/legal.duckdb")))
-        store.build(documents, chunks, fingerprint)
+    store = None
+    if skip_store:
+        logger.info("--skip-store: bỏ qua build ChunkStore (không phục vụ đường dense)")
+        with stage(logger, "load chunks"):
+            chunks, _fingerprint = load_chunks(
+                documents, config.get("chunking") or config["retrieval"].get("chunking"), cache_dir
+            )
+    else:
+        with stage(logger, "build chunk store (DuckDB)"):
+            chunks, fingerprint = load_chunks(
+                documents, config.get("chunking") or config["retrieval"].get("chunking"), cache_dir
+            )
+            store = ChunkStore(project_path(config, config.get("indexing", {}).get("db_path", "artifacts/index/legal.duckdb")))
+            store.build(documents, chunks, fingerprint)
+    if limit:
+        chunks = chunks[:limit]
+        logger.info("--limit %d: smoke encode %d/%d chunks — bỏ qua cache write + faiss", limit, len(chunks), limit)
     with stage(logger, f"fit dense retriever ({dense_config.get('model')})"):
-        retriever = DenseRetriever(dense_config, cache_dir=cache_dir).fit(documents)
+        retriever = DenseRetriever(dense_config, cache_dir=cache_dir)
+        if limit:
+            retriever.fit_chunks(chunks, documents, write_cache=False, build_index=False)
+        else:
+            retriever.fit(documents)
     embeddings = retriever.embeddings
     _print(
         {
@@ -260,12 +285,53 @@ def command_ir_index_dense(args) -> None:
             "dim": int(embeddings.shape[1]) if embeddings is not None else 0,
             "cache": str(retriever.cache_path) if retriever.cache_path else None,
             "documents": len(documents),
-            "chunk_store": str(store.db_path),
+            "chunk_store": str(store.db_path) if store is not None else "(skipped)",
         }
     )
 
 
+def _run_sharded(task: str, command: str, args, parts: list[str]) -> None:
+    """Spawn `args.parallel` subprocess — mỗi cái ghim 1 GPU qua
+    CUDA_VISIBLE_DEVICES và xử lý shard của mình (child nhận
+    --shard-index/--shard-count + --rankings-out part tương ứng)."""
+    procs = []
+    for shard in range(args.parallel):
+        env = dict(os.environ)
+        env["CUDA_VISIBLE_DEVICES"] = str(shard)
+        env["LEGALIR_SHARD_INDEX"] = str(shard)
+        cmd = [
+            sys.executable,
+            "-m",
+            "legal.cli",
+            "--task",
+            task,
+            command,
+            "--config",
+            args.config,
+            *[
+                item
+                for override in (args.override or [])
+                for item in ("--override", override)
+            ],
+            "--shard-index",
+            str(shard),
+            "--shard-count",
+            str(args.parallel),
+        ]
+        if getattr(args, "questions", None):
+            cmd += ["--questions", args.questions]
+        if getattr(args, "max_questions", None):
+            cmd += ["--max-questions", str(args.max_questions)]
+        cmd += ["--rankings-out", parts[shard]]
+        procs.append(subprocess.Popen(cmd, env=env))
+    codes = [proc.wait() for proc in procs]
+    if any(codes):
+        raise SystemExit(f"Shard thất bại, exit codes: {codes}")
+
+
 def command_ir_evaluate(args) -> None:
+    parallel = int(getattr(args, "parallel", 1) or 1)
+    shard_count = int(getattr(args, "shard_count", 1) or 1)
     config = load_config(args.config, args.override)
     logger = _setup_logging(config)
     documents = _load_documents(config)
@@ -276,11 +342,68 @@ def command_ir_evaluate(args) -> None:
             )
     else:
         questions = _load_ir_questions(config, "train_questions", True)
+    if getattr(args, "max_questions", None):
+        questions = questions[: args.max_questions]
+        logger.info("Debug: chỉ đánh giá %d câu đầu", len(questions))
     top_k = args.top_k or int(config["output"].get("top_k", 5))
+
+    if parallel > 1 and shard_count == 1:
+        # Parent: spawn shards (mỗi GPU một nửa câu), gộp rankings, evaluate.
+        parts = [
+            project_path(config, f"artifacts/rankings_part{index}.json")
+            for index in range(parallel)
+        ]
+        _run_sharded("ir", "evaluate", args, parts)
+        rankings_full: dict[str, list[str]] = {}
+        for part in parts:
+            rankings_full.update(json.loads(Path(part).read_text(encoding="utf-8")))
+        if getattr(args, "rankings_out", None):
+            candidate_k = int(config.get("reranker", {}).get("candidate_k", 40))
+            Path(args.rankings_out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.rankings_out).write_text(
+                json.dumps(
+                    {qid: rows[:candidate_k] for qid, rows in rankings_full.items()},
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+        with stage(logger, f"merge {len(rankings_full)} rankings từ {parallel} shards"):
+            metrics = evaluate_rankings(questions, rankings_full, top_k=top_k)
+        _print(metrics)
+        return
+
+    if shard_count > 1:
+        questions = questions[args.shard_index :: shard_count]
+        logger.info(
+            "Shard %d/%d — %d câu", args.shard_index + 1, shard_count, len(questions)
+        )
     with stage(logger, "fit retrieval pipeline"):
         pipeline = RetrievalPipeline(config, documents)
     with stage(logger, f"predict + evaluate top_k={top_k}"):
-        metrics = evaluate_rankings(questions, pipeline.predict(questions), top_k=top_k)
+        rankings = pipeline.predict(questions)
+    if getattr(args, "rankings_out", None):
+        candidate_k = int(config.get("reranker", {}).get("candidate_k", 40))
+        rankings_payload = {
+            question_id: [
+                {
+                    "document_id": row.document_id,
+                    "score": row.score,
+                    "lexical_score": row.lexical_score,
+                    "dense_score": row.dense_score,
+                    "reference_score": row.reference_score,
+                    "metadata_score": row.metadata_score,
+                    "reranker_score": row.reranker_score,
+                }
+                for row in rows[:candidate_k]
+            ]
+            for question_id, rows in rankings.items()
+        }
+        Path(args.rankings_out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.rankings_out).write_text(
+            json.dumps(rankings_payload, ensure_ascii=False), encoding="utf-8"
+        )
+        return
+    metrics = evaluate_rankings(questions, rankings, top_k=top_k)
     _print(metrics)
 
 
@@ -330,6 +453,175 @@ def command_ir_audit(args) -> None:
     _print(report)
 
 
+def command_ir_bench_dense(args) -> None:
+    config = load_config(args.config, args.override)
+    logger = _setup_logging(config)
+    documents = _load_documents(config)
+    if args.questions:
+        with stage(logger, f"load {args.questions}"):
+            questions = load_questions(
+                project_path(config, args.questions), require_labels=True
+            )
+    else:
+        questions = _load_ir_questions(config, "train_questions", True)
+    with stage(logger, f"bench dense pool ({args.model}, top {args.top_chunks} chunks)"):
+        report = run_bench_dense(
+            config,
+            documents,
+            questions,
+            project_path(config, args.output),
+            model_name=args.model,
+            top_chunks=args.top_chunks,
+            batch_size=args.batch_size,
+            max_seq_length=args.max_seq,
+            cache_dir=project_path(config, "artifacts/dense_cache"),
+            hybrid_weights=tuple(float(w) for w in args.hybrid_weights.split(",")),
+        )
+    _print(report)
+
+
+def command_ir_debug_dense_fusion(args) -> None:
+    """Phân biệt giả thuyết A/B sau khi eval hybrid ra kết quả trùng sparse:
+    A — fusion dense vô hiệu (rankings identical); B — fusion hoạt động nhưng
+    tổng matches top-5 trùng khớp. In per-question: overlap top-`candidate_k`
+    giữa 2 phiên bản candidates, top-5 + matches cạnh nhau."""
+    config = load_config(args.config, args.override)
+    logger = _setup_logging(config)
+    documents = _load_documents(config)
+    with stage(logger, f"load {args.questions}"):
+        questions = load_questions(
+            project_path(config, args.questions), require_labels=True
+        )[: args.num_questions]
+    candidate_k = int(config.get("reranker", {}).get("candidate_k", 40))
+
+    config_sparse = copy.deepcopy(config)
+    config_sparse.setdefault("retrieval", {}).setdefault("dense", {})["enabled"] = False
+
+    with stage(logger, "fit pipeline HYBRID (dense bật)"):
+        pipeline_hybrid = RetrievalPipeline(config, documents)
+    with stage(logger, "fit pipeline SPARSE (dense tắt)"):
+        pipeline_sparse = RetrievalPipeline(config_sparse, documents)
+
+    with stage(logger, f"rank {len(questions)} câu × 2 phiên bản"):
+        rankings_hybrid = pipeline_hybrid.predict(questions)
+        rankings_sparse = pipeline_sparse.predict(questions)
+
+    total_h = total_s = diff_candidates = diff_matches = 0
+    saved: list[str] = []  # hybrid hit, sparse miss
+    lost: list[str] = []  # sparse hit, hybrid miss
+    overlaps: list[float] = []
+    lines: list[str] = []
+    for question in questions:
+        qid = question.question_id
+        relevant = set(question.positive_document_ids)
+        rows_h = rankings_hybrid[qid]
+        rows_s = rankings_sparse[qid]
+        top_h = [row.document_id for row in rows_h[:candidate_k]]
+        top_s = [row.document_id for row in rows_s[:candidate_k]]
+        overlap = len(set(top_h) & set(top_s))
+        overlaps.append(overlap)
+        if overlap < candidate_k:
+            diff_candidates += 1
+        matches_h = sum(1 for row in rows_h[:5] if row.document_id in relevant)
+        matches_s = sum(1 for row in rows_s[:5] if row.document_id in relevant)
+        total_h += matches_h
+        total_s += matches_s
+        if matches_h > matches_s:
+            saved.append(qid)
+        elif matches_h < matches_s:
+            lost.append(qid)
+        if matches_h != matches_s:
+            diff_matches += 1
+
+        def _fmt(rows: list) -> str:
+            return "  ".join(
+                f"{row.document_id}({row.reranker_score:.3f})" for row in rows[:5]
+            )
+
+        if matches_h != matches_s or overlap < candidate_k // 2:
+            lines.append(
+                f"{qid} | overlap@{candidate_k}: {overlap}/{candidate_k} | "
+                f"matches hybrid {matches_h}/{len(relevant)} vs sparse {matches_s}/{len(relevant)}\n"
+                f"  hybrid top5: {_fmt(rows_h)}\n"
+                f"  sparse top5: {_fmt(rows_s)}"
+            )
+
+    report = {
+        "questions": len(questions),
+        "candidate_k": candidate_k,
+        "questions_with_different_candidates": diff_candidates,
+        "questions_with_different_matches": diff_matches,
+        "total_matches_top5_hybrid": total_h,
+        "total_matches_top5_sparse": total_s,
+        "saved_by_hybrid": {"count": len(saved), "question_ids": saved[:50]},
+        "lost_by_hybrid": {"count": len(lost), "question_ids": lost[:50]},
+        "overlap_top_candidates": {
+            "mean": round(float(np.mean(overlaps)), 1) if overlaps else 0.0,
+            "median": float(np.median(overlaps)) if overlaps else 0.0,
+            "min": int(min(overlaps)) if overlaps else 0,
+            "full_overlap_questions": sum(1 for o in overlaps if o == candidate_k),
+        },
+    }
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(
+        "\n".join(lines)
+        + "\n\n"
+        + f"SAVED by hybrid ({len(saved)}): {saved}\n"
+        + f"LOST by hybrid ({len(lost)}): {lost}\n\n"
+        + json.dumps(report, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    logger.info(
+        "Debug fusion: %d/%d câu có candidates khác nhau; matches top-5 "
+        "hybrid %d vs sparse %d; SAVED %d câu, LOST %d câu; overlap TB %.1f/%d "
+        "— output: %s",
+        diff_candidates,
+        len(questions),
+        total_h,
+        total_s,
+        len(saved),
+        len(lost),
+        float(np.mean(overlaps)) if overlaps else 0.0,
+        candidate_k,
+        output,
+    )
+    _print(report)
+
+
+def command_ir_mine_dense_pairs(args) -> None:
+    config = load_config(args.config, args.override)
+    logger = _setup_logging(config)
+    documents = _load_documents(config)
+    exclude_ids: set[str] = set()
+    if args.questions:
+        with stage(logger, f"load {args.questions} (loại khỏi mine)"):
+            dev_questions = load_questions(
+                project_path(config, args.questions), require_labels=True
+            )
+            exclude_ids = {question.question_id for question in dev_questions}
+    with stage(
+        logger,
+        f"mine dense pairs ({args.num_dense} dense + {args.sparse_hard} sparse-hard/câu, "
+        f"rank ≥ {args.range_min}, margin {args.margin})",
+    ):
+        report = mine_dense_pairs_v5(
+            config,
+            documents,
+            base_pairs_path=project_path(config, args.pairs_in),
+            output_path=project_path(config, args.output),
+            exclude_question_ids=exclude_ids,
+            cache_dir=project_path(config, "artifacts/dense_cache"),
+            num_dense=args.num_dense,
+            sparse_hard_per_question=args.sparse_hard,
+            range_min=args.range_min,
+            range_max=args.range_max,
+            relative_margin=args.margin,
+            batch_size=args.batch_size,
+        )
+    _print(report)
+
+
 def command_ir_cross_validate(args) -> None:
     config = load_config(args.config, args.override)
     logger = _setup_logging(config)
@@ -348,6 +640,8 @@ def command_ir_cross_validate(args) -> None:
 
 
 def command_ir_predict(args) -> None:
+    parallel = int(getattr(args, "parallel", 1) or 1)
+    shard_count = int(getattr(args, "shard_count", 1) or 1)
     config = load_config(args.config, args.override)
     logger = _setup_logging(config)
     documents = _load_documents(config)
@@ -355,15 +649,50 @@ def command_ir_predict(args) -> None:
     if args.max_questions:
         questions = questions[: args.max_questions]
         logger.info("Debug: chỉ predict %d câu hỏi đầu", len(questions))
+    top_k = int(config["output"].get("top_k", 5))
+
+    if parallel > 1 and shard_count == 1:
+        parts = [
+            project_path(config, f"artifacts/submission_part{index}.json")
+            for index in range(parallel)
+        ]
+        _run_sharded("ir", "predict", args, parts)
+        payload: dict[str, dict[str, list[str]]] = {}
+        for part in parts:
+            payload.update(json.loads(Path(part).read_text(encoding="utf-8")))
+        json_path = project_path(config, args.json_output or "submissions/ir/submission.json")
+        zip_path = project_path(config, args.zip_output or "submissions/ir/submission.zip")
+        ir_create_submission_files(payload, json_path, zip_path)
+        result = ir_validate_submission(
+            zip_path,
+            expected_question_ids={question.question_id for question in questions},
+            valid_document_ids={document.document_id for document in documents},
+            minimum_documents=int(config["output"].get("minimum_documents", 3)),
+            maximum_documents=int(config["output"].get("maximum_documents", 5)),
+        )
+        logger.info("Submission hợp lệ: %d questions", result["questions"])
+        _print({"json": str(json_path), "zip": str(zip_path), **result})
+        return
+
+    if shard_count > 1:
+        questions = questions[args.shard_index :: shard_count]
+        logger.info(
+            "Shard %d/%d — %d câu", args.shard_index + 1, shard_count, len(questions)
+        )
     with stage(logger, "fit retrieval pipeline"):
         pipeline = RetrievalPipeline(config, documents)
     with stage(logger, "predict test set"):
         rankings = pipeline.predict(questions)
-    if args.max_questions:
+    if args.max_questions and shard_count == 1:
         logger.info("Debug mode — bỏ qua ghi/nộp submission")
         return
-    top_k = int(config["output"].get("top_k", 5))
     payload = rankings_to_submission(questions, rankings, top_k=top_k)
+    if getattr(args, "rankings_out", None):
+        Path(args.rankings_out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.rankings_out).write_text(
+            json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+        )
+        return
     json_path = project_path(config, args.json_output or "submissions/ir/submission.json")
     zip_path = project_path(config, args.zip_output or "submissions/ir/submission.zip")
     ir_create_submission_files(payload, json_path, zip_path)
@@ -546,6 +875,11 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--questions", help="(QA/IR) File câu hỏi để đánh giá (IR: thay thế train_questions, vd dev set)")
     evaluate.add_argument("--submission", help="(QA) Đánh giá submission có sẵn thay vì predict")
     evaluate.add_argument("--top-k", type=int, choices=(3, 4, 5), help="(IR) Số answer mỗi câu")
+    evaluate.add_argument("--max-questions", type=int, help="(IR) Debug: chỉ đánh giá N câu đầu")
+    evaluate.add_argument("--parallel", type=int, default=1, help="(IR) Số GPU — >1 thì spawn shard, mỗi GPU một nửa câu")
+    evaluate.add_argument("--shard-index", type=int, default=0, help="(Nội bộ) Chỉ số shard hiện tại")
+    evaluate.add_argument("--shard-count", type=int, default=1, help="(Nội bộ) Tổng số shard")
+    evaluate.add_argument("--rankings-out", help="(Nội bộ/Smoke) Ghi rankings JSON ra file thay vì evaluate")
     evaluate.set_defaults(func=None)
 
     evaluate_candidates = subparsers.add_parser(
@@ -581,11 +915,76 @@ def build_parser() -> argparse.ArgumentParser:
     )
     audit.set_defaults(func=command_ir_audit, task="ir")
 
+    bench_dense = subparsers.add_parser(
+        "bench-dense-pool",
+        help="(IR) Phép thử dense trong pool top-K chunks sparse — quyết định hướng dense ~40 phút",
+    )
+    _add_common_args(bench_dense)
+    bench_dense.add_argument("--questions", help="(IR) File câu hỏi dev (vd data/legalir/dev_500.json)")
+    bench_dense.add_argument("--output", default="artifacts/bench_dense.json")
+    bench_dense.add_argument(
+        "--model",
+        default="AITeamVN/Vietnamese_Embedding_v2",
+        help="Embedding model dùng cho pool (SentenceTransformer-compatible)",
+    )
+    bench_dense.add_argument(
+        "--top-chunks",
+        type=int,
+        default=200,
+        help="Pool = union top-K chunk theo sparse của từng câu (200 ≈ Recall@200 0.98)",
+    )
+    bench_dense.add_argument("--batch-size", type=int, default=64)
+    bench_dense.add_argument("--max-seq", type=int, default=512)
+    bench_dense.add_argument(
+        "--hybrid-weights",
+        default="0.7,0.5,0.3",
+        help="Trọng số sparse cho các biến thể hybrid, cách nhau bởi dấu phẩy",
+    )
+    bench_dense.set_defaults(func=command_ir_bench_dense, task="ir")
+
+    debug_fusion = subparsers.add_parser(
+        "debug-dense-fusion",
+        help="(IR) So candidates hybrid vs sparse per-question — phân biệt bug dense vs trùng matches",
+    )
+    _add_common_args(debug_fusion)
+    debug_fusion.add_argument("--questions", help="(IR) File câu hỏi dev")
+    debug_fusion.add_argument(
+        "--num-questions", type=int, default=5, help="Số câu đầu để so sánh"
+    )
+    debug_fusion.add_argument(
+        "--output", default="artifacts/debug_dense_fusion.txt", help="File report chi tiết"
+    )
+    debug_fusion.set_defaults(func=command_ir_debug_dense_fusion, task="ir")
+
+    mine_dense = subparsers.add_parser(
+        "mine-dense-pairs-v5",
+        help="(IR) Mine pairs v5: pos 1 + sparse-hard 3 + dense-hard 2/câu (margin 95%, rank ≥ 10)",
+    )
+    _add_common_args(mine_dense)
+    mine_dense.add_argument("--pairs-in", default="artifacts/training_pairs.jsonl")
+    mine_dense.add_argument("--questions", help="(IR) File câu hỏi dev — loại khỏi mine")
+    mine_dense.add_argument("--output", default="artifacts/training_pairs_v5.jsonl")
+    mine_dense.add_argument("--num-dense", type=int, default=2, help="Số dense-hard negatives/câu")
+    mine_dense.add_argument(
+        "--sparse-hard", type=int, default=3, help="Số sparse-hard negatives/câu (giữ từ base pairs)"
+    )
+    mine_dense.add_argument("--range-min", type=int, default=10, help="Bỏ N hạng dense đầu (chống false negative)")
+    mine_dense.add_argument("--range-max", type=int, default=100, help="Search top-N dense chunks")
+    mine_dense.add_argument(
+        "--margin", type=float, default=0.05, help="Relative margin: neg phải thấp hơn gold-MaxP ≥ 5%%"
+    )
+    mine_dense.add_argument("--batch-size", type=int, default=64)
+    mine_dense.set_defaults(func=command_ir_mine_dense_pairs, task="ir")
+
     predict = subparsers.add_parser("predict", help="Tạo submission.json và submission.zip")
     _add_common_args(predict)
     predict.add_argument("--json-output")
     predict.add_argument("--zip-output")
     predict.add_argument("--max-questions", type=int, help="(IR) Debug: chỉ predict N câu hỏi đầu")
+    predict.add_argument("--parallel", type=int, default=1, help="(IR) Số GPU — >1 thì spawn shard, mỗi GPU một nửa câu")
+    predict.add_argument("--shard-index", type=int, default=0, help="(Nội bộ) Chỉ số shard hiện tại")
+    predict.add_argument("--shard-count", type=int, default=1, help="(Nội bộ) Tổng số shard")
+    predict.add_argument("--rankings-out", help="(Nội bộ) Ghi submission part JSON ra file")
     predict.set_defaults(func=None)
     validate = subparsers.add_parser("validate", help="Kiểm tra bài nộp")
     validate.add_argument("--config", required=True)
@@ -679,6 +1078,16 @@ def build_parser() -> argparse.ArgumentParser:
         "index-dense", help="(IR) Encode dense embedding cho toàn bộ chunks"
     )
     _add_common_args(index_dense)
+    index_dense.add_argument(
+        "--limit",
+        type=int,
+        help="(Smoke) Chỉ encode N chunks đầu — bỏ qua cache write + faiss",
+    )
+    index_dense.add_argument(
+        "--skip-store",
+        action="store_true",
+        help="(Smoke) Bỏ qua build ChunkStore DuckDB (không phục vụ đường dense)",
+    )
     index_dense.set_defaults(func=command_ir_index_dense, task="ir")
 
     cross_validate = subparsers.add_parser(

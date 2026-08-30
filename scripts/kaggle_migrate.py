@@ -1,0 +1,292 @@
+"""Đồng bộ LegalIR datasets từ Kaggle account NGUỒN sang account ĐÍCH — server-side.
+
+Chạy 1 LẦN trong Kaggle Notebook (acc ĐÍCH, CPU, Internet ON, không tốn quota GPU):
+
+    %%writefile kaggle_migrate.py
+    <nội dung file này>
+    !python kaggle_migrate.py
+
+Env cần thiết (set trong notebook cell trước khi chạy):
+    KAGGLE_API_TOKEN        = token acc ĐÍCH (username tự suy qua datasets list --mine)
+    MIGRATE_SOURCE_TOKEN    = token acc NGUỒN (alias: KAGGLE_API_TOKEN_OLD)
+
+Mỗi slug: download từ nguồn (--unzip) -> `datasets create` dưới đích -> poll status.
+Dataset đã tồn tại ở đích thì bỏ qua (idempotent — chạy lại thoải mái).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+
+# stderr unbuffered — log realtime trên kernel (stdout pipe bị block-buffer).
+logging.basicConfig(level=logging.INFO, stream=sys.stderr,
+                    format="%(asctime)s [migrate] %(message)s")
+LOG = logging.getLogger("migrate")
+
+SLUGS: list[tuple[str, str]] = [
+    ("legalir-data", "LegalIR data"),
+    ("legalir-out-index", "LegalIR out-index (vector db)"),
+    ("legalir-out-lexical", "LegalIR out-lexical"),
+    ("legalir-out-reranker-micro", "LegalIR out-reranker micro (model lora)"),
+]
+
+WAIT_TIMEOUT_MIN = 15
+
+# File đặc trưng của từng dataset — verify nội dung thật (không chỉ đếm files,
+# vì dataset rác luôn mang theo .keep). Skip chỉ khi marker tồn tại ở acc đích.
+MARKER: dict[str, str] = {
+    "legalir-data": "legalir/dev_500.json",
+    "legalir-out-index": "dense_cache/dense_",
+    "legalir-out-lexical": "lexical_",
+    "legalir-out-reranker-micro": "models/reranker-lora-micro/adapter_model.safetensors",
+}
+
+# Env TRẮNG cho subprocess kaggle CLI — CHỈ giữ biến hệ thống, tuyệt đối không
+# kế thừa KAGGLE_* của process (trên kernel acc đích, KAGGLE_API_TOKEN = token
+# đích; nếu CLI bản mới đọc biến nào chưa ghi đè thì auth nhầm account — lỗi
+# "Nguồn và đích trùng nhau" lần chạy đầu).
+_ENV_KEEP_PREFIX = ("LD_",)
+_ENV_KEEP = frozenset({
+    "PATH", "HOME", "LANG", "LC_ALL", "SYSTEMROOT", "COMSPEC",
+    "TMPDIR", "TEMP", "TMP", "WINDIR",
+})
+
+
+def _die(message: str) -> None:
+    LOG.error("LỖI: %s", message)
+    sys.exit(1)
+
+
+def run(cmd: list[str], env: dict[str, str], cwd: str | None = None) -> subprocess.CompletedProcess[str]:
+    env = {**env, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
+    return subprocess.run(cmd, env=env, cwd=cwd, text=True, encoding="utf-8",
+                          errors="replace", capture_output=True)
+
+
+def creds_env(user: str | None, token: str) -> dict[str, str]:
+    base = {key: value for key, value in os.environ.items()
+            if key in _ENV_KEEP or any(key.startswith(p) for p in _ENV_KEEP_PREFIX)}
+    if user:
+        base["KAGGLE_USERNAME"] = user
+    # Set cả KAGGLE_KEY lẫn KAGGLE_API_TOKEN — CLI cũ nhận KEY, CLI mới nhận TOKEN.
+    base["KAGGLE_KEY"] = token
+    base["KAGGLE_API_TOKEN"] = token
+    return base
+
+
+def resolve_user(label: str, env: dict[str, str]) -> str:
+    """Username từ env, fallback `kaggle datasets list --mine` (ref = user/slug).
+
+    Log ref đầu tiên mỗi lần probe — nếu auth nhầm account sẽ thấy ngay."""
+    user = env.get("KAGGLE_USERNAME", "")
+    if user:
+        LOG.info(f"[migrate]{label}: username từ env = {user}")
+        return user
+    result = run(["kaggle", "datasets", "list", "--mine", "--format", "json"], env)
+    probe = ""
+    if result.returncode == 0 and result.stdout.strip():
+        try:
+            items = json.loads(result.stdout)
+        except ValueError:
+            items = []
+        if isinstance(items, dict):
+            items = items.get("results") or []
+        for item in items or []:
+            ref = item.get("ref") if isinstance(item, dict) else None
+            if isinstance(ref, str) and "/" in ref:
+                probe = ref
+                break
+    LOG.info(f"[migrate]{label} probe -> rc={result.returncode} first={probe!r}")
+    return probe.split("/", 1)[0] if "/" in probe else ""
+
+
+def dataset_status(env: dict[str, str], full: str) -> str | None:
+    result = run(["kaggle", "datasets", "status", full, "--format", "json"], env)
+    if result.returncode != 0:
+        return None
+    try:
+        payload = json.loads(result.stdout or "{}")
+    except ValueError:
+        return None
+    status = payload.get("status")
+    return status if isinstance(status, str) else None
+
+
+def listing(env: dict[str, str], full: str) -> list[dict]:
+    """Page 1 của `datasets files` (sorted theo tên — marker của mọi slug nằm
+    trong page đầu vì bắt đầu bằng legalir/dense_cache/lexical/models)."""
+    result = run(["kaggle", "datasets", "files", full, "--format", "json"], env)
+    if result.returncode != 0 or not result.stdout.strip():
+        return []
+    text = result.stdout
+    start = text.find("[")
+    if start < 0:
+        return []
+    try:
+        items = json.loads(text[start:])
+    except ValueError:
+        return []
+    if isinstance(items, dict):
+        return items.get("results") or []
+    return items
+
+
+def has_marker(items: list[dict], marker: str) -> bool:
+    """Chỉ coi là đủ khi tên khớp VÀ file không rỗng (dataset rác có file 0 byte)."""
+    for item in items:
+        if marker in (item.get("name") or "") and int(item.get("size") or 0) > 0:
+            return True
+    return False
+
+
+def walk_marker(root: str, marker: str) -> bool:
+    for dirpath, _dirs, files in os.walk(root):
+        for name in files:
+            if marker in os.path.join(dirpath, name).replace("\\", "/"):
+                return True
+    return False
+
+
+def wait_marker(env: dict[str, str], full: str, marker: str,
+                retries: int = 5, interval: int = 30) -> bool:
+    """Poll listing tới khi marker xuất hiện.
+
+    File index của Kaggle cập nhật CHẬM hơn status `ready` (bằng chứng:
+    dataset đầy đủ chỉ xuất hiện sau ~1 lần chờ) — không kết luận THIẾU
+    ngay sau ready.
+    """
+    for attempt in range(1, retries + 1):
+        if has_marker(listing(env, full), marker):
+            LOG.info(f"[migrate]{full}: thấy marker ở lần chờ {attempt}/{retries}")
+            return True
+        if attempt < retries:
+            LOG.info(f"[migrate]{full}: chưa thấy marker (lần {attempt}/{retries}) — "
+                  f"chờ {interval}s")
+            time.sleep(interval)
+    return False
+
+
+def migrate_one(slug: str, title: str, src: dict[str, str], dst: dict[str, str],
+                dst_user: str, workdir: str) -> None:
+    full_dst = f"{dst_user}/{slug}"
+    marker = MARKER[slug]
+    if has_marker(listing(dst, full_dst), marker):
+        LOG.info(f"[migrate]{slug}: đã đầy đủ ở acc đích (marker OK) — bỏ qua")
+        return
+
+    target_dir = os.path.join(workdir, slug)
+    shutil.rmtree(target_dir, ignore_errors=True)
+    os.makedirs(target_dir, exist_ok=True)
+
+    LOG.info(f"[migrate]{slug}: download zip thô + tự unzip...")
+    zip_dir = os.path.join(workdir, slug + "_zip")
+    shutil.rmtree(zip_dir, ignore_errors=True)
+    os.makedirs(zip_dir, exist_ok=True)
+    result = run(["kaggle", "datasets", "download", f"{src['KAGGLE_USERNAME']}/{slug}",
+                  "-p", zip_dir], src)
+    if result.returncode != 0:
+        _die(f"download {slug} thất bại: {(result.stderr or result.stdout or '').strip()[:500]}")
+    zip_path = None
+    for name in os.listdir(zip_dir):
+        if name.endswith(".zip"):
+            zip_path = os.path.join(zip_dir, name)
+            break
+    if zip_path is None:
+        _die(f"{slug}: kaggle CLI không tải được file zip về {zip_dir} "
+             f"(nội dung: {os.listdir(zip_dir)})")
+    zip_size = os.path.getsize(zip_path) / 1024 / 1024
+    try:
+        with zipfile.ZipFile(zip_path) as archive:
+            archive.extractall(target_dir)
+    except zipfile.BadZipFile as exc:
+        _die(f"{slug}: zip hỏng ({zip_size:.1f} MB): {exc}")
+    os.remove(zip_path)
+
+    local_count = sum(len(files) for _, _, files in os.walk(target_dir))
+    local_ok = walk_marker(target_dir, marker)
+    LOG.info(f"[migrate]{slug}: zip={zip_size:.1f} MB, unzip -> {local_count} files, "
+          f"marker={'CÓ' if local_ok else 'THIẾU'}")
+    if not local_ok:
+        _die(f"{slug}: unzip thiếu nội dung (marker '{marker}' không có trong {target_dir})")
+
+    # Staging giống push_dataset()/cmd_push_dataset(): .keep + metadata.
+    with open(os.path.join(target_dir, ".keep"), "w", encoding="utf-8") as handle:
+        handle.write("keep")
+    with open(os.path.join(target_dir, "dataset-metadata.json"), "w", encoding="utf-8") as handle:
+        json.dump({
+            "title": title,
+            "id": full_dst,
+            "licenses": [{"name": "unknown"}],
+        }, handle)
+
+    LOG.info(f"[migrate]{slug}: đẩy lên acc đích...")
+    if dataset_status(dst, full_dst) is None:
+        result = run(["kaggle", "datasets", "create", "-p", target_dir,
+                      "--dir-mode", "zip"], dst, cwd=target_dir)
+    else:
+        result = run(["kaggle", "datasets", "version", "-p", target_dir,
+                      "-m", "update", "--dir-mode", "zip"], dst, cwd=target_dir)
+    if result.returncode != 0:
+        _die(f"push {slug} thất bại: {(result.stderr or result.stdout or '').strip()[:500]}")
+
+    started = time.monotonic()
+    while True:
+        time.sleep(20)
+        status = dataset_status(dst, full_dst)
+        elapsed = int(time.monotonic() - started)
+        LOG.info(f"[migrate]{slug}: status={status} ({elapsed}s)")
+        if status == "ready":
+            server_ok = wait_marker(dst, full_dst, marker)
+            LOG.info(f"[migrate]{slug}: server marker={'CÓ' if server_ok else 'THIẾU'}")
+            if not server_ok:
+                _die(f"{slug}: ready nhưng marker '{marker}' không thấy sau 5 lần chờ")
+            LOG.info(f"[migrate]{slug}: XONG")
+            return
+        if status == "error":
+            _die(f"{slug}: Kaggle xử lý dataset thất bại")
+        if elapsed > WAIT_TIMEOUT_MIN * 60:
+            _die(f"{slug}: chưa ready sau {WAIT_TIMEOUT_MIN} phút")
+
+
+def main() -> None:
+    src_token = (os.environ.get("MIGRATE_SOURCE_TOKEN")
+                 or os.environ.get("KAGGLE_API_TOKEN_OLD", ""))
+    dst_token = (os.environ.get("KAGGLE_API_TOKEN")
+                 or os.environ.get("KAGGLE_KEY", ""))
+    if not src_token:
+        _die("Thiếu MIGRATE_SOURCE_TOKEN (token acc nguồn) trong env")
+    if not dst_token:
+        _die("Thiếu KAGGLE_API_TOKEN (token acc đích) trong env")
+
+    src_user = resolve_user("src", creds_env(None, src_token))
+    dst_user = resolve_user("dst", creds_env(None, dst_token))
+    if not src_user or not dst_user:
+        _die(
+            "Không suy ra username từ token — account cần ít nhất 1 dataset "
+            f"(src_user={src_user!r}, dst_user={dst_user!r})"
+        )
+    if src_user == dst_user:
+        _die(f"Nguồn và đích trùng nhau ({dst_user}) — không có gì để migrate")
+    LOG.info(f"[migrate]Nguồn: {src_user} -> Đích: {dst_user}")
+
+    src = creds_env(src_user, src_token)
+    dst = creds_env(dst_user, dst_token)
+    workdir = tempfile.mkdtemp(prefix="kaggle_migrate_")
+    try:
+        for slug, title in SLUGS:
+            migrate_one(slug, title, src, dst, dst_user, workdir)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+    print("[migrate] HOÀN TẤT — acc đích đã self-contained")
+
+
+if __name__ == "__main__":
+    main()

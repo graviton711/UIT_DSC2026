@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -202,6 +203,15 @@ class LexicalRetriever:
                 [sum(METADATA_WEIGHTS[key] for key in norms) for norms in metadata_norms],
                 dtype=np.float32,
             )
+        shard_index = os.environ.get("LEGALIR_SHARD_INDEX", "0")
+        if shard_index not in ("", "0"):
+            # Child shard: bỏ qua ghi lexical cache — 2 shards ghi cùng đường
+            # dẫn gây race write_atomic (FileNotFoundError trên os.replace).
+            logger.info(
+                "Shard phụ (%s) — bỏ qua ghi lexical cache (chỉ fit in-memory)",
+                shard_index,
+            )
+            return self
         if self.cache_dir:
             logger.info("Ghi cache lexical: %s", cache_path.name)
             write_atomic(

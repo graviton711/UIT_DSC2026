@@ -160,11 +160,34 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     ),
     "index-dense": (
         "ir",
-        "index-dense --config configs/ir_competitive.yaml",
+        (
+            "index-dense --config configs/ir_baseline.yaml "
+            "--override retrieval.dense.enabled=true "
+            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
+            "--override retrieval.dense.weight=0.7 "
+            "--override retrieval.dense.max_length=512 "
+            "--override retrieval.dense.batch_size=64"
+        ),
         3,
         True,
         ["data"],
         "out-index",
+    ),
+    "index-dense-smoke": (
+        "ir",
+        (
+            "index-dense --config configs/ir_baseline.yaml "
+            "--override retrieval.dense.enabled=true "
+            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
+            "--override retrieval.dense.weight=0.7 "
+            "--override retrieval.dense.max_length=512 "
+            "--override retrieval.dense.batch_size=64 "
+            "--limit 5000 --skip-store"
+        ),
+        3,
+        True,
+        ["data"],
+        None,
     ),
     "train-reranker": (
         "ir",
@@ -199,7 +222,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         (
             "train-transformer --pairs artifacts/training_pairs_v4.jsonl "
             "--output artifacts/models/reranker-lora-micro-v4 --max-length 2048 "
-            "--gradient-checkpointing --max-steps 1045 --batch-size 16 "
+            "--gradient-checkpointing --max-steps 1045 --batch-size 8 "
             "--gradient-accumulation 1 --save-steps 400 "
             "--pos-per-question 2 --neg-hard-per-question 5 --neg-random-per-question 1"
         ),
@@ -261,6 +284,76 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-reranker-micro-v4"],
         None,
     ),
+    "eval-ir-reranker-dev-maxp-hybrid": (
+        "ir",
+        (
+            "evaluate --config configs/ir_baseline.yaml "
+            "--override reranker.type=transformer "
+            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
+            "--override reranker.candidate_k=40 "
+            "--override reranker.batch_size=16 "
+            "--override reranker.max_length=2048 "
+            "--override reranker.retrieval_blend=0.25 "
+            "--override reranker.chunk_k=3 "
+            "--override retrieval.dense.enabled=true "
+            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
+            "--override retrieval.dense.fusion=rrf "
+            "--override retrieval.dense.max_length=512 "
+            "--parallel 2 "
+            "--questions data/legalir/dev_500.json"
+        ),
+        3,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-micro"],
+        None,
+    ),
+    "eval-ir-reranker-dev-maxp-hybrid-smoke": (
+        "ir",
+        (
+            "evaluate --config configs/ir_baseline.yaml "
+            "--override reranker.type=transformer "
+            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
+            "--override reranker.candidate_k=40 "
+            "--override reranker.batch_size=16 "
+            "--override reranker.max_length=2048 "
+            "--override reranker.retrieval_blend=0.25 "
+            "--override reranker.chunk_k=3 "
+            "--override retrieval.dense.enabled=true "
+            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
+            "--override retrieval.dense.weight=0.7 "
+            "--override retrieval.dense.max_length=512 "
+            "--parallel 2 --max-questions 8 "
+            "--questions data/legalir/dev_500.json"
+        ),
+        3,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-micro"],
+        None,
+    ),
+    "debug-dense-fusion": (
+        "ir",
+        (
+            "debug-dense-fusion --config configs/ir_baseline.yaml "
+            "--override reranker.type=transformer "
+            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
+            "--override reranker.candidate_k=40 "
+            "--override reranker.batch_size=16 "
+            "--override reranker.max_length=2048 "
+            "--override reranker.retrieval_blend=0.25 "
+            "--override reranker.chunk_k=3 "
+            "--override retrieval.dense.enabled=true "
+            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
+            "--override retrieval.dense.weight=0.7 "
+            "--override retrieval.dense.max_length=512 "
+            "--questions data/legalir/dev_500.json "
+            "--num-questions 200 "
+            "--output artifacts/debug_dense_fusion.txt"
+        ),
+        3,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-micro"],
+        None,
+    ),
     "audit-ir-dev": (
         "ir",
         (
@@ -278,6 +371,44 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         3,
         True,
         ["data", "out-reranker-micro"],
+        None,
+    ),
+    "audit-ir-reranker-dev-maxp-hybrid": (
+        "ir",
+        (
+            "audit --config configs/ir_baseline.yaml "
+            "--override reranker.type=transformer "
+            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
+            "--override reranker.candidate_k=40 "
+            "--override reranker.batch_size=16 "
+            "--override reranker.max_length=2048 "
+            "--override reranker.retrieval_blend=0.25 "
+            "--override reranker.chunk_k=3 "
+            "--override retrieval.dense.enabled=true "
+            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
+            "--override retrieval.dense.fusion=rrf "
+            "--override retrieval.dense.max_length=512 "
+            "--questions data/legalir/dev_500.json "
+            "--output artifacts/audit_maxp_hybrid "
+            "--sample-non-gold 30 --sample-gold-chunks 50"
+        ),
+        3,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-micro"],
+        None,
+    ),
+    "bench-dense-pool": (
+        "ir",
+        (
+            "bench-dense-pool --config configs/ir_baseline.yaml "
+            "--questions data/legalir/dev_500.json "
+            "--model AITeamVN/Vietnamese_Embedding_v2 "
+            "--top-chunks 200 --batch-size 64 --max-seq 512 "
+            "--output artifacts/bench_dense.json"
+        ),
+        3,
+        True,
+        ["data"],
         None,
     ),
     "predict-ir-sparse": (
@@ -366,14 +497,276 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro "
             "--override reranker.candidate_k=40 "
-            "--override reranker.batch_size=8 "
+            "--override reranker.batch_size=16 "
             "--override reranker.max_length=2048 "
             "--override reranker.retrieval_blend=0.25 "
-            "--override reranker.chunk_k=3"
+            "--override reranker.chunk_k=3 "
+            "--parallel 2"
         ),
         8,
         True,
-        ["data", "out-reranker-micro"],
+        ["data", "out-index", "out-lexical", "out-reranker-micro"],
+        None,
+    ),
+    "predict-ir-rerank-micro-maxp-chunkk5": (
+        "ir",
+        (
+            "predict --config configs/ir_baseline.yaml "
+            "--override reranker.type=transformer "
+            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
+            "--override reranker.candidate_k=40 "
+            "--override reranker.batch_size=16 "
+            "--override reranker.max_length=2048 "
+            "--override reranker.retrieval_blend=0.25 "
+            "--override reranker.chunk_k=5 "
+            "--parallel 2"
+        ),
+        8,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-micro"],
+        None,
+    ),
+    "mine-dense-pairs-v5": (
+        "ir",
+        (
+            "mine-dense-pairs-v5 --config configs/ir_baseline.yaml "
+            "--override retrieval.dense.enabled=true "
+            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
+            "--override retrieval.dense.max_length=512 "
+            "--override retrieval.dense.batch_size=64 "
+            "--pairs-in artifacts/training_pairs.jsonl "
+            "--questions data/legalir/dev_500.json "
+            "--output artifacts/training_pairs_v5.jsonl "
+            "--num-dense 2 --sparse-hard 3 --range-min 10 --range-max 100 --margin 0.05"
+        ),
+        3,
+        True,
+        ["data", "out-pairs", "out-index"],
+        "out-pairs-v5",
+    ),
+    "train-reranker-micro-v5": (
+        "ir",
+        (
+            "train-transformer --pairs artifacts/training_pairs_v5.jsonl "
+            "--output artifacts/models/reranker-lora-micro-v5 --max-length 2048 "
+            "--gradient-checkpointing --max-steps 844 --batch-size 8 "
+            "--gradient-accumulation 2 --save-steps 400 "
+            "--pos-per-question 1 --neg-hard-per-question 5 --neg-random-per-question 0"
+        ),
+        8,
+        True,
+        ["data", "out-pairs-v5"],
+        "out-reranker-micro-v5",
+    ),
+    "eval-ir-reranker-dev-maxp-hybrid-v5": (
+        "ir",
+        (
+            "evaluate --config configs/ir_baseline.yaml "
+            "--override reranker.type=transformer "
+            "--override reranker.model_path=artifacts/models/reranker-lora-micro-v5 "
+            "--override reranker.candidate_k=40 "
+            "--override reranker.batch_size=16 "
+            "--override reranker.max_length=2048 "
+            "--override reranker.retrieval_blend=0.25 "
+            "--override reranker.chunk_k=3 "
+            "--override retrieval.dense.enabled=true "
+            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
+            "--override retrieval.dense.fusion=rrf "
+            "--override retrieval.dense.max_length=512 "
+            "--parallel 2 "
+            "--questions data/legalir/dev_500.json"
+        ),
+        3,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-micro-v5"],
+        None,
+    ),
+    "eval-ir-reranker-dev-maxp-hybrid-chunkk5": (
+        "ir",
+        (
+            "evaluate --config configs/ir_baseline.yaml "
+            "--override reranker.type=transformer "
+            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
+            "--override reranker.candidate_k=40 "
+            "--override reranker.batch_size=16 "
+            "--override reranker.max_length=2048 "
+            "--override reranker.retrieval_blend=0.25 "
+            "--override reranker.chunk_k=5 "
+            "--override retrieval.dense.enabled=true "
+            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
+            "--override retrieval.dense.fusion=rrf "
+            "--override retrieval.dense.max_length=512 "
+            "--parallel 2 "
+            "--questions data/legalir/dev_500.json"
+        ),
+        3,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-micro"],
+        None,
+    ),
+    "dump-rankings-dev": (
+        # Dump rankings ĐẦY ĐỦ 6 scores/doc cho 500 câu dev (config tốt nhất
+        # chunk_k=5) → push out-rankings — đầu vào cho step train-ltr.
+        "ir",
+        (
+            "evaluate --config configs/ir_baseline.yaml "
+            "--override reranker.type=transformer "
+            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
+            "--override reranker.candidate_k=40 "
+            "--override reranker.batch_size=16 "
+            "--override reranker.max_length=2048 "
+            "--override reranker.retrieval_blend=0.25 "
+            "--override reranker.chunk_k=5 "
+            "--override retrieval.dense.enabled=true "
+            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
+            "--override retrieval.dense.fusion=rrf "
+            "--override retrieval.dense.max_length=512 "
+            "--parallel 2 "
+            "--rankings-out artifacts/rankings_dev_full.json "
+            "--questions data/legalir/dev_500.json"
+        ),
+        3,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-micro"],
+        "out-rankings",
+    ),
+    "dump-rankings-dev-smoke": (
+        # Smoke dump: 8 câu, không push — kiểm chứng sharded merge ghi file
+        # full + collect_outputs skip mount-in + pull nhanh (~15 phút).
+        "ir",
+        (
+            "evaluate --config configs/ir_baseline.yaml "
+            "--override reranker.type=transformer "
+            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
+            "--override reranker.candidate_k=40 "
+            "--override reranker.batch_size=16 "
+            "--override reranker.max_length=2048 "
+            "--override reranker.retrieval_blend=0.25 "
+            "--override reranker.chunk_k=5 "
+            "--override retrieval.dense.enabled=true "
+            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
+            "--override retrieval.dense.fusion=rrf "
+            "--override retrieval.dense.max_length=512 "
+            "--parallel 2 "
+            "--max-questions 8 "
+            "--rankings-out artifacts/rankings_dev_full.json "
+            "--questions data/legalir/dev_500.json"
+        ),
+        3,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-micro"],
+        None,
+    ),
+    "train-ltr": (
+        # LTR combiner — LightGBM OOF 5-fold trên rankings dump (CPU kernel,
+        # không tốn quota GPU). In gain paired vs baseline ngay cuối log.
+        "ir",
+        "train-ltr",
+        3,
+        False,
+        ["data", "out-rankings"],
+        None,
+    ),
+    "gate-llm-judge-smoke": (
+        # Gate LLM judge — smoke 8 câu: nạp Qwen3-1.7B + judge top-20 chạy trơn
+        # (~15-30 phút, doc load chiếm phần lớn) trước khi chi kernel full.
+        # Score ghi file riêng để không đè judge_scores_dev.json của gate full.
+        "ir",
+        "gate-llm-judge-smoke --max-questions 8 "
+        "--save-scores artifacts/judge_scores_dev_smoke.json",
+        2,
+        True,
+        ["data", "out-rankings"],
+        None,
+    ),
+    "gate-llm-judge": (
+        # Gate LLM judge full 500 câu (split tune 250 / val 250 seed 2026) —
+        # verdict CHỈ đọc val: +0.3 recall@5 ròng (LTR → LTR+judge). Dump
+        # judge_scores_dev.json → phân tích threshold/window local không tốn kernel.
+        "ir",
+        "gate-llm-judge",
+        4,
+        True,
+        ["data", "out-rankings"],
+        None,
+    ),
+    "eval-ir-reranker-dev-maxp-chunkk5-ltr-smoke": (
+        # Smoke LTR: 8 câu, không push — kiểm chứng nạp booster + rescore
+        # head-40 chạy trơn trước khi chi 3h kernel eval full.
+        "ir",
+        (
+            "evaluate --config configs/ir_baseline.yaml "
+            "--override reranker.type=transformer "
+            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
+            "--override reranker.candidate_k=40 "
+            "--override reranker.batch_size=16 "
+            "--override reranker.max_length=2048 "
+            "--override reranker.retrieval_blend=0.25 "
+            "--override reranker.chunk_k=5 "
+            "--override reranker.ltr_model=artifacts/ltr_rerank.txt "
+            "--override retrieval.dense.enabled=true "
+            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
+            "--override retrieval.dense.fusion=rrf "
+            "--override retrieval.dense.max_length=512 "
+            "--parallel 2 "
+            "--max-questions 8 "
+            "--questions data/legalir/dev_500.json"
+        ),
+        3,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-micro", "out-rankings"],
+        None,
+    ),
+    "eval-ir-reranker-dev-maxp-chunkk5-ltr": (
+        # Eval dev 500 câu với LTR combiner — so paired với eval chunkk5
+        # (0.9067) cùng config dump (dense rrf bật, reranker-lora-micro).
+        "ir",
+        (
+            "evaluate --config configs/ir_baseline.yaml "
+            "--override reranker.type=transformer "
+            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
+            "--override reranker.candidate_k=40 "
+            "--override reranker.batch_size=16 "
+            "--override reranker.max_length=2048 "
+            "--override reranker.retrieval_blend=0.25 "
+            "--override reranker.chunk_k=5 "
+            "--override reranker.ltr_model=artifacts/ltr_rerank.txt "
+            "--override retrieval.dense.enabled=true "
+            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
+            "--override retrieval.dense.fusion=rrf "
+            "--override retrieval.dense.max_length=512 "
+            "--parallel 2 "
+            "--questions data/legalir/dev_500.json"
+        ),
+        3,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-micro", "out-rankings"],
+        None,
+    ),
+    "predict-ir-rerank-micro-maxp-chunkk5-ltr": (
+        # Predict test với LTR combiner — bật dense rrf để ĐÚNG phân phối lúc
+        # train (dense_score phải biến thiên như trong rankings dump, nếu tắt
+        # dense thì dense_score all-zero → model rơi nhầm nhánh "dense thấp").
+        "ir",
+        (
+            "predict --config configs/ir_baseline.yaml "
+            "--override reranker.type=transformer "
+            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
+            "--override reranker.candidate_k=40 "
+            "--override reranker.batch_size=16 "
+            "--override reranker.max_length=2048 "
+            "--override reranker.retrieval_blend=0.25 "
+            "--override reranker.chunk_k=5 "
+            "--override reranker.ltr_model=artifacts/ltr_rerank.txt "
+            "--override retrieval.dense.enabled=true "
+            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
+            "--override retrieval.dense.fusion=rrf "
+            "--override retrieval.dense.max_length=512 "
+            "--parallel 2"
+        ),
+        8,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-micro", "out-rankings"],
         None,
     ),
     "predict-qa": (
@@ -385,6 +778,26 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         8,
         True,
         ["data"],
+        None,
+    ),
+    "migrate-datasets": (
+        # CPU kernel — không tốn quota GPU. Env MIGRATE_SOURCE_USERNAME/TOKEN
+        # (acc nguồn) đặt trong .env local; env_vars_block() tự nhúng sang kernel.
+        "ir",
+        "migrate-datasets",
+        3,
+        False,
+        [],
+        None,
+    ),
+    "diagnose-download": (
+        # Micro-kernel CPU: chẩn đoán download/unzip trên kernel (kaggle --version,
+        # zip thô size/entries, --unzip count, df /tmp) — không đụng pipeline.
+        "ir",
+        "diagnose-download",
+        3,
+        False,
+        [],
         None,
     ),
 }
@@ -414,6 +827,32 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
         "legalir-out-reranker-micro-v4",
         [ROOT / "data" / "out" / "reranker-micro-v4"],
     ),
+    "out-lexical": (
+        "legalir-out-lexical",
+        [ROOT / "artifacts" / "dense_cache" / "lexical_71156fdaa93cd68f3bfc.joblib"],
+    ),
+    "out-rankings": (
+        "legalir-out-rankings",
+        [ROOT / "artifacts" / "rankings_dev_full.json", ROOT / "artifacts" / "ltr_rerank.txt"],
+    ),
+    "out-pairs-v5": (
+        "legalir-out-pairs-v5",
+        [ROOT / "data" / "out" / "pairs-v5" / "training_pairs_v5.jsonl"],
+    ),
+    "out-reranker-micro-v5": (
+        "legalir-out-reranker-micro-v5",
+        [ROOT / "data" / "out" / "reranker-micro-v5"],
+    ),
+}
+
+
+# File sản phẩm bắt buộc theo step — finish_run assert sau pull để lỗi kiểu
+# v14 (kernel exit 0 nhưng thiếu model do _MOUNT_SKIP) không lọt qua âm thầm.
+REQUIRED_OUTPUTS: dict[str, tuple[str, ...]] = {
+    "dump-rankings-dev": ("artifacts/rankings_dev_full.json",),
+    "dump-rankings-dev-smoke": ("artifacts/rankings_dev_full.json",),
+    "train-ltr": ("artifacts/ltr_rerank.txt",),
+    "gate-llm-judge": ("artifacts/judge_scores_dev.json",),
 }
 
 
@@ -434,11 +873,60 @@ def load_env() -> dict[str, str]:
     return env
 
 
+def _username_from_token(token: str) -> str:
+    """Kaggle token mới dạng JWT — payload base64 chứa user info."""
+    if not token.startswith("eyJ") or "." not in token:
+        return ""
+    try:
+        payload_part = token.split(".")[1]
+        payload_part += "=" * (-len(payload_part) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(payload_part))
+    except (ValueError, IndexError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    for key in ("userName", "user_name", "username", "nickname", "preferred_username", "name"):
+        value = payload.get(key)
+        if isinstance(value, str) and value and "@" not in value:
+            return value
+    return ""
+
+
+def _username_from_mine() -> str:
+    """`datasets/kernels list --mine` trả ref `user/slug` → suy ra username.
+
+    Chỉ hoạt động khi account đã có ít nhất 1 dataset/kernel."""
+    for args in (
+        ("datasets", "list", "--mine", "--format", "json"),
+        ("kernels", "list", "--mine", "--format", "json"),
+    ):
+        result = kaggle(*args, check=False)
+        if result.returncode != 0 or not result.stdout.strip():
+            continue
+        try:
+            items = json.loads(result.stdout)
+        except ValueError:
+            continue
+        if isinstance(items, dict):
+            items = items.get("results") or []
+        for item in items or []:
+            ref = item.get("ref") if isinstance(item, dict) else None
+            if isinstance(ref, str) and "/" in ref:
+                return ref.split("/", 1)[0]
+    return ""
+
+
 def username() -> str:
     env = load_env()
     user = env.get("KAGGLE_USERNAME") or os.environ.get("KAGGLE_USERNAME", "")
     if not user:
-        die("Thiếu KAGGLE_USERNAME trong .env — tạo token ở kaggle.com/settings")
+        token = env.get("KAGGLE_API_TOKEN") or os.environ.get("KAGGLE_API_TOKEN", "")
+        user = _username_from_token(token) or _username_from_mine()
+    if not user:
+        die(
+            "Không suy ra được Kaggle username từ token — đặt KAGGLE_USERNAME "
+            "vào .env (tạo token ở kaggle.com/settings)"
+        )
     return user
 
 
@@ -788,6 +1276,15 @@ def finish_run(step: str, status: str) -> None:
     if status == "complete":
         count = unpack_output(out_dir)
         clear_state()
+        missing = [p for p in REQUIRED_OUTPUTS.get(step, ()) if not (ROOT / p).is_file()]
+        if missing:
+            logger.error(
+                "Step '%s' thiếu sản phẩm bắt buộc: %s — xem log: %s",
+                step,
+                ", ".join(missing),
+                kernel_url(),
+            )
+            sys.exit(1)
         logger.info("→ Step '%s' xong — %s files đã đồng bộ về local", step, count)
     else:
         print_log_tail(results)

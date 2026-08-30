@@ -19,9 +19,21 @@ def _load_steps() -> dict:
 
 STEPS = _load_steps()
 
+# Pseudo-commands — runtime intercept (kaggle_runtime.run_job) chạy script
+# độc lập, không đi qua legal.cli parser.
+PSEUDO_COMMANDS = {
+    "migrate-datasets",
+    "diagnose-download",
+    "train-ltr",
+    "gate-llm-judge",
+    "gate-llm-judge-smoke",
+}
+
 
 @pytest.mark.parametrize("step", sorted(STEPS))
 def test_step_args_parse(step):
+    if step in PSEUDO_COMMANDS:
+        pytest.skip("pseudo-command — runtime intercept, không qua legal.cli parser")
     module, args, *_ = STEPS[step]
     parser = build_parser()
     try:
