@@ -1,3 +1,4 @@
+# ROLE: FIXTURE smoke tests (data/sample nhỏ, pytest + smoke kernels) — KHÔNG dùng cho benchmark số liệu thật.
 seed: 2026
 data:
   documents: data/sample/documents.json
@@ -18,7 +19,7 @@ retrieval:
   candidate_k: 50
   dense:
     enabled: false
-    model: intfloat/multilingual-e5-base
+    model: AITeamVN/Vietnamese_Embedding_v2
     weight: 0.40
     batch_size: 16
     max_length: 32768

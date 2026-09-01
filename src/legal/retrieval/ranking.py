@@ -40,6 +40,7 @@ class HybridRanker:
             get_logger("retrieval").info("Dense retriever tắt — chỉ dùng lexical + reference + metadata")
         self.reranker = reranker
         self.reranker_config = config.get("reranker", {})
+        self.chunk_selection = str(self.reranker_config.get("chunk_selection", "sparse"))
         self.documents_by_id = {document.document_id: document for document in documents}
         self.ltr = None
         ltr_model = self.reranker_config.get("ltr_model")
@@ -112,7 +113,23 @@ class HybridRanker:
             candidate_retrieval = [float(combined[index]) for index in candidate_indices]
             chunk_k = int(self.reranker_config.get("chunk_k", 0))
             if chunk_k > 0 and hasattr(self.reranker, "score_chunks"):
-                chunk_scores = self.lexical.score_chunks(query)
+                if self.chunk_selection == "dense":
+                    if self.dense is None:
+                        raise RuntimeError(
+                            "reranker.chunk_selection=dense cần retrieval.dense.enabled=true"
+                        )
+                    # Dense chunks trùng khớp 1:1 lexical chunks (production dense
+                    # thừa kế chunking lexical qua resolve_dense_config). Lệch →
+                    # config đã khai báo dense.chunking riêng và mapping identity sai.
+                    if len(self.dense.embeddings) != len(self.lexical.chunks):
+                        raise RuntimeError(
+                            f"dense chunks ({len(self.dense.embeddings)}) != lexical "
+                            f"chunks ({len(self.lexical.chunks)}) — chunk_selection=dense "
+                            "chỉ đúng khi dense thừa kế chunking lexical (bỏ dense.chunking)"
+                        )
+                    chunk_scores = self.dense.chunk_scores(query)
+                else:
+                    chunk_scores = self.lexical.score_chunks(query)
                 groups = self.lexical.best_chunk_texts(
                     query, candidate_documents, k=chunk_k, scores=chunk_scores
                 )

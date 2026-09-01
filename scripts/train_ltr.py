@@ -1,5 +1,8 @@
 """LTR combiner — LightGBM xếp lại top-40 candidates từ 6 scores + features cấu trúc.
 
+Rank-features (rank/rr per score channel) ĐÃ THỬ 01/09: OOF 0.9365 < 0.9406 —
+bỏ. Khi thử LTR variant, chuẩn so là OOF hiện tại (0.9406), không phải dump.
+
 Chạy trên KERNEL CPU (step `train-ltr`):
     python scripts/train_ltr.py --save-model artifacts/ltr_rerank.txt
 
@@ -12,6 +15,10 @@ Input:
 paired vs thứ tự gốc của dump. Gate: +0.3 ròng mới tích hợp inference.
 --save-model: train thêm model FINAL trên toàn bộ 500 câu (dùng hết label)
 → file booster cho tầng inference (config `reranker.ltr_model`).
+
+Bản đồ miss HONEST (OOF, thay số in-sample leaky từ audit-ir-dev-ltr):
+    artifacts/ltr_oof_orders.json — per-question OOF order + gold ranks +
+    miss buckets (outside_candidates / rank_6_20 / rank_21_40).
 """
 
 from __future__ import annotations
@@ -19,6 +26,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -26,14 +34,21 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from legal.retrieval.rerank import FEATURE_NAMES as PAIR_FEATURE_NAMES  # noqa: E402
+from legal.retrieval.ltr import (
+    FEATURE_NAMES as ALL_FEATURE_NAMES,  # noqa: E402
+)
+from legal.retrieval.ltr import cross_candidate_block, unique_feature_names  # noqa: E402
 from legal.utils.config import load_config, project_path  # noqa: E402
 from legal.utils.data import load_documents, load_questions  # noqa: E402
 from legal.utils.logging import get_logger, setup_logging  # noqa: E402
 
 SCORE_KEYS = ("score", "lexical_score", "dense_score", "reference_score",
               "metadata_score", "reranker_score")
-FEATURE_NAMES = list(SCORE_KEYS) + list(PAIR_FEATURE_NAMES)
+FEATURE_NAMES = ALL_FEATURE_NAMES
+
+# Bump khi đổi CÁCH TÍNH features (khác n_features) — vào cache_path nên cache
+# tự invalid; vụ 02/09: vòng lặp đổi giữ nguyên số cột → cache phục vụ sai.
+FEATURE_VERSION = "v3-guard-1"
 
 
 def recall_at_k(order_ids: list[str], relevant: set[str], k: int = 5) -> float:
@@ -49,6 +64,8 @@ def main() -> None:
     parser.add_argument("--folds", type=int, default=5)
     parser.add_argument("--save-model", default="artifacts/ltr_rerank.txt",
                         help="Đường dẫn booster final (train trên toàn bộ câu)")
+    parser.add_argument("--no-feature-cache", action="store_true",
+                        help="Bỏ qua/ghi đè feature cache (bật khi đổi code features)")
     args = parser.parse_args()
 
     setup_logging()
@@ -66,32 +83,96 @@ def main() -> None:
     documents = load_documents(project_path(config, config["data"]["documents"]))
     documents_by_id = {d.document_id: d for d in documents}
 
-    groups: list[list[list[float]]] = []
-    labels: list[list[int]] = []
-    group_questions: list = []
-    skipped = 0
-    for question in questions:
-        rows = rankings.get(question.question_id)
-        if not rows:
-            skipped += 1
-            continue
-        relevant = set(question.positive_document_ids)
-        group_f, group_y = [], []
-        for row in rows:
-            document = documents_by_id.get(row["document_id"])
-            if document is None:
+    # Feature cache theo fingerprint (dump + labels + feature version) — pha
+    # features (tokenize toàn văn 20K rows, ~11 phút) là deterministic; chỉ
+    # LightGBM (vài giây) chạy lại khi tune. Cache invalid khi dump đổi.
+    import hashlib
+
+    dump_digest = hashlib.sha256(
+        (ROOT / args.rankings).read_bytes()
+    ).hexdigest()[:16]
+    labels_digest = hashlib.sha256(
+        json.dumps({q.question_id: sorted(q.positive_document_ids) for q in questions},
+                   sort_keys=True).encode("utf-8")
+    ).hexdigest()[:12]
+    cache_path = (
+        ROOT / "artifacts" /
+        f"ltr_features_{FEATURE_VERSION}_{dump_digest}_{labels_digest}.pkl"
+    )
+    cache_hit = False
+    if cache_path.exists() and not args.no_feature_cache:
+        import joblib
+
+        cached = joblib.load(cache_path)
+        if cached.get("n_features") != len(FEATURE_NAMES):
+            logger.warning("Cache stale (n_features %s != %d) — rebuild",
+                           cached.get("n_features"), len(FEATURE_NAMES))
+        else:
+            groups = cached["groups"]
+            labels = cached["labels"]
+            group_questions = cached["group_questions"]
+            skipped = cached["skipped"]
+            outside_questions = cached["outside_questions"]
+            cache_hit = True
+            logger.info(
+                "Feature cache hit: %s (%d câu — bỏ qua pha features)",
+                cache_path.name, len(groups),
+            )
+    if not cache_hit:
+        groups, labels, group_questions = [], [], []
+        skipped = 0
+        outside_questions: list[str] = []  # gold ngoài candidates — bucket outside
+        features_started = time.perf_counter()
+        for q_index, question in enumerate(questions, start=1):
+            rows = rankings.get(question.question_id)
+            if not rows:
+                skipped += 1
+                outside_questions.append(question.question_id)
                 continue
-            feats = [float(row.get(key) or 0.0) for key in SCORE_KEYS]
-            feats.extend(float(v) for v in pair_features_local(
-                question.text, document, float(row.get("lexical_score") or 0.0)))
-            group_f.append(feats)
-            group_y.append(1 if row["document_id"] in relevant else 0)
-        if not any(group_y):
-            skipped += 1  # lambdarank cần ≥1 positive trong group
-            continue
-        groups.append(group_f)
-        labels.append(group_y)
-        group_questions.append(question)
+            relevant = set(question.positive_document_ids)
+            rows_in = []
+            for row in rows:
+                document = documents_by_id.get(row["document_id"])
+                if document is not None:
+                    rows_in.append((row, document))
+            # Cross-candidate hierarchy features (tính 1 lần/nhóm — cần ĐẦY ĐỦ group)
+            cross_block = cross_candidate_block([doc for _, doc in rows_in])
+            group_f, group_y = [], []
+            for pos, (row, document) in enumerate(rows_in):
+                feats = [float(row.get(key) or 0.0) for key in SCORE_KEYS]
+                feats.extend(float(v) for v in pair_features_local(
+                    question.text, document, float(row.get("lexical_score") or 0.0)))
+                feats.extend(float(v) for v in cross_block[pos])
+                group_f.append(feats)
+                group_y.append(1 if row["document_id"] in relevant else 0)
+            if not any(group_y):
+                skipped += 1  # lambdarank cần ≥1 positive trong group
+                outside_questions.append(question.question_id)
+                continue
+            groups.append(group_f)
+            labels.append(group_y)
+            group_questions.append(question)
+            if q_index % 50 == 0 or q_index == len(questions):
+                per = (time.perf_counter() - features_started) / q_index
+                logger.info(
+                    "Features: %d/%d câu (%.0fs, còn ~%.0fs)",
+                    q_index, len(questions), time.perf_counter() - features_started,
+                    per * (len(questions) - q_index),
+                )
+        import joblib
+
+        joblib.dump(
+            {
+                "groups": groups,
+                "labels": labels,
+                "group_questions": group_questions,
+                "skipped": skipped,
+                "outside_questions": outside_questions,
+                "n_features": len(FEATURE_NAMES),
+            },
+            cache_path,
+        )
+        logger.info("Đã ghi feature cache: %s", cache_path.name)
 
     n_docs = sum(len(g) for g in groups)
     logger.info("%d câu train (%d docs), bỏ %d câu (gold ngoài candidates / thiếu doc)",
@@ -115,7 +196,7 @@ def main() -> None:
     def train_ranker(x: np.ndarray, y: np.ndarray, group: np.ndarray) -> "lgb.Booster":
         # feature_name PHẢI qua constructor của Dataset — truyền qua params chỉ
         # sinh UserWarning "will be ignored" và model file mất tên feature.
-        dataset = lgb.Dataset(x, label=y, group=group, feature_name=FEATURE_NAMES)
+        dataset = lgb.Dataset(x, label=y, group=group, feature_name=unique_feature_names())
         return lgb.train(params, dataset, num_boost_round=200, callbacks=[lgb.log_evaluation(0)])
 
     rng = np.random.default_rng(2026)
@@ -126,6 +207,8 @@ def main() -> None:
     ltr_recalls: list[float] = []
     rescued: list[str] = []
     lost: list[str] = []
+    oof_records: dict[str, dict] = {}
+    buckets = {"outside_candidates": 0, "rank_6_20": 0, "rank_21_40": 0}
 
     for fold in range(args.folds):
         train_pos = [i for i, q in enumerate(group_questions) if fold_of[q.question_id] != fold]
@@ -157,6 +240,22 @@ def main() -> None:
             elif ltr_recalls[-1] < baseline_recalls[-1]:
                 lost.append(question.question_id)
 
+            # Bản đồ miss honest: gold xa nhất trong OOF order quyết định bucket
+            gold_oof_ranks = [pos + 1 for pos, d in enumerate(order) if d in relevant]
+            gold_dump_ranks = [pos + 1 for pos, d in enumerate(docs) if d in relevant]
+            max_gold = max(gold_oof_ranks) if gold_oof_ranks else 0
+            if max_gold > 5:
+                bucket = "rank_6_20" if max_gold <= 20 else "rank_21_40"
+                buckets[bucket] += 1
+            else:
+                bucket = None
+            oof_records[question.question_id] = {
+                "oof_order_top20": order[:20],
+                "gold_oof_ranks": gold_oof_ranks,
+                "gold_dump_ranks": gold_dump_ranks,
+                "bucket": bucket,
+            }
+
     base = float(np.mean(baseline_recalls))
     ltr = float(np.mean(ltr_recalls))
     gain = ltr - base
@@ -167,6 +266,27 @@ def main() -> None:
     logger.info("Gate +0.3: %s", verdict)
     logger.info("rescued: %s", rescued)
     logger.info("lost: %s", lost)
+
+    # Bản đồ miss honest (OOF) — thay số in-sample leaky 0.9723 từ audit kernel
+    buckets["outside_candidates"] = len(outside_questions)
+    total_miss = sum(buckets.values())
+    logger.info("Miss map OOF (honest): %d/%d câu miss → %s",
+                total_miss, len(questions), buckets)
+    out_orders = ROOT / "artifacts" / "ltr_oof_orders.json"
+    out_orders.write_text(
+        json.dumps(
+            {
+                "oof_recall_at_5": round(ltr, 4),
+                "baseline_recall_at_5": round(base, 4),
+                "miss_buckets": buckets,
+                "questions": oof_records,
+            },
+            ensure_ascii=False,
+            indent=1,
+        ),
+        encoding="utf-8",
+    )
+    logger.info("Đã ghi %s (%d câu)", out_orders, len(oof_records))
 
     # Model FINAL — train trên toàn bộ câu (dùng hết label) cho tầng inference.
     save_path = ROOT / args.save_model

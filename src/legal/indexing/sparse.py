@@ -237,13 +237,29 @@ class LexicalRetriever:
         np.maximum.at(document_scores, self.chunk_document_indices, chunk_scores)
         return document_scores
 
-    def score_all(self, query: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        if self.word_matrix is None or self.char_matrix is None:
-            raise RuntimeError("LexicalRetriever chưa được fit")
+    def _word_char_chunk_scores(self, query: str) -> tuple[np.ndarray, np.ndarray]:
         word_query = self.word_vectorizer.transform([query]).T.tocsc()
         char_query = self.char_vectorizer.transform([normalize_text(query)]).T.tocsc()
         chunk_word = np.asarray((self.word_matrix @ word_query).toarray()).reshape(-1)
         chunk_char = np.asarray((self.char_matrix @ char_query).toarray()).reshape(-1)
+        return chunk_word, chunk_char
+
+    def score_chunk_channels(self, query: str) -> tuple[np.ndarray, np.ndarray]:
+        """Điểm word/char RAW của từng chunk (trước pooling) — cho benchmark variant."""
+        if self.word_matrix is None or self.char_matrix is None:
+            raise RuntimeError("LexicalRetriever chưa được fit")
+        return self._word_char_chunk_scores(query)
+
+    def score_reference_all(self, query: str) -> np.ndarray:
+        """Legal-reference score cho mọi doc (kênh doc-level, không qua pooling)."""
+        if not self.reference_index:
+            raise RuntimeError("LexicalRetriever chưa được fit")
+        return _reference_scores(query, self.reference_index, len(self.documents))
+
+    def score_all(self, query: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if self.word_matrix is None or self.char_matrix is None:
+            raise RuntimeError("LexicalRetriever chưa được fit")
+        chunk_word, chunk_char = self._word_char_chunk_scores(query)
         references = _reference_scores(query, self.reference_index, len(self.documents))
         return _minmax(self._pool_chunks(chunk_word)), _minmax(self._pool_chunks(chunk_char)), references
 
@@ -251,10 +267,7 @@ class LexicalRetriever:
         """Điểm word+char của TỪNG chunk (trước max-pool) — dùng chọn passage cho reranker."""
         if self.word_matrix is None or self.char_matrix is None:
             raise RuntimeError("LexicalRetriever chưa được fit")
-        word_query = self.word_vectorizer.transform([query]).T.tocsc()
-        char_query = self.char_vectorizer.transform([normalize_text(query)]).T.tocsc()
-        chunk_word = np.asarray((self.word_matrix @ word_query).toarray()).reshape(-1)
-        chunk_char = np.asarray((self.char_matrix @ char_query).toarray()).reshape(-1)
+        chunk_word, chunk_char = self._word_char_chunk_scores(query)
         return chunk_word + chunk_char
 
     def best_chunk_texts(

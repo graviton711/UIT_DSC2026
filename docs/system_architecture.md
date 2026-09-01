@@ -1,6 +1,6 @@
 # Kiến trúc hệ thống
 
-Ngày cập nhật: 2026-08-31.
+Ngày cập nhật: 2026-09-02.
 
 ## 1. Tổng quan
 
@@ -119,9 +119,8 @@ Chung fingerprint từ `chunking.load_chunks` → artifact build trên Kaggle co
 | File | Trách nhiệm |
 |---|---|
 | `ranking.py` | `HybridRanker` — blend lexical+dense+reference+metadata, offset bảo toàn thứ tự candidate; nhận reranker qua DI; `_ltr_rescore` reorder head qua `LTRRescorer` |
-| `ltr.py` | `LTRRescorer` — booster LightGBM xếp lại head-40 candidates theo 17 features (6 scores + 11 `pair_features`), model flat `artifacts/ltr_rerank.txt` qua `reranker.ltr_model` |
-| `judge.py` | `LLMJudge` — Qwen3-1.7B chấm p_yes yes/no cho passage (tầng 3 xếp hạng — đang gate, chưa vào inference) |
-| `rerank.py` | `pair_features` (10 đặc trưng) + `FEATURE_NAMES`, `FeatureReranker`, `TransformerReranker`, `QwenReranker` (causal yes/no), `build_reranker` |
+| `ltr.py` | `LTRRescorer` — booster LightGBM xếp lại head-40 candidates theo 23 features (6 scores + 11 `pair_features` + 6 cross-candidate hierarchy từ title), model flat qua `reranker.ltr_model`: chuẩn `artifacts/ltr_rerank.txt` (OOF 0.9406), v3 cross `artifacts/ltr_rerank_cross_sparse.txt` (OOF 0.9477) |
+| `rerank.py` | `pair_features` (11 đặc trưng) + `FEATURE_NAMES`, `FeatureReranker`, `TransformerReranker`, `QwenReranker` (causal yes/no), `build_reranker` |
 | `evaluation.py` | `evaluate_rankings` — Recall/Precision top_k 1-5 (metric chính thức IR) |
 | `submission.py` | `rankings_to_submission`, `create_submission_files`, `validate_submission` (3-5 doc/câu) |
 

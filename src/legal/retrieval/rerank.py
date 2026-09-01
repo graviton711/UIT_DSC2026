@@ -12,7 +12,12 @@ from legal.chunking.metadata import metadata_match_score
 from legal.chunking.passage import best_passage
 from legal.utils.logging import get_logger
 from legal.utils.models import Document
-from legal.utils.text import extract_references, normalize_text, reference_match_score, tokenize
+from legal.utils.text import (
+    _score_references,
+    extract_references,
+    normalize_text,
+    tokenize,
+)
 
 FEATURE_NAMES = [
     "retrieval_score",
@@ -27,6 +32,29 @@ FEATURE_NAMES = [
     "year_overlap",
     "log_length",
 ]
+
+_DOC_FEATURE_CACHE: dict[str, tuple] = {}
+
+
+def _doc_static_features(document: Document) -> tuple:
+    """Phần feature KHÔNG phụ thuộc query — cache theo document_id.
+
+    pair_features được gọi ~20K lần trên ~6K docs unique (dump LTR):
+    extract_references quét toàn văn 3 lần/call (2 lần qua searchable property
+    join lại mỗi lần truy cập) là chi phí chủ đạo. Memoization thuần — kết
+    quả giống hệt. Không cache token set toàn văn (RAM quá lớn cho 6K docs).
+    """
+    cached = _DOC_FEATURE_CACHE.get(document.document_id)
+    if cached is None:
+        searchable = document.searchable_text
+        cached = (
+            frozenset(tokenize(document.title)),
+            extract_references(searchable),
+            normalize_text(document.title),
+            np.log1p(len(document.content)) / 12.0,
+        )
+        _DOC_FEATURE_CACHE[document.document_id] = cached
+    return cached
 
 
 def _sigmoid(values: np.ndarray) -> np.ndarray:
@@ -54,22 +82,21 @@ def qwen_reranker_prompt(instruction: str, query: str, passage: str) -> str:
 def pair_features(query: str, document: Document, retrieval_score: float = 0.0) -> np.ndarray:
     query_tokens = set(tokenize(query))
     document_tokens = set(tokenize(document.searchable_text))
-    title_tokens = set(tokenize(document.title))
+    title_tokens, doc_refs, normalized_title, log_length = _doc_static_features(document)
     intersection = query_tokens & document_tokens
     query_refs = extract_references(query)
-    doc_refs = extract_references(document.searchable_text)
     values = [
         float(retrieval_score),
-        reference_match_score(query, document.searchable_text),
+        _score_references(query_refs, doc_refs),
         metadata_match_score(query, document.metadata),
         len(intersection) / max(1, len(query_tokens)),
         len(intersection) / max(1, len(query_tokens | document_tokens)),
         len(query_tokens & title_tokens) / max(1, len(query_tokens)),
-        SequenceMatcher(None, normalize_text(query), normalize_text(document.title)).ratio(),
+        SequenceMatcher(None, normalize_text(query), normalized_title).ratio(),
         float(bool(query_refs["numbers"]) and query_refs["numbers"] <= doc_refs["numbers"]),
         float(bool(query_refs["articles"]) and bool(query_refs["articles"] & doc_refs["articles"])),
         len(query_refs["years"] & doc_refs["years"]) / max(1, len(query_refs["years"])),
-        np.log1p(len(document.content)) / 12.0,
+        log_length,
     ]
     return np.asarray(values, dtype=np.float32)
 

@@ -1,3 +1,4 @@
+# ROLE: QA fixture smoke tests (data/sample nhỏ, pytest) — KHÔNG dùng cho benchmark thật.
 seed: 2026
 data:
   documents: data/sample/documents.json

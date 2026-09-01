@@ -1,3 +1,4 @@
+# ROLE: QA Task 2 competitive — STALE: QA on hold, chưa sync với pipeline nào đang chạy (dense Qwen3-Embedding-0.6B chưa được benchmark trên Task 2).
 seed: 2026
 data:
   documents: data/legalqa/selected_contexts

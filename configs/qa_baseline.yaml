@@ -1,3 +1,4 @@
+# ROLE: QA Task 2 base extractive (không dense, không reranker) — training/mining cho QA.
 seed: 2026
 data:
   documents: data/legalqa/selected_contexts

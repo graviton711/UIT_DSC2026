@@ -1,3 +1,6 @@
+# ROLE: BASE cho training/mining/diagnostic (index-dense, mine-negatives, train-*, bench-*, predict sparse-only).
+# Dense TẮT mặc định — các step cần dense tự override (enabled/model/fusion).
+# Production chain (eval/dump/predict dùng dense) chạy trên ir_competitive.yaml.
 seed: 2026
 data:
   documents: data/legalir/selected_contexts

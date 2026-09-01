@@ -282,7 +282,8 @@ def run_job() -> int:
     is_migrate = bool(ARGS) and ARGS[0] == "migrate-datasets"
     is_diag = bool(ARGS) and ARGS[0] == "diagnose-download"
     is_ltr = bool(ARGS) and ARGS[0] == "train-ltr"
-    is_gate_judge = bool(ARGS) and ARGS[0] in ("gate-llm-judge", "gate-llm-judge-smoke")
+    is_eval_candidates = bool(ARGS) and ARGS[0] == "eval-candidates-dev"
+    is_pyvi = bool(ARGS) and ARGS[0] == "pyvi-tokenize"
     is_training = bool(ARGS) and ARGS[0] == "train-transformer"
     if is_migrate:
         # Migration datasets giữa accounts — script độc lập đọc env
@@ -294,12 +295,20 @@ def run_job() -> int:
     elif is_ltr:
         # LTR combiner — train LightGBM OOF trên rankings dump (CPU).
         command = [sys.executable, str(PROJECT_DIR / "scripts" / "train_ltr.py")]
-    elif is_gate_judge:
-        # Gate LLM judge — script độc lập (dump + booster + Qwen3-1.7B);
-        # args sau tên step truyền thẳng cho script (--max-questions...).
+    elif is_eval_candidates:
+        # Đo candidate recall dev 500 (sparse + hybrid cùng process) — script
+        # độc lập; args sau tên step truyền thẳng cho script.
         command = [
             sys.executable,
-            str(PROJECT_DIR / "scripts" / "gate_llm_judge.py"),
+            str(PROJECT_DIR / "scripts" / "eval_candidates_dev.py"),
+            *ARGS[1:],
+        ]
+    elif is_pyvi:
+        # Pyvi tokenize toàn corpus + eval paired dev 500 — script độc lập;
+        # args sau tên step truyền thẳng cho script.
+        command = [
+            sys.executable,
+            str(PROJECT_DIR / "scripts" / "pyvi_segment_corpus.py"),
             *ARGS[1:],
         ]
     elif is_training:
@@ -327,6 +336,7 @@ _MOUNT_SKIP: dict[str, tuple[str, ...]] = {
     "out-pairs-v4": ("training_pairs_v4.jsonl",),
     "out-pairs-v5": ("training_pairs_v5.jsonl",),
     "out-rankings": ("rankings_dev_full.json",),
+    "out-pyvi": ("pyvi_segments.jsonl",),
     "out-reranker": ("models/reranker-lora",),
     "out-reranker-micro": ("models/reranker-lora-micro",),
     "out-reranker-micro-v4": ("models/reranker-lora-micro-v4",),
@@ -398,6 +408,7 @@ def push_dataset(name: str) -> None:
         "out-pairs-v4": "legalir-out-pairs-v4",
         "out-pairs-v5": "legalir-out-pairs-v5",
         "out-rankings": "legalir-out-rankings",
+        "out-pyvi": "legalir-out-pyvi",
         "out-reranker": "legalir-out-reranker",
         "out-reranker-micro": "legalir-out-reranker-micro",
         "out-reranker-micro-v4": "legalir-out-reranker-micro-v4",

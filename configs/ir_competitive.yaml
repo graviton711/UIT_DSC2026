@@ -1,11 +1,15 @@
+# ROLE: PRODUCTION chain — mirror submission tốt nhất 0.9277 (predict-ir-rerank-micro-maxp-chunkk5-ltr, 2026-08-30).
+# Sparse 4 channel + dense RRF (AITeamVN/Vietnamese_Embedding_v2) → bge-reranker-v2-m3 + adapter micro (MaxP chunk_k=5) → top-5.
+# LTR (ltr_model) là override per-step — KHÔNG đặt ở đây để các step eval non-LTR so paired không bị lọt LTR.
+# ir_baseline.yaml = base cho training/mining/diagnostic (dense TẮT); ir_smoke.yaml = fixture smoke.
 seed: 2026
 data:
   documents: data/legalir/selected_contexts
   train_questions: data/legalir/train.json
   test_questions: data/legalir/public_test/public-official.json
 retrieval:
-  word_weight: 0.38
-  char_weight: 0.22
+  word_weight: 0.55
+  char_weight: 0.35
   reference_weight: 0.10
   metadata_weight: 0.10
   word_ngram_range: [1, 2]
@@ -18,24 +22,19 @@ retrieval:
   candidate_k: 250
   dense:
     enabled: true
-    model: Qwen/Qwen3-Embedding-0.6B
-    query_instruction: "Given a Vietnamese legal question, retrieve the legal document that answers it."
-    weight: 0.40
+    model: AITeamVN/Vietnamese_Embedding_v2
+    weight: 0.4
     batch_size: 8
-    max_length: 32768
-    token_budget: 4096
-    embed_dim: 512
-    chunking:
-      max_chars: 500
-      overlap_chars: 50
+    max_length: 512
+    fusion: rrf
 reranker:
   type: transformer
-  model_path: BAAI/bge-reranker-v2-m3
-  candidate_k: 80
-  batch_size: 4
+  model_path: artifacts/models/reranker-lora-micro
+  candidate_k: 40
+  batch_size: 16
   max_length: 2048
-  chunk_k: 1
-  retrieval_blend: 0.20
+  chunk_k: 5
+  retrieval_blend: 0.25
 output:
   # BTC chấm 0 nếu bất kỳ câu hỏi nào trả hơn 5 document_id.
   top_k: 5

@@ -265,3 +265,31 @@ class DenseRetriever:
             document_index = int(self.chunk_document_indices[chunk_index])
             document_scores[document_index] = max(document_scores[document_index], float(score))
         return _minmax(document_scores)
+
+    def chunk_scores(self, query: str) -> np.ndarray:
+        """Điểm cosine RAW của TẤT CẢ chunks (trước pooling về doc).
+
+        Production dense thừa kế chunking lexical (`resolve_dense_config` kế
+        thừa khi không khai báo `dense.chunking`) → chunks trùng khớp 1:1 với
+        `LexicalRetriever.chunks` theo thứ tự global index — nguyên liệu cho
+        MaxP chọn passage theo dense (`reranker.chunk_selection=dense`).
+        """
+        if self.embeddings is None or self.chunk_document_indices is None:
+            raise RuntimeError("DenseRetriever chưa được fit")
+        model = self._load_model()
+        encode_kwargs: dict[str, Any] = {
+            "batch_size": 1,
+            "normalize_embeddings": True,
+            "show_progress_bar": False,
+            "convert_to_numpy": True,
+        }
+        instruction = self.config.get("query_instruction")
+        if instruction:
+            encode_kwargs["prompt"] = instruction + "\nQuery: "
+        query_embedding = np.asarray(model.encode([query], **encode_kwargs), dtype=np.float32)
+        embed_dim = int(self.config.get("embed_dim", 0))
+        if embed_dim and embed_dim < query_embedding.shape[1]:
+            query_embedding = query_embedding[:, :embed_dim]
+            norms = np.linalg.norm(query_embedding, axis=1, keepdims=True)
+            query_embedding = query_embedding / np.maximum(norms, 1e-12)
+        return (self.embeddings @ query_embedding[0]).astype(np.float32)

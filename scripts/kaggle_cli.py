@@ -89,6 +89,29 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data"],
         None,
     ),
+    "pyvi-tokenize": (
+        # Pyvi word-segmentation toàn corpus (multiprocessing) → dataset
+        # out-pyvi; cùng kernel eval paired dev 500 sparse-only (regex cached
+        # vs pyvi, char channel giữ nguyên). Gate integrate: pyvi @40 > baseline.
+        "ir",
+        "pyvi-tokenize --questions data/legalir/dev_500.json",
+        6,
+        True,
+        ["data", "out-lexical"],
+        "out-pyvi",
+    ),
+    "eval-candidates-dev": (
+        # Đo candidate Recall@K dev 500 — sparse-only vs hybrid RRF trong 1
+        # process (lexical/dense nạp 1 lần, script eval_candidates_dev.py).
+        # Trả lời: sparse-only @40 dev thật; trần cứu first-stage = 1-hybrid@40;
+        # vạch mục tiêu hybrid@80 (chỉ để so — không nâng candidate_k).
+        "ir",
+        "eval-candidates-dev --questions data/legalir/dev_500.json",
+        2,
+        True,
+        ["data", "out-index", "out-lexical"],
+        None,
+    ),
     "evaluate-qwen-reranker": (
         "ir",
         (
@@ -287,7 +310,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     "eval-ir-reranker-dev-maxp-hybrid": (
         "ir",
         (
-            "evaluate --config configs/ir_baseline.yaml "
+            "evaluate --config configs/ir_competitive.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro "
             "--override reranker.candidate_k=40 "
@@ -310,7 +333,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     "eval-ir-reranker-dev-maxp-hybrid-smoke": (
         "ir",
         (
-            "evaluate --config configs/ir_baseline.yaml "
+            "evaluate --config configs/ir_competitive.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro "
             "--override reranker.candidate_k=40 "
@@ -320,7 +343,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
             "--override reranker.chunk_k=3 "
             "--override retrieval.dense.enabled=true "
             "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
-            "--override retrieval.dense.weight=0.7 "
+            "--override retrieval.dense.fusion=rrf "
             "--override retrieval.dense.max_length=512 "
             "--parallel 2 --max-questions 8 "
             "--questions data/legalir/dev_500.json"
@@ -376,7 +399,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     "audit-ir-reranker-dev-maxp-hybrid": (
         "ir",
         (
-            "audit --config configs/ir_baseline.yaml "
+            "audit --config configs/ir_competitive.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro "
             "--override reranker.candidate_k=40 "
@@ -395,6 +418,34 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         3,
         True,
         ["data", "out-index", "out-lexical", "out-reranker-micro"],
+        None,
+    ),
+    "audit-ir-dev-ltr": (
+        # Re-audit dev 500 dưới ĐÚNG config submission 0.9277 (chunk_k=5 + LTR)
+        # — bản đồ miss còn lại (outside / rank_6_20 / rank_21_40) thay số
+        # pre-LTR 26/08 đã stale, quyết định lever kế (scorer vs candidates).
+        "ir",
+        (
+            "audit --config configs/ir_competitive.yaml "
+            "--override reranker.type=transformer "
+            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
+            "--override reranker.candidate_k=40 "
+            "--override reranker.batch_size=16 "
+            "--override reranker.max_length=2048 "
+            "--override reranker.retrieval_blend=0.25 "
+            "--override reranker.chunk_k=5 "
+            "--override reranker.ltr_model=artifacts/ltr_rerank.txt "
+            "--override retrieval.dense.enabled=true "
+            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
+            "--override retrieval.dense.fusion=rrf "
+            "--override retrieval.dense.max_length=512 "
+            "--questions data/legalir/dev_500.json "
+            "--output artifacts/audit_ltr "
+            "--sample-non-gold 30 --sample-gold-chunks 50"
+        ),
+        3,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-micro", "out-rankings"],
         None,
     ),
     "bench-dense-pool": (
@@ -455,7 +506,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         "predict --config configs/ir_competitive.yaml --override reranker.type=none",
         8,
         True,
-        ["data", "out-index"],
+        ["data", "out-index", "out-lexical"],
         None,
     ),
     "predict-ir-rerank": (
@@ -561,7 +612,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     "eval-ir-reranker-dev-maxp-hybrid-v5": (
         "ir",
         (
-            "evaluate --config configs/ir_baseline.yaml "
+            "evaluate --config configs/ir_competitive.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro-v5 "
             "--override reranker.candidate_k=40 "
@@ -584,7 +635,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     "eval-ir-reranker-dev-maxp-hybrid-chunkk5": (
         "ir",
         (
-            "evaluate --config configs/ir_baseline.yaml "
+            "evaluate --config configs/ir_competitive.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro "
             "--override reranker.candidate_k=40 "
@@ -609,7 +660,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         # chunk_k=5) → push out-rankings — đầu vào cho step train-ltr.
         "ir",
         (
-            "evaluate --config configs/ir_baseline.yaml "
+            "evaluate --config configs/ir_competitive.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro "
             "--override reranker.candidate_k=40 "
@@ -630,12 +681,16 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-index", "out-lexical", "out-reranker-micro"],
         "out-rankings",
     ),
-    "dump-rankings-dev-smoke": (
-        # Smoke dump: 8 câu, không push — kiểm chứng sharded merge ghi file
-        # full + collect_outputs skip mount-in + pull nhanh (~15 phút).
+    "dump-rankings-dev-chunk-dense": (
+        # Dump rankings 500 câu dev dưới chunk_selection=dense (eval ĐẠT gate
+        # +0.6: 0.9127 vs 0.9067) — đầu vào train LTR v2 (booster mới).
+        # KHÔNG push out-rankings: dataset đó do local push-dataset quản —
+        # kernel thiếu ltr_rerank.txt (booster train local SAU dump).
+        # KHÔNG --max-questions (dump phải đủ 500 — v35 Smoke dump 8 câu đè
+        # production dump local, restore từ backup *_sparse).
         "ir",
         (
-            "evaluate --config configs/ir_baseline.yaml "
+            "evaluate --config configs/ir_competitive.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro "
             "--override reranker.candidate_k=40 "
@@ -643,12 +698,12 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
             "--override reranker.max_length=2048 "
             "--override reranker.retrieval_blend=0.25 "
             "--override reranker.chunk_k=5 "
+            "--override reranker.chunk_selection=dense "
             "--override retrieval.dense.enabled=true "
             "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
             "--override retrieval.dense.fusion=rrf "
             "--override retrieval.dense.max_length=512 "
             "--parallel 2 "
-            "--max-questions 8 "
             "--rankings-out artifacts/rankings_dev_full.json "
             "--questions data/legalir/dev_500.json"
         ),
@@ -667,35 +722,12 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-rankings"],
         None,
     ),
-    "gate-llm-judge-smoke": (
-        # Gate LLM judge — smoke 8 câu: nạp Qwen3-1.7B + judge top-20 chạy trơn
-        # (~15-30 phút, doc load chiếm phần lớn) trước khi chi kernel full.
-        # Score ghi file riêng để không đè judge_scores_dev.json của gate full.
-        "ir",
-        "gate-llm-judge-smoke --max-questions 8 "
-        "--save-scores artifacts/judge_scores_dev_smoke.json",
-        2,
-        True,
-        ["data", "out-rankings"],
-        None,
-    ),
-    "gate-llm-judge": (
-        # Gate LLM judge full 500 câu (split tune 250 / val 250 seed 2026) —
-        # verdict CHỈ đọc val: +0.3 recall@5 ròng (LTR → LTR+judge). Dump
-        # judge_scores_dev.json → phân tích threshold/window local không tốn kernel.
-        "ir",
-        "gate-llm-judge",
-        4,
-        True,
-        ["data", "out-rankings"],
-        None,
-    ),
     "eval-ir-reranker-dev-maxp-chunkk5-ltr-smoke": (
         # Smoke LTR: 8 câu, không push — kiểm chứng nạp booster + rescore
         # head-40 chạy trơn trước khi chi 3h kernel eval full.
         "ir",
         (
-            "evaluate --config configs/ir_baseline.yaml "
+            "evaluate --config configs/ir_competitive.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro "
             "--override reranker.candidate_k=40 "
@@ -722,7 +754,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         # (0.9067) cùng config dump (dense rrf bật, reranker-lora-micro).
         "ir",
         (
-            "evaluate --config configs/ir_baseline.yaml "
+            "evaluate --config configs/ir_competitive.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro "
             "--override reranker.candidate_k=40 "
@@ -743,13 +775,42 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-index", "out-lexical", "out-reranker-micro", "out-rankings"],
         None,
     ),
+    "eval-ir-chunk-dense": (
+        # MaxP chọn top-k passage/doc theo DENSE thay vì sparse
+        # (reranker.chunk_selection=dense) — đánh bucket C (chunk-selection
+        # failure ~30% blockers). Dense chunks trùng khớp 1:1 lexical chunks
+        # (production dense thừa kế chunking lexical) → mapping identity.
+        # Mirror eval chunkk5 (0.9067) — paired, KHÔNG LTR.
+        "ir",
+        (
+            "evaluate --config configs/ir_competitive.yaml "
+            "--override reranker.type=transformer "
+            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
+            "--override reranker.candidate_k=40 "
+            "--override reranker.batch_size=16 "
+            "--override reranker.max_length=2048 "
+            "--override reranker.retrieval_blend=0.25 "
+            "--override reranker.chunk_k=5 "
+            "--override reranker.chunk_selection=dense "
+            "--override retrieval.dense.enabled=true "
+            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
+            "--override retrieval.dense.fusion=rrf "
+            "--override retrieval.dense.max_length=512 "
+            "--parallel 2 "
+            "--questions data/legalir/dev_500.json"
+        ),
+        3,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-micro"],
+        None,
+    ),
     "predict-ir-rerank-micro-maxp-chunkk5-ltr": (
         # Predict test với LTR combiner — bật dense rrf để ĐÚNG phân phối lúc
         # train (dense_score phải biến thiên như trong rankings dump, nếu tắt
         # dense thì dense_score all-zero → model rơi nhầm nhánh "dense thấp").
         "ir",
         (
-            "predict --config configs/ir_baseline.yaml "
+            "predict --config configs/ir_competitive.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro "
             "--override reranker.candidate_k=40 "
@@ -758,6 +819,32 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
             "--override reranker.retrieval_blend=0.25 "
             "--override reranker.chunk_k=5 "
             "--override reranker.ltr_model=artifacts/ltr_rerank.txt "
+            "--override retrieval.dense.enabled=true "
+            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
+            "--override retrieval.dense.fusion=rrf "
+            "--override retrieval.dense.max_length=512 "
+            "--parallel 2"
+        ),
+        8,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-micro", "out-rankings"],
+        None,
+    ),
+    "predict-ir-chunk-sparse-ltr-cross": (
+        # Predict test với booster v3 (6 cross-candidate hierarchy features,
+        # OOF 0.9477 dev — +0.71 vs v1) — pipeline giữ nguyên sparse-selection,
+        # chỉ đổi booster. out-rankings mới phải chứa ltr_rerank_cross_sparse.txt.
+        "ir",
+        (
+            "predict --config configs/ir_competitive.yaml "
+            "--override reranker.type=transformer "
+            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
+            "--override reranker.candidate_k=40 "
+            "--override reranker.batch_size=16 "
+            "--override reranker.max_length=2048 "
+            "--override reranker.retrieval_blend=0.25 "
+            "--override reranker.chunk_k=5 "
+            "--override reranker.ltr_model=artifacts/ltr_rerank_cross_sparse.txt "
             "--override retrieval.dense.enabled=true "
             "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
             "--override retrieval.dense.fusion=rrf "
@@ -833,7 +920,15 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
     ),
     "out-rankings": (
         "legalir-out-rankings",
-        [ROOT / "artifacts" / "rankings_dev_full.json", ROOT / "artifacts" / "ltr_rerank.txt"],
+        [
+            ROOT / "artifacts" / "rankings_dev_full.json",
+            ROOT / "artifacts" / "ltr_rerank.txt",
+            ROOT / "artifacts" / "ltr_rerank_cross_sparse.txt",
+        ],
+    ),
+    "out-pyvi": (
+        "legalir-out-pyvi",
+        [ROOT / "artifacts" / "pyvi_segments.jsonl"],
     ),
     "out-pairs-v5": (
         "legalir-out-pairs-v5",
@@ -850,9 +945,12 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
 # v14 (kernel exit 0 nhưng thiếu model do _MOUNT_SKIP) không lọt qua âm thầm.
 REQUIRED_OUTPUTS: dict[str, tuple[str, ...]] = {
     "dump-rankings-dev": ("artifacts/rankings_dev_full.json",),
+    "dump-rankings-dev-chunk-dense": ("artifacts/rankings_dev_full.json",),
     "dump-rankings-dev-smoke": ("artifacts/rankings_dev_full.json",),
     "train-ltr": ("artifacts/ltr_rerank.txt",),
-    "gate-llm-judge": ("artifacts/judge_scores_dev.json",),
+    "eval-candidates-dev": ("artifacts/candidates_dev.json",),
+    "pyvi-tokenize": ("artifacts/pyvi_recall.json",),
+    "audit-ir-dev-ltr": ("artifacts/audit_ltr/report.json",),
 }
 
 

@@ -25,8 +25,8 @@ PSEUDO_COMMANDS = {
     "migrate-datasets",
     "diagnose-download",
     "train-ltr",
-    "gate-llm-judge",
-    "gate-llm-judge-smoke",
+    "eval-candidates-dev",
+    "pyvi-tokenize",
 }
 
 
