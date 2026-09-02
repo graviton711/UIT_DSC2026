@@ -212,16 +212,31 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data"],
         None,
     ),
+    "benchmark-reranker-b16-prod": (
+        "ir",
+        (
+            "train-transformer --pairs artifacts/training_pairs_v3.jsonl "
+            "--output artifacts/benchmarks/reranker-b16-prod "
+            "--epochs 1 --max-length 2048 --batch-size 16 "
+            "--gradient-accumulation 1 --max-train-samples 1024 "
+            "--gradient-checkpointing --group-by-length --max-steps 30 "
+            "--save-total-limit 1"
+        ),
+        1,
+        True,
+        ["data", "out-pairs-v3"],
+        None,
+    ),
     "train-reranker": (
         "ir",
         (
-            "train-transformer --pairs artifacts/training_pairs_v3_full.jsonl "
+            "train-transformer --pairs artifacts/training_pairs_v3.jsonl "
             "--output artifacts/models/reranker-lora --max-length 2048 "
-            "--gradient-checkpointing --max-steps 2530 --batch-size 16 "
+            "--gradient-checkpointing --group-by-length --max-steps 2351 --batch-size 8 "
             "--gradient-accumulation 1 --save-steps 400 "
             "--pos-per-question 1 --neg-hard-per-question 5 --neg-random-per-question 0"
         ),
-        8,
+        10,
         True,
         ["data", "out-pairs-v3"],
         "out-reranker",
@@ -655,6 +670,35 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-index", "out-lexical", "out-reranker-micro"],
         None,
     ),
+    "eval-ir-reranker-dev-maxp-hybrid-chunkk5-full": (
+        # Gate 1 cho full-v3-sạch (2,351 steps = 1 epoch): clone nguyên config
+        # mốc 0.9067 của eval-chunkk5, chỉ đổi adapter sang reranker-lora (full).
+        # --rankings-out ghi dump 6 scores×40 candidates cùng kernel (bài học
+        # 02/09: đừng sót kernel dump riêng) — tên file RIÊNG, không đè
+        # rankings_dev_full.json (dump champion v3) nếu gate FAIL.
+        "ir",
+        (
+            "evaluate --config configs/ir_competitive.yaml "
+            "--override reranker.type=transformer "
+            "--override reranker.model_path=artifacts/models/reranker-lora "
+            "--override reranker.candidate_k=40 "
+            "--override reranker.batch_size=16 "
+            "--override reranker.max_length=2048 "
+            "--override reranker.retrieval_blend=0.25 "
+            "--override reranker.chunk_k=5 "
+            "--override retrieval.dense.enabled=true "
+            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
+            "--override retrieval.dense.fusion=rrf "
+            "--override retrieval.dense.max_length=512 "
+            "--rankings-out artifacts/rankings_dev_full_v3full.json "
+            "--parallel 2 "
+            "--questions data/legalir/dev_500.json"
+        ),
+        3,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker"],
+        None,
+    ),
     "dump-rankings-dev": (
         # Dump rankings ĐẦY ĐỦ 6 scores/doc cho 500 câu dev (config tốt nhất
         # chunk_k=5) → push out-rankings — đầu vào cho step train-ltr.
@@ -856,6 +900,32 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-index", "out-lexical", "out-reranker-micro", "out-rankings"],
         None,
     ),
+    "predict-ir-chunk-sparse-ltr-cross-full": (
+        # Submission full-v3-sạch: adapter reranker-lora (1 epoch, dev pre-LTR
+        # 0.9177 vs 0.9067) + booster LTR trên dump mới (OOF 0.9518 vs 0.9477).
+        # Gate 2 PASS 02/09. out-rankings mới phải chứa ltr_rerank_cross_fullv3.txt.
+        "ir",
+        (
+            "predict --config configs/ir_competitive.yaml "
+            "--override reranker.type=transformer "
+            "--override reranker.model_path=artifacts/models/reranker-lora "
+            "--override reranker.candidate_k=40 "
+            "--override reranker.batch_size=16 "
+            "--override reranker.max_length=2048 "
+            "--override reranker.retrieval_blend=0.25 "
+            "--override reranker.chunk_k=5 "
+            "--override reranker.ltr_model=artifacts/ltr_rerank_cross_fullv3.txt "
+            "--override retrieval.dense.enabled=true "
+            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
+            "--override retrieval.dense.fusion=rrf "
+            "--override retrieval.dense.max_length=512 "
+            "--parallel 2"
+        ),
+        8,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker", "out-rankings"],
+        None,
+    ),
     "predict-qa": (
         "qa",
         (
@@ -924,6 +994,7 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
             ROOT / "artifacts" / "rankings_dev_full.json",
             ROOT / "artifacts" / "ltr_rerank.txt",
             ROOT / "artifacts" / "ltr_rerank_cross_sparse.txt",
+            ROOT / "artifacts" / "ltr_rerank_cross_fullv3.txt",
         ],
     ),
     "out-pyvi": (

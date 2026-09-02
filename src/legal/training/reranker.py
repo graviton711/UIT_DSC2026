@@ -189,6 +189,7 @@ def train_transformer_reranker(
     pos_per_question: int | None = None,
     neg_hard_per_question: int | None = None,
     neg_random_per_question: int | None = None,
+    group_by_length: bool = False,
 ) -> None:
     try:
         import torch
@@ -250,6 +251,22 @@ def train_transformer_reranker(
     tokenization_started = time.perf_counter()
     tokenized = dataset.map(tokenize_batch, batched=True, remove_columns=dataset.column_names)
     logger.info("Tokenize %d pairs sau %.1fs", len(tokenized), time.perf_counter() - tokenization_started)
+
+    # group_by_length: ghép batch theo độ dài token hóa (LengthGroupedSampler) —
+    # dynamic padding chỉ pad tới passage dài nhất TRONG batch thay vì batch random
+    # (chunks 200-1,800 tokens, mean ~500-900 → bỏ 30-50% compute pad). Giữ shuffle
+    # qua megabatches 50×batch; samples/epoch không đổi, chỉ thứ tự ghép batch.
+    length_column = None
+    if group_by_length:
+        length_column = "pair_length"
+        tokenized = tokenized.map(
+            lambda batch: {
+                length_column: [
+                    len(ids) for ids in batch["input_ids"]
+                ]
+            },
+            batched=True,
+        )
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     bf16 = bool(torch.cuda.is_available() and torch.cuda.is_bf16_supported())
@@ -274,6 +291,8 @@ def train_transformer_reranker(
         report_to="none",
         remove_unused_columns=True,
         seed=2026,
+        group_by_length=group_by_length,
+        length_column_name=length_column or "length",
         **save_args,
     )
     positives = sum(int(row["label"]) for row in rows)
@@ -300,6 +319,9 @@ def train_transformer_reranker(
         args=arguments,
         train_dataset=tokenized,
         data_collator=DataCollatorWithPadding(tokenizer, pad_to_multiple_of=8),
+        # processing_class để LengthGroupedSampler biết model_input_name khi cột
+        # length đã bị remove_unused_columns strip trước khi tạo sampler.
+        processing_class=tokenizer,
     )
     train_result = trainer.train(resume_from_checkpoint=True if resume else None)
     logger.info(

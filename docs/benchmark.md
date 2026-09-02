@@ -59,6 +59,7 @@ nghĩa). Tương quan dev→public giữ tốt qua 4 mốc liên tiếp:
 | micro + MaxP chunk_k=3 | 0.9017 | 0.9157 |
 | micro + MaxP chunk_k=5 | 0.9067 | 0.9222 |
 | + LTR combiner | (OOF 0.9406*) | 0.9277 |
+| + LTR-v3 cross features | (OOF 0.9477) | 0.9295 |
 
 *dev eval LTR = in-sample (booster final train trên chính 491 câu dev) — chỉ
 dùng làm smoke pipeline; ước lượng trung thực = OOF gate.
@@ -71,6 +72,8 @@ dùng làm smoke pipeline; ước lượng trung thực = OOF gate.
 | micro + MaxP chunk_k=3 | 2026-08-23 | 0.9157 | 0.1974 |
 | micro + MaxP chunk_k=5 | 2026-08-26 | 0.9222 | 0.1990 |
 | **micro + MaxP chunk_k=5 + LTR combiner** | **2026-08-30** | **0.9277** | **0.1994** |
+| **+ LTR-v3 cross-candidate features** | **2026-09-02** | **0.9295** | **0.2000** |
+| **full-v3-sạch (1 epoch) + LTR-v3 trên dump mới** | **2026-09-02** | **0.9343** | **0.2010** |
 
 ## 4. Audit miss + label noise (phân tích lỗi)
 
@@ -104,11 +107,20 @@ dùng làm smoke pipeline; ước lượng trung thực = OOF gate.
 | Chunk-selection dense (`eval-ir-chunk-dense`) | pre-LTR **0.9127 vs 0.9067 (+0.6 — ĐẠT gate)**; LTR-v2 trên dump dense: 0.9294 + 1.02 = **0.9396 < 0.9406** | bucket C có meat nhưng **LTR nuốt phần gain** — tổng không hơn production → đóng sổ dạng này (union còn mở, risk cao) |
 | Cross-candidate hierarchy features (LTR-v3, title: số hiệu nhắc chéo + flag hướng dẫn/sửa đổi + year delta) | sparse dump: 0.9233 + 2.44 = **0.9477 (+0.71 vs v1 — ĐẠT)**; dense dump 0.9467; v4 +contained_by/family = v3.1 +title_jaccard_head1 = 0.9437 (và cả 2 chạy với vòng lặp mất guard — số vô nghĩa, xem §6 02/09) | root-cause 21 miss tuyệt đối ≈ 1 bệnh "chọn nhầm văn bản trong họ" — lever đầu tiên vượt gate sau 5 thất bại → **integrate, submission** |
 | LTR combiner (head-40, 17 features) | OOF +1.73 (0.9233→0.9406, rescued 18/lost 9) | ĐẠT gate +0.3 → public +0.55 |
+| Full-v3-sạch 1 epoch (underfitting phép thử) | dev pre-LTR **0.9177 vs 0.9067 (+1.1 — ĐẠT)**; LTR tổng **OOF 0.9518 vs 0.9477 (ĐẠT)**; runtime 2.13h đo được | **underfitting XÁC NHẬN — capacity 570M trần là kết luận sai** (chưa từng train đủ 1 epoch); submission `*-cross-full` |
 | LLM judge Qwen3-1.7B (zero-shot, top-20 post-LTR-OOF) | val **-29.4** (judge recall 0.64 vs LTR 0.935) | KHÔNG ĐẠT — lever đóng sổ |
 
 Bài học xuyên suốt: gain đa đoạn nằm ở **tầng inference (MaxP)**, không phải
 tầng data (v4/v5 fail); fusion first-stage không phải đòn bẩy vì reranker
 distribution shift — lever phải tác động vào tầng chấm.
+
+⚠️ **Bài học số liệu (02/09):** mọi runtime train reranker từng ghi trong docs
+("9-10h" full, "~2.2h" v5) là **ước lượng, chưa từng đo** — full-v3 chưa chạy
+(chết tại check pairs), micro train trên account cũ 23/08 không lưu log, v4/v5
+train trên account cũ trước migration. Mọi phép ngoại suy chi phí train phải
+dựng trên số đo từ `benchmark-reranker` trên account hiện tại, không phải
+estimate. Bài học thêm: micro production (844 steps = 36% data) chưa hội tụ —
+kết luận "capacity 570M là trần" (v4/v5 fail) thiếu căn cứ.
 
 ## 6. Timeline thử-sai
 
@@ -191,8 +203,32 @@ Trình tự giả thuyết → kết quả → quyết định (chi tiết số 
   bit-identical 0.9477 → so sánh 0.9477 vs 0.9437 confound, bỏ. Bài học: feature
   cache key phải gồm FEATURE_VERSION (đã vá `train_ltr.py`).** Chuỗi submission:
   restore dump sparse + `push-dataset out-rankings` (+booster v3) → step
-  `predict-ir-chunk-sparse-ltr-cross` → nộp public (kỳ vọng ~0.930-0.932
-  theo hệ số transfer LTR 32%).
+  `predict-ir-chunk-sparse-ltr-cross` → **ĐÃ SUBMIT 02/09: public 0.9295 /
+  0.2000 — best mới (+0.18; transfer của +0.71 OOF ≈ 25%)**. Retest v4/v3.1
+  trên code đã fix guard: v4 0.9426 / v3.1 0.9467 — cả 2 thua champion →
+  **đóng sổ vĩnh viễn với code đúng**; title_jaccard_head1 được dùng nặng
+  (importance 507-516) mà vẫn thua → xác nhận backfire.
+- **02/09 (chiều)** **Phép thử underfitting — full-v3-sạch 1 epoch** (micro
+  production chỉ thấy 36% data; "capacity 570M trần" từ v4/v5 fail thiếu căn
+  cứ vì chúng cũng chỉ train ~1/3 epoch): re-point `train-reranker` sang
+  `training_pairs_v3.jsonl` (0 dev leak — verified) + 2,351 steps = đúng 1
+  epoch. Tối ưu đo được: `--group-by-length` (ghép batch theo độ dài token,
+  cắt waste dynamic padding) — **17 → 8.3s/step @ effective 32 (gain 2.05x)**,
+  runtime thật **2.13h** (đầu tiên trong project có số đo train). Kết quả:
+  **gate 1 ĐẠT — dev pre-LTR 0.9177 vs 0.9067 (+1.1, recall 0.9177/prec
+  0.1912)** → underfitting hypothesis XÁC NHẬN; **gate 2 ĐẠT — LTR trên dump
+  mới: OOF 0.9518 vs 0.9477 (+0.41), miss 34/500 = 9/22/3, rescued 15/lost 7**.
+  Phân rã: pre-LTR +5.5 câu quy đổi, LTR harvest co −3.5 (model tự cứu phần
+  LTR từng gánh) → net +2 câu. Bệnh cũ trong miss mới: sibling 6/8 còn,
+  dọc 7/9 còn, trap/label 2 còn (trần); 6 câu cách top-5 đúng 1-3 hạng.
+  Chuỗi submission `predict-ir-chunk-sparse-ltr-cross-full` (adapter
+  `reranker-lora` + booster `ltr_rerank_cross_fullv3.txt`) → **ĐÃ SUBMIT
+  02/09: public 0.9343 / 0.2010 — best mới (+0.48; transfer >100% của OOF
+  +0.41 vì gain nằm chủ yếu ở pre-LTR structural — model thật đáng tin hơn
+  booster). Precision 0.2010 cao nhất từ trước tới nay.** Bài học quy trình:
+  gate-eval luôn `--rankings-out` trong cùng kernel (tên file riêng chống đè
+  dump champion); đo runtime bằng benchmark trước mọi train dài — hết thời
+  ước lượng.
 
 ## 7. Sweep N chunk candidate (chunk-level mining)
 
@@ -210,31 +246,56 @@ positive chunks/câu cân bằng với 14 negatives; skip 5 hạng đầu chốn
 false-negative, không mất câu nào. Ước lượng full: ~5.3K câu × 23 pairs ≈ 122K
 pairs (cắt bằng `--max-train-samples`).
 
-## 8. Trạng thái + roadmap (2026-09-01)
+## 8. Trạng thái + roadmap (2026-09-02)
 
-Submission tốt nhất **public 0.9277 / 0.1994** (chunk_k=5 + LTR combiner); cách
-top-1 leaderboard (0.96) +3.2. LTR-v3 cross (OOF **0.9477**, rescued 18 / lost 6)
-đang ở bước submission `predict-ir-chunk-sparse-ltr-cross` (02/09). **Miss map
-honest (OOF 5-fold booster v3, `artifacts/ltr_oof_orders.json`, 02/09):
-35/500 miss = outside 9 / rank_6_20 24 / rank_21_40 2** — bucket scorer 26 câu
-(74%) là bệnh chính. Audit kernel
+Submission tốt nhất **public 0.9343 / 0.2010** (full-v3-sạch 1 epoch + LTR-v3
+trên dump mới, 02/09); cách top-1 leaderboard (0.96) +2.57. **Chuỗi full-v3
+đã qua 2 gate (dev pre-LTR 0.9177 / OOF 0.9518) và đã submit — transfer
+>100% (OOF +0.41 → public +0.48) vì gain nằm ở pre-LTR structural.** Miss map
+honest mới (OOF booster
+`ltr_rerank_cross_fullv3`, 02/09): 34/500 miss = outside 9 / rank_6_20 22 /
+rank_21_40 3 — **taxonomy 5 nhóm bệnh trên 25 câu bucket scorer (phân tích
+02/09 sau submission): (1) vintage bản cũ/sửa đổi ~6 — dễ giải nhất bằng tín
+hiệu máy; (2) khung chặn con VÀ ngược lại ~7 — chiều ưu tiên phụ thuộc query
+hỏng rule máy được, lợi thế thật của LLM reasoning; (3) sibling thuần ~3 —
+khó nhất cho máy, chỉ nội dung phân biệt; (4) near-topic khác loại ~4;
+(5) trap/K≥2 messy ~2-3 — bỏ, trần thật.** 5 câu mới rơi vào bucket (167426,
+36162, 66102, 55456, 115668 — pre-LTR model thay đổi làm dịch ranh giới).
+Retest v4/v3.1 (code
+đúng): 0.9426 / 0.9467 — đóng sổ vĩnh viễn. Audit kernel
 `audit-ir-dev-ltr` = in-sample leaky (0.9723, khớp dự đoán; chỉ outside=9 tin
 được). Audit 26/08 (45/1/9) pre-LTR — stale.
 
-**Lever thực còn lại (research 01/09 so với top teams ALQAC/Zalo/SoICT — thứ tự ưu tiên):**
-- **BM25 backbone** (rẻ nhất, đề xuất #1): top teams (Zalo 2021 Elasticsearch,
+**Lever thực còn lại (research 01-02/09 so với top teams ALQAC/Zalo/SoICT — thứ tự ưu tiên cập nhật sau underfitting-fix):**
+- **LLM fixer sibling (Qwen3-1.7B — MỚI, ưu tiên #1):** bệnh sibling 6/8 còn
+  miss là thiếu tín hiệu phân biệt — cross-encoder/LTR không sinh được thêm;
+  LLM với constrained classification + metadata bệnh + thinking mode có cơ hội
+  reasoning khác cấu trúc. Kế hoạch 2 tầng gate (tier-0 tok/s benchmark ~15',
+  tier-1: 34 miss + 66 control — sống: rescue ≥ 5/34 VÀ damage ≤ 2/66, tier-2:
+  full dev vs 0.9518). Chỉ 1.7B hợp lệ — **constraint tổng tham số pipeline
+  < 4B** (đã dùng 1.14B; xem system_architecture §5); fail tier-1 = lever
+  chết (không có model lớn hơn). Thiết kế chống position-bias: 2 lượt đảo
+  thứ tự, disagree → giữ LTR. Lần fail judge cũ (-29.4) KHÔNG phủ định hướng
+  này: trước đó pointwise p_yes top-20 thay thế LTR; nay là lớp fixer hẹp
+  sau-LTR theo pattern "disagreement resolver" (MeVer/CheckThat-2026, rank 6/37).
+- **2-3 epochs train** (rẻ — 2.13h/epoch đã đo): gặt các câu cách top-5 1-3
+  hạng (6 câu); không giải sibling. Chạy sau LLM fixer tier-1 nếu còn quota.
+- **v7 iterative mining** (dump-train inference 10h → blocker làm negative):
+  nhắm sibling/dọc qua data-side; đắt, để sau 2 lever trên.
+- **BM25 backbone** (rẻ nhất, đề xuất #1 cũ): top teams (Zalo 2021 Elasticsearch,
   D2@ALQAC-25, Springer-2026) đều dùng BM25 thật; ta TF-IDF word/char max-pool.
   BM25 chuẩn hóa độ dài chunk tốt hơn (chunk 350-3500 chars). Bench paired dev
-  500 — thắng TF-IDF word channel mới integrate.
+  500 — thắng TF-IDF word channel mới integrate. **Hạ ưu tiên:** chỉ đụng 9
+  outside, khấu trừ kép (phải sống thêm qua reranker).
 - **Re-encode dense @1024** (pool bench `bench-dense-pool` 512+1024 paired,
   ~2-2.5h): kiểm truncation — chunk tb ~1,260 chars ≈ 420-630 tokens, phần lớn
   vượt 512 → pool bench lượng chính xác. Gate pool paired +0.5 mới encode full.
+  Cùng nhóm hạ ưu tiên với BM25.
 - **Union chunk-selection** (5 sparse ∪ 5 dense = 10 passages, rerank ×2 đắt):
   cơ hội cuối của bucket C — risk cao vì signal pre-LTR vừa cho thấy không
   transfer qua LTR.
 - **Query rewriting LLM** (D2@ALQAC-25 dùng GRPO-VI-Qwen2-7B): ưu tiên thấp —
   outside chỉ 9/500 (query expansion từng fail; benefit bị chặn trần).
-- Hoặc **dừng / chuyển effort sang Task 2 LegalQA** (đất trống, chưa tối ưu gì).
 
 **Park:** Pyvi word-seg — 2 kernel runs delta @10-@80 đảo dấu (nhiễu
 run-to-run của eval chưa kiểm soát), gain không tái lập; dataset `out-pyvi`
@@ -246,17 +307,21 @@ gain, booster không gặt được phần pre-LTR mới; 02/09), **rank-feature
 (12 features rank/rr
 theo score channel — OOF **0.9365 < 0.9406**, -0.41 ròng: thừa với raw score +
 overfit model bé 392 câu/fold; bài học: gate LTR variant phải so vs OOF hiện
-tại, không phải dump baseline), hard-negative SFT v3/v4/v5 (bão hòa capacity
-570M — 0.8957/0.8967; v5 sparse-hard 3 + dense-hard 2 margin 95% = biến thể
-semi-hard, finding paper 2507.14619 không transfer sang cross-encoder BCE),
-**full-v3 eval (2530 steps)** — 476/500 câu dev nằm trong
+tại, không phải dump baseline), hard-negative SFT v3/v4/v5 (**kết luận cũ
+"bão hòa capacity 570M" SAI căn cứ — 02/09 chứng minh underfitting: các run
+đó chỉ train ~1/3 epoch; full-v3-sạch 1 epoch +1.1 dev pre-LTR**; số 0.8957/
+0.8967 giữ làm evidence của config đó), **full-v3 eval (2530 steps)** — 476/500 câu dev nằm trong
 `training_pairs_v3_full.jsonl` → eval dev in-sample leaky, không có gate sạch
-(nhánh chết, 01/09), FP16 (đã áp dụng) + FlashAttention-2 (T4 không hỗ trợ),
+(nhánh chết 01/09 — tái sinh 02/09 dưới dạng full-v3-SẠCH với pairs không dev,
+xem §5/§6), FP16 (đã áp dụng) + FlashAttention-2 (T4 không hỗ trợ),
 cache DuckDB (đã có), dynamic top-k (sai metric — Recall@5 giảm khi trả <5),
 query expansion + ColBERT retrieval (trần 1.8% — outside chỉ 9/500), metadata
 query-signals (chỉ 11% miss query có tín hiệu năm/số hiệu), fusion first-stage
 weighted/RRF (0 gain — reranker distribution shift), LLM judge Qwen3-1.7B
-zero-shot (val -29.4, judge recall 0.64), **swap-reranker zero-shot**
+zero-shot (val -29.4, judge recall 0.64 — **lớp fixer sibling 02/09 KHÔNG bị
+phủ định bởi vụ này: khác cách hỏi/thêm metadata bệnh/hẹp phạm vi**),
+**swap-reranker zero-shot**
 (bench 31/08: 5/6 model fail load; bge zero-shot @5 0.8453 < fine-tuned 0.9067
 → fine-tune +6.1 là giá trị thật), **candidate_k 40→80** (hybrid @80 0.9773 =
-+0.5 thôi — không tương xứng chi phí rerank ×2).
++0.5 thôi — không tương xứng chi phí rerank ×2), **model ≥ 4B bất kỳ** —
+vi phạm constraint cuộc thi (tổng tham số pipeline < 4B, đã dùng 1.14B).

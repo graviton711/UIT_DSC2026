@@ -233,6 +233,7 @@ def command_ir_train_transformer(args) -> None:
             save_steps=args.save_steps,
             save_total_limit=args.save_total_limit,
             gradient_checkpointing=args.gradient_checkpointing,
+            group_by_length=args.group_by_length,
             pos_per_question=args.pos_per_question,
             neg_hard_per_question=args.neg_hard_per_question,
             neg_random_per_question=args.neg_random_per_question,
@@ -1056,6 +1057,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--gradient-checkpointing",
         action="store_true",
         help="Bật gradient checkpointing (tốn ~20-35%% throughput; chỉ cần khi memory-bound)",
+    )
+    transformer.add_argument(
+        "--group-by-length",
+        action="store_true",
+        help="Ghép batch theo độ dài token hóa (LengthGroupedSampler) — cắt waste của dynamic padding; samples/epoch không đổi",
     )
     transformer.add_argument(
         "--pos-per-question",

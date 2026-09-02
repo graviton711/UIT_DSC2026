@@ -63,9 +63,7 @@ trước push và sau `ready` (file index Kaggle cập nhật CHẬM hơn status
 ```
 push-dataset data → bench-dense-pool (xong ✓) → index-dense (xong ✓) → eval hybrid RRF (xong: 0.9027)
                                                                         ↓ (fusion không phải đòn bẩy)
-G1: mine-dense-pairs-v5 → train-reranker-micro-v5 → eval-ir-reranker-dev-maxp-hybrid-v5  ← XONG: 0.8967, G1 FAIL
-        (push out-pairs-v5)        (push out-reranker-micro-v5)            ↓
-                               (gating ≥ 0.91 không đạt — thua cả RRF-v3 0.9027)
+G1 (negatives đa nguồn v4/v5): train 0.8957 / 0.8967 — FAIL gate → đóng sổ (evidence: benchmark §5)
 Vòng rà lại: audit-ir-reranker-dev-maxp-hybrid (xong: 45 rank_6_20 / 9 outside — bệnh phân biệt reranker)
              → eval chunk_k=5 (xong: dev 0.9067, +2 câu ròng)
              → migrate datasets sang acc mới (xong: 4/4 marker OK, self-contained)
@@ -75,10 +73,12 @@ Vòng rà lại: audit-ir-reranker-dev-maxp-hybrid (xong: 45 rank_6_20 / 9 outsi
               → eval-candidates-dev (xong: hybrid @40 0.9723 — dư địa 6.86 điểm @5→@40 thuộc tầng chấm)
               → đóng sổ: LLM judge (val -29.4), v4/v5, fusion, sparse/rerankers zero-shot bench
               → root-cause 21 miss tuyệt đối → LTR-v3 cross-candidate features (02/09: OOF 0.9477 ĐẠT)
-              → push-dataset out-rankings v3 → predict-ir-chunk-sparse-ltr-cross (02/09)
+              → push-dataset out-rankings v3 → predict-ir-chunk-sparse-ltr-cross (02/09: public 0.9295 / 0.2000)
+              → full-v3-sạch 1 epoch (underfitting fix: dev pre-LTR 0.9177, train 2.13h đo được — group-by-length 2.05x)
+              → LTR trên dump mới (OOF 0.9518) → predict-ir-chunk-sparse-ltr-cross-full (02/09: public 0.9343 / 0.2010 — best mới)
 ```
 
-Submission tốt nhất hiện tại: `predict-ir-rerank-micro-maxp-chunkk5-ltr` = **public 0.9277 / 0.1994** (2026-08-30; trước đó 0.9222 / 0.1990 — chunkk5, 2026-08-26).
+Submission tốt nhất hiện tại: `predict-ir-chunk-sparse-ltr-cross-full` = **public 0.9343 / 0.2010** (2026-09-02; trước đó 0.9295 / 0.1994 — LTR-v3 cross trên dump micro, cùng ngày).
 
 ### Lệnh cụ thể
 
@@ -98,20 +98,17 @@ python scripts/kaggle_cli.py run eval-ir-chunk-dense  # XONG 02/09: pre-LTR 0.91
 python scripts/kaggle_cli.py run dump-rankings-dev-chunk-dense  # XONG 02/09: dump dense 500 câu về local (đừng push out-rankings); đầu vào LTR-v2 đã đóng sổ như trên
 python scripts/kaggle_cli.py run bench-dense-pool      # phép thử dense trong pool top-200 sparse (XONG: hybrid_30 0.9713 vs sparse 0.9236)
 python scripts/kaggle_cli.py run index-dense-smoke     # smoke encode 5K chunks fp16 2 GPU (~10 phút) trước khi full
-python scripts/kaggle_cli.py run index-dense      # encode full corpus dense (Vietnamese_Embedding_v2, fp16, 2 GPU, ~2-2.5h) → push out-index
+python scripts/kaggle_cli.py run index-dense      # encode full corpus dense (Vietnamese_Embedding_v2, fp16, 2 GPU, ~2-2.5h — ĐÃ ĐO, index-dense đã chạy) → push out-index
 python scripts/kaggle_cli.py run benchmark-reranker    # batch 8/GPU + gradient checkpointing, 30 steps: đo throughput/OOM, không push model
 python scripts/kaggle_cli.py run benchmark-reranker-b16  # batch 16/GPU: chỉ chạy nếu benchmark-reranker không OOM
-python scripts/kaggle_cli.py run train-reranker   # full v3: 2530 steps (1 pos + 5 hard = 40.5K pairs), ~9-10h 1 GPU
-python scripts/kaggle_cli.py run train-reranker-micro  # smoke v3: 844 steps trên pairs v3 (37.6K pairs), push out-reranker-micro
-python scripts/kaggle_cli.py run train-reranker-micro-v4  # micro v4 (2 pos + 5 hard + 1 random, DDP 2 GPU) — ĐÃ CHẠY: dev 0.8957, không qua gating
+python scripts/kaggle_cli.py run benchmark-reranker-b16-prod  # đo s/step đúng config production (batch 16, maxlen 2048, ckpt ON, **group-by-length ON**) — 30 steps ~10', không push; so với run 01/09 ~17s/step để đo gain group_by_length
+python scripts/kaggle_cli.py run train-reranker  # train full-v3-SẠCH: pairs v3 (37,619, không dev) 2,351 steps = 1 epoch — phép thử underfitting (micro chỉ thấy 36%); gate: dev pre-LTR vs 0.9067; runtime đo từ benchmark
+python scripts/kaggle_cli.py run train-reranker-micro  # micro v3: 844 steps trên pairs v3 (37.6K pairs), push out-reranker-micro — 844×16 = 13.5K samples = 36% data, CHƯA HỘI TỤ; train trên account cũ 23/08, runtime không lưu
 python scripts/kaggle_cli.py run eval-ir-reranker-dev  # evaluate adapter micro trên 500 câu dev (so với sparse-dev anchor ~0.815)
 python scripts/kaggle_cli.py run eval-ir-reranker-dev-maxp  # eval dev MaxP chunk_k=3 — XONG: 0.9017 (mốc hiện tại)
-python scripts/kaggle_cli.py run eval-ir-reranker-dev-maxp-v4  # eval v4 MaxP — XONG: 0.8957, không qua gating
 python scripts/kaggle_cli.py run eval-ir-reranker-dev-maxp-hybrid  # eval MaxP candidates hybrid RRF (adapter v3) — XONG: 0.9027 (fusion không phải đòn bẩy!)
 python scripts/kaggle_cli.py run eval-ir-reranker-dev-maxp-hybrid-chunkk5  # phép thử bucket C: chunk_k=5 thay vì 3, adapter v3 RRF (~52 phút) → so paired với mốc 0.9027
-python scripts/kaggle_cli.py run mine-dense-pairs-v5      # G1.1: mine pairs v5 (pos 1 + sparse-hard 3 + dense-hard 2, margin 95%, rank≥10) → push out-pairs-v5 — XONG, 37,627 pairs
-python scripts/kaggle_cli.py run train-reranker-micro-v5  # G1.2: 844 steps DDP trên pairs v5 (~2.2h) → push out-reranker-micro-v5
-python scripts/kaggle_cli.py run eval-ir-reranker-dev-maxp-hybrid-v5  # G1.3: eval v5 RRF hybrid — gating ≥ 0.91 → G2
+python scripts/kaggle_cli.py run eval-ir-reranker-dev-maxp-hybrid-chunkk5-full  # gate 1 full-v3-sạch: dev pre-LTR vs 0.9067 — kèm --rankings-out dump 6 scores (tên riêng rankings_dev_full_v3full.json, không đè dump champion) trong cùng kernel
 python scripts/kaggle_cli.py run predict-ir-sparse  # submission sparse-only
 python scripts/kaggle_cli.py run predict-ir-rerank-micro-maxp  # submission micro + MaxP — ĐÃ SUBMIT: public 0.9157 (từng là tốt nhất)
 python scripts/kaggle_cli.py run migrate-datasets  # đồng bộ 4 datasets acc cũ → acc mới (CPU, không tốn quota GPU, ~6-10 phút) — XONG 2026-08-26: 4/4 marker OK
@@ -121,7 +118,9 @@ python scripts/kaggle_cli.py push-dataset out-rankings  # push dump + booster t�
 python scripts/kaggle_cli.py run eval-ir-reranker-dev-maxp-chunkk5-ltr-smoke  # smoke LTR 8 câu — kiểm chứng nạp booster trước khi chi kernel full
 python scripts/kaggle_cli.py run eval-ir-reranker-dev-maxp-chunkk5-ltr  # eval dev 500 + LTR head-40 (dense rrf ON khớp train) — XONG 2026-08-30: 0.9723 nhưng IN-SAMPLE (booster train trên chính dev) — chỉ có giá trị smoke
 python scripts/kaggle_cli.py run predict-ir-rerank-micro-maxp-chunkk5-ltr  # submission LTR — ĐÃ SUBMIT 2026-08-30: public 0.9277 / 0.1994 (tốt nhất)
-python scripts/kaggle_cli.py run predict-ir-chunk-sparse-ltr-cross  # submission LTR-v3 cross (booster ltr_rerank_cross_sparse.txt, OOF 0.9477) — chạy 02/09
+python scripts/kaggle_cli.py run predict-ir-chunk-sparse-ltr-cross  # submission LTR-v3 cross — ĐÃ SUBMIT 2026-09-02: public 0.9295 / 0.2000 (best mới)
+python scripts/kaggle_cli.py push-dataset out-rankings  # sau gate 2: dump full-v3 + 3 booster — ĐÃ PUSH 02/09
+python scripts/kaggle_cli.py run predict-ir-chunk-sparse-ltr-cross-full  # submission full-v3-sạch — ĐÃ SUBMIT 2026-09-02: public 0.9343 / 0.2010 (best mới; +0.48)
 python scripts/kaggle_cli.py run predict-ir-rerank-micro-maxp-chunkk5  # submission micro + MaxP chunk_k=5 — ĐÃ SUBMIT 2026-08-26: public 0.9222 / 0.1990
 python scripts/kaggle_cli.py run predict-ir       # submission (không rerank)
 python scripts/kaggle_cli.py run predict-ir-rerank  # submission (có rerank)
@@ -152,8 +151,6 @@ Step `train-reranker` tự push `out-reranker` sau khi xong.
 | `evaluate-sparse` | CPU | data | Recall/Precision sparse-only trên train |
 | `evaluate-sparse-candidates` | CPU | data | Candidate Recall@5..@250 sparse-only (mốc 5,10,20,30,40,50,60,80,100,150,250) — chốt `candidate_k` cho reranker |
 | `eval-candidates-dev` | T4 | data, out-index, out-lexical | Đo candidate Recall@K dev 500 — sparse-only vs hybrid RRF **cùng 1 process** (`scripts/eval_candidates_dev.py`: pipeline production reranker-none + chấm sparse song song từ cùng lexical; lexical/dense cache hit từ out-lexical/out-index). In bảng Recall@K + số câu có ≥1 gold ngoài từng mốc; dump `artifacts/candidates_dev.json` (assert). ~25 phút. **XONG 2026-08-31: sparse @40 0.9517 / hybrid @40 0.9723 / hybrid @5 raw 0.9037 — 6.86 điểm dư địa thuộc tầng chấm** |
-| `evaluate-qwen-reranker` | T4 | data | Sparse candidates + Qwen3-Reranker-0.6B zero-shot, 2048 tokens |
-| `cross-validate-reranker` | CPU | data | OOF Recall/Precision@3/@4/@5 + top-k đề xuất |
 | `mine-reranker-pairs` | CPU | data | → push `out-pairs` |
 | `sweep-chunk-n` | CPU | data | khảo sát N ∈ {20,40,60,100,200,400,1000} trên 1,000 câu sample: % câu có ≥1 positive chunk, median positives/câu, median rank negative (skip 5 hạng đầu, dedup 2 chunk/doc, cap 14) → `artifacts/sweep_chunk_n.json`; chốt N trước khi đổi mining sang chunk-level |
 | `benchmark-reranker` | T4 | out-pairs | 1,024 pairs + 30 steps, max_length=2048 (khớp chunk), batch=8/GPU, **gradient checkpointing ON** (lần chạy đầu không bật → OOM 14.34/14.56 GiB ngay step 0); log tokenize/train riêng, không push adapter |
@@ -161,25 +158,22 @@ Step `train-reranker` tự push `out-reranker` sau khi xong.
 | `index-dense` | T4x2 | data | Encode full corpus bằng **AITeamVN/Vietnamese_Embedding_v2** (fine-tune BGE-M3 legal VN), max_length=512, batch 64, **fp16 (`model.half()` trước start pool — workers kế thừa) + encode_multi_process (2 GPUs)** ≈ 2-2.5h; chunking dùng chung lexical 3500/250; kèm build ChunkStore DuckDB ~22 phút (chỉ bước này dùng); → push `out-index` |
 | `index-dense-smoke` | T4x2 | data | smoke trước index-dense: `--limit 5000 --skip-store` — encode 5K chunks đầu fp16 2 GPU (~5-10 phút), bỏ cache write + faiss + store + push. Đọc time/chunk: ngoại suy full ≤ ~2.7h → chạy index-dense; lỗi DDP/half → báo fix |
 | `eval-ir-reranker-dev-maxp-hybrid` | T4x2 | data, out-index, out-lexical, out-reranker-micro | eval dev MaxP trên candidates **hybrid RRF**: dense.enabled=true + `fusion=rrf` (Reciprocal Rank Fusion 1/(60+rank) — debug 200 câu: weighted-sum 30/70 ròng -2 câu, overlap 2 retriever chỉ 22.7/40 → RRF giữ gold từ cả 2 phía), adapter micro-v3, chunk_k=3, **batch 16 fp16**, `--parallel 2` → **XONG 2026-08-25: 0.9027** (sparse 0.9017 — +0.1, trong nhiễu) |
-| `mine-dense-pairs-v5` | T4 | data, out-pairs, out-index | Mine pairs v5: **pos 1 + sparse-hard 3 + dense-hard 2/câu** (~40K pairs, loại dev). Dense-negs recipe NV-Retriever: faiss search top-100 (embeddings cache từ out-index — không encode lại), **bỏ 10 hạng đầu** (chống false negative — label noise BTC), **margin 95%** (chỉ giữ neg có cosine ≤ 0.95 × MaxP-dense của gold chunks), fallback bỏ margin nếu thiếu; encode queries GPU ~2 phút; → push `out-pairs-v5` |
-| `train-reranker-micro-v5` | T4x2 | out-pairs-v5 | micro v5: **844 steps** (≈36% lượt — cùng số samples với v3-micro 13.5K), DDP 2 GPU ≈ 2.2h, `--output artifacts/models/reranker-lora-micro-v5`; → push `out-reranker-micro-v5`. Negatives đa nguồn sparse+dense (R2ANKER/HYRR: diverse hard negatives từ nhiều retrievers) |
-| `eval-ir-reranker-dev-maxp-hybrid-v5` | T4x2 | data, out-index, out-lexical, out-reranker-micro-v5 | eval dev MaxP RRF hybrid với adapter **v5** (train trên negatives đa nguồn) → so mốc v3-MaxP = **0.9017** / RRF-v3 = **0.9027**. **XONG 2026-08-25: 0.8967 / 0.1872 — G1 FAIL** (không qua gating ≥ 0.91, thua cả baseline). => Xác nhận bottleneck là capacity reranker 570M, không phải candidates/negatives. Xem `docs/benchmark.md` mục "Tổng kết tất cả phép thử" |
 | `eval-ir-reranker-dev-maxp-hybrid-chunkk5` | T4x2 | data, out-index, out-lexical, out-reranker-micro | phép thử bucket C (chunk-selection failure — 9/30 blockers audit là chấm nhầm chunk): giống eval-maxp-hybrid (adapter micro-v3, RRF) nhưng **chunk_k=5** thay vì 3 → mỗi doc chấm 200 passages thay vì 120 (~9.5s/câu). Eval deterministic → paired diff vs mốc 0.9027 cho SAVED/LOST từng câu. Ròng dương → nâng cấp dense-chunk-selection; ≈ 0/âm → bucket C đóng sổ. ~52 phút |
 | `eval-ir-reranker-dev-maxp-hybrid-smoke` | T4x2 | data, out-index, out-lexical, out-reranker-micro | như trên + `--max-questions 8` — smoke sharding/fp16 (~5-8 phút) trước khi chạy full |
 | `debug-dense-fusion` | T4 | data, out-index, out-lexical, out-reranker-micro | So candidates **hybrid vs sparse** per-question trên 5 câu dev đầu: overlap@40, top-5 + matches cạnh nhau → phân biệt "fusion dense vô hiệu (rankings identical)" vs "fusion hoạt động nhưng tổng matches trùng" (eval hybrid ra **0.9017 giống hệt sparse** đến 1e-16 — đáng ngờ). Output `artifacts/debug_dense_fusion.txt` |
-| `train-reranker` | T4 | data, out-pairs-v3 | LoRA q/k/v r=16, batch 16 + grad-acc 1 (effective 16), **1 pos + 5 hard/câu đã sort theo retrieval_score** (`--pos-per-question 1 --neg-hard-per-question 5 --neg-random-per-question 0` → 40,475 pairs = 6,748 pos + 33,727 hard từ 6,748 câu, coverage 99.9%), max_length=2048, gradient checkpointing, `--save-steps 400` (fallback resume), **`--max-steps 2530` = đúng 1 lượt data, ~9-10h**; → push `out-reranker`. ⚠️ transformers 5.x nuốt `--epochs` (trainer ghi `epoch: 2.0` nhưng chạy đúng 1 lượt) — không dùng `--epochs`, dùng `--max-steps` |
-| `train-reranker-micro` | T4 | out-pairs-v3 | smoke v3: **844 steps trên pairs v3** (1 pos + 5 hard = 37,619 pairs từ 6,272 câu, loại 500 câu dev), cùng config train-reranker, `--output artifacts/models/reranker-lora-micro`; → push `out-reranker-micro`. So sánh với v2 (844 steps, 1 hard) để đo tác động hard negatives |
-| `train-reranker-micro-v4` | T4x2 | out-pairs-v4 | micro v4: **1,045 steps (= 1/3 lượt 3,136)** trên pairs v4 (**2 pos + 5 hard + 1 random = ~50K pairs** từ 6,272 câu, loại dev), **DDP qua `accelerate launch`** (runtime tự dùng cho mọi steps `train-transformer`) → effective batch 16 = batch 8/GPU × 2 GPUs, giữ protocol so sánh với v3-micro; ≈ 2.3-2.6h; `--output artifacts/models/reranker-lora-micro-v4`; save guard rank-0; → push `out-reranker-micro-v4`. Random negs sinh MỚI local (`build_pairs_v4.py`) vì rows cũ hỏng do bug chunk. ⚠️ Kiểm time/step trong log đầu (logging_steps=10): nếu ≥ 13.5s/chậm hơn 1 GPU → kill kernel, revert launch thường |
+| `train-reranker` | T4x2 | data, out-pairs-v3 | **Full-v3-SẠCH (02/09 re-point):** `--pairs training_pairs_v3.jsonl` (37,619 pairs, KHÔNG dev), **2,351 steps = đúng 1 epoch** (micro production chỉ thấy 36% — đây là phép thử underfitting), **batch 8/GPU × DDP 2 GPU = effective 16** (đúng protocol micro-v3), gradient checkpointing, max_length 2048, **`--group-by-length`** (đo 01/09: 17 → **8.3s/step** @ effective 32 — gain **2.05x**, răng cưa 3.6-10.3s theo chu kỳ megabatch; samples/epoch không đổi), `--save-steps 400`; → push `out-reranker`. Kỳ vọng runtime ~2.5-3.5h (từ số đo, không estimate). Lịch sử: bước trước trỏ `v3_full.jsonl` (lộ 476 câu dev, batch 16/GPU sẽ thành 2 epochs + 11h > timeout) và **chưa từng chạy**. Gate sau train: dev pre-LTR (config chunkk5-hybrid) vs **0.9067** |
+| `train-reranker-micro` | T4 | out-pairs-v3 | micro v3: **844 steps trên pairs v3** (1 pos + 5 hard = 37,619 pairs từ 6,272 câu, loại 500 câu dev), cùng config train-reranker, `--output artifacts/models/reranker-lora-micro`; → push `out-reranker-micro`. **Đây là adapter production của submission 0.9295.** ⚠️ 844×16 = 13,504 samples = **36% data — CHƯA HỘI TỤ**; kết luận "capacity 570M trần" (v4/v5 fail) thiếu căn cứ vì chưa train hết 1 epoch. Train trên account cũ 23/08, **runtime không lưu** |
+| `train-reranker-micro-v4` | T4x2 | out-pairs-v4 | **ĐÃ LOẠI** (dev 0.8957, FAIL gate) — evidence benchmark §5 |
 | `eval-ir-reranker-dev` | T4 | out-reranker-micro | `evaluate --questions data/legalir/dev_500.json` với transformer reranker (adapter micro, candidate_k 40, batch 4, max_length 2048, blend 0.25) → Recall@5 trên 500 câu dev, so với anchor sparse-dev = **0.815 / 0.1696** (chạy local CPU) |
 | `eval-ir-reranker-dev-maxp` | T4 | out-reranker-micro | như eval-ir-reranker-dev + `--override reranker.chunk_k=3` — mỗi doc chấm 3 đoạn hay nhất theo sparse, lấy max (MaxP, ranking.py chunk path). Kiểm chứng giả thuyết single-chunk bottleneck: nếu recall tăng rõ so mốc **0.8727** → đáng train mining v4 pos 2-3; không tăng → bỏ hướng. Chi phí ~2-2.5h (3×40 passages/câu) |
-| `eval-ir-reranker-dev-maxp-v4` | T4 | out-reranker-micro-v4 | eval dev MaxP với adapter micro-v4: chunk_k=3, candidate_k 40, **batch 8**, blend 0.25 → so mốc micro-v3 MaxP = **0.9017**. Tiêu chí: ≥ 0.908 → train full v4; < 0.905 → giữ submission public 0.9157 |
+| `eval-ir-reranker-dev-maxp-v4` | T4 | out-reranker-micro-v4 | **ĐÃ LOẠI** (0.8957, FAIL gate) |
 | `audit-ir-dev` | T4 | out-reranker-micro | `audit --questions data/legalir/dev_500.json` cùng override như eval-ir-reranker-dev → `artifacts/audit/`: `report.json` (phân loại miss: outside_candidates / rank_6_20 / rank_21_40 + mean rerank score gold vs non-gold), `misses.jsonl`, `sample_top5_non_gold.jsonl` (30 mẫu review tay giả thuyết non-gold-relevant), `sample_gold_chunks.jsonl` (50 mẫu đo label noise single-chunk). Chạy 1 lần trước khi thiết kế mining v4 |
 | `audit-ir-reranker-dev-maxp-hybrid` | T4 | data, out-index, out-lexical, out-reranker-micro | audit đi qua `pipeline.predict()` ĐẦY ĐỦ config pre-LTR tốt nhất: MaxP chunk_k=3 + RRF hybrid + adapter micro-v3, batch 16 fp16, **single-process** (run_audit cần rankings 500 câu trong 1 process để classify — không sharded) → `artifacts/audit_maxp_hybrid/`. **XONG 2026-08-26: 55 miss = 45 rank_6_20 / 1 rank_21_40 / 9 outside — ĐÃ STALE sau LTR** |
 | `audit-ir-dev-ltr` | T4 | data, out-index, out-lexical, out-reranker-micro, out-rankings | re-audit dev 500 dưới ĐÚNG config submission 0.9277: chunk_k=5 + `ltr_model=artifacts/ltr_rerank.txt` + dense rrf + adapter micro-v3, single-process → `artifacts/audit_ltr/` (`report.json` phân loại miss mới + samples review tay). Mount `out-rankings` = booster + dump. **XONG 01/09 (~1.8h): recall 0.9723 = in-sample leaky (booster final học dev, khớp dự đoán); chỉ outside_candidates=9 tin được — bản đồ miss honest lấy từ OOF local `artifacts/ltr_oof_orders.json` (booster v3 cross, 02/09): 35/500 = outside 9 / rank_6_20 24 / rank_21_40 2** |
 | `bench-dense-pool` | T4 | data | Phép thử quyết định hướng dense (**~1.6h thực tế** — encode pool fp32 chậm hơn dự báo): chỉ encode **pool = union top-200 chunks sparse** của 500 câu dev (67,587 chunks unique thay vì full corpus 267K chunks ~8h fp32) bằng `AITeamVN/Vietnamese_Embedding_v2`, so Recall@40/80/100 trong pool: sparse-only vs dense-only vs hybrid 70/50/30. **Kết quả (2026-08-24): dense 0.9682 / hybrid_30 0.9713 @40 vs sparse 0.9236 → dense xứng đáng**. Output `artifacts/bench_dense.json` |
 | `predict-ir-sparse` | CPU | data | submission sparse-only |
-| `predict-ir-qwen` | T4 | data | submission sparse + Qwen3-Reranker-0.6B zero-shot (80 candidate, 2048 tokens, passage 4500 chars, content cap 1MB, không cần train/index) |
-| `predict-ir-bge` | T4 | data | submission sparse + BGE-reranker-v2-m3 zero-shot (40 candidate theo benchmark, 2048 tokens, blend 0.25) |
+| `predict-ir-qwen` | T4 | data | **ĐÃ LOẠI** (zero-shot Qwen 0.7698 < sparse 0.8153) |
+| `predict-ir-bge` | T4 | data | **ĐÃ LOẠI** (zero-shot BGE 0.7923 < sparse 0.8153) |
 | `predict-ir` | T4 | data, out-index, out-lexical | submission production first-stage (dense RRF) không reranker — diagnostic; LTR không áp (config không chứa ltr_model) |
 | `predict-ir-rerank` | T4 | data, out-reranker | sparse + LoRA fine-tuned (ir_baseline.yaml, dense tắt, candidate_k=40, batch 4, max_length 2048, blend 0.25) |
 | `predict-ir-rerank-micro` | T4 | data, out-reranker-micro | như predict-ir-rerank nhưng dùng adapter `artifacts/models/reranker-lora-micro` — submission thử micro post-fix (dev 0.8727) trước khi quyết định full v3 |
@@ -190,7 +184,8 @@ Step `train-reranker` tự push `out-reranker` sau khi xong.
 | `eval-ir-reranker-dev-maxp-chunkk5-ltr-smoke` | T4x2 | data, out-index, out-lexical, out-reranker-micro, out-rankings | như eval-ltr + `--max-questions 8` — smoke nạp booster + LTR rescore (~10 phút) trước khi chi kernel full |
 | `eval-ir-reranker-dev-maxp-chunkk5-ltr` | T4x2 | data, out-index, out-lexical, out-reranker-micro, out-rankings | eval dev 500 với LTR combiner: giống config dump (dense rrf ON, adapter micro-v3, chunk_k=5, candidate_k 40, batch 16 fp16, `--parallel 2`) + `reranker.ltr_model=artifacts/ltr_rerank.txt` → `HybridRanker` reorder head-40 (chỉ đổi thứ tự, không đổi score). **XONG 2026-08-30: 0.9723 — IN-SAMPLE** (booster final train trên chính 491 câu dev nên recall thổi phồng; chỉ dùng làm smoke full-pipeline — ước lượng trung thực = OOF gate +1.73). Mount `out-rankings` extract toàn bộ file trong dataset (booster tự vào artifacts/) |
 | `predict-ir-rerank-micro-maxp-chunkk5-ltr` | T4x2 | data, out-index, out-lexical, out-reranker-micro, out-rankings | submission chunk_k=5 + LTR — **bật dense rrf** để khớp phân phối lúc train (tắt dense → dense_score all-zero, model rơi nhánh sai). Test 1000 câu, mỗi shard 500, ~2h. **ĐÃ SUBMIT 2026-08-30: public 0.9277 / 0.1994 — submission tốt nhất** (OOF +1.73 → public +0.55) |
-| `predict-ir-chunk-sparse-ltr-cross` | T4x2 | data, out-index, out-lexical, out-reranker-micro, out-rankings | như predict-ir-rerank-micro-maxp-chunkk5-ltr nhưng `ltr_model=artifacts/ltr_rerank_cross_sparse.txt` — booster LTR-v3 (6 cross-candidate hierarchy features, OOF 0.9477 / rescued 18 / lost 6, miss 9/24/2). Chạy 02/09, ~1h45m |
+| `predict-ir-chunk-sparse-ltr-cross` | T4x2 | data, out-index, out-lexical, out-reranker-micro, out-rankings | như predict-ir-rerank-micro-maxp-chunkk5-ltr nhưng `ltr_model=artifacts/ltr_rerank_cross_sparse.txt` — booster LTR-v3 (6 cross-candidate hierarchy features, OOF 0.9477 / rescued 18 / lost 6, miss 9/24/2). **ĐÃ SUBMIT 2026-09-02: public 0.9295 / 0.2000 — best mới** |
+| `predict-ir-chunk-sparse-ltr-cross-full` | T4x2 | data, out-index, out-lexical, out-reranker, out-rankings | submission full-v3-sạch: adapter `reranker-lora` (2,351 steps = 1 epoch, dev pre-LTR **0.9177** vs 0.9067 — underfitting hypothesis ĐẠT, runtime 2.13h đo được) + booster `ltr_rerank_cross_fullv3.txt` trên dump mới (OOF **0.9518** vs 0.9477 — gate 2 ĐẠT, miss 34/500 = 9/22/3, rescued 15/lost 7). Mount `out-reranker` (không micro). **ĐÃ SUBMIT 2026-09-02: public 0.9343 / 0.2010 — best mới (+0.48; transfer >100% — gain pre-LTR structural)** |
 | `predict-qa` | T4 | data | submission |
 
 ## Dataset
@@ -201,13 +196,13 @@ Step `train-reranker` tự push `out-reranker` sau khi xong.
 | `legalir-out-index` | vector db (dense_cache + index) | kernel (index-dense) | eval-ir-reranker-dev-maxp-hybrid, predict-ir |
 | `legalir-out-pairs` | `training_pairs.jsonl` | kernel (mine-reranker-pairs) | train-reranker |
 | `legalir-out-pairs-v3` | `training_pairs_v3.jsonl` (1 pos + 5 hard, 37,619 pairs, loại 500 câu dev — cho train-reranker-micro) + `training_pairs_v3_full.jsonl` (1 pos + 5 hard đã sort theo retrieval_score, 40,475 pairs = 6,748 câu × 6, coverage 99.9% — cho full v3) | local `push-dataset out-pairs-v3` (data/out/pairs-v3) | train-reranker-micro, train-reranker (full v3) |
-| `legalir-out-pairs-v4` | `training_pairs_v4.jsonl` (2 pos + 5 hard + 1 random/câu sinh MỚI local vì random cũ hỏng do bug chunk; ~50K pairs từ 6,272 câu loại dev) | local `build_pairs_v4.py` + `push-dataset out-pairs-v4` (data/out/pairs-v4) | train-reranker-micro-v4 |
-| `legalir-out-pairs-v5` | `training_pairs_v5.jsonl` (**pos 1 + sparse-hard 3 + dense-hard 2/câu** = 37,627 pairs từ 6,272 câu loại dev; dense-negs recipe NV-Retriever: rank ≥ 10 + margin 95%, 6,239 câu đủ margin, 33 fallback) | kernel (mine-dense-pairs-v5) → push từ kernel; fallback local `push-dataset out-pairs-v5` (data/out/pairs-v5) | train-reranker-micro-v5 |
+| `legalir-out-pairs-v4` | `training_pairs_v4.jsonl` (~50K pairs) | local `build_pairs_v4.py` | **ĐÃ LOẠI** — v4 FAIL gate |
+| `legalir-out-pairs-v5` | `training_pairs_v5.jsonl` (37,627 pairs, sparse-hard 3 + dense-hard 2) | kernel (mine-dense-pairs-v5) | **ĐÃ LOẠI** — v5 FAIL gate |
 | `legalir-out-reranker` | `models/reranker-lora/` (LoRA adapter) | kernel (train-reranker) | predict-ir-rerank |
 | `legalir-out-reranker-micro` | `models/reranker-lora-micro/` (LoRA adapter) | kernel (train-reranker-micro) | eval-ir-reranker-dev |
-| `legalir-out-reranker-micro-v4` | `models/reranker-lora-micro-v4/` (LoRA adapter) | kernel (train-reranker-micro-v4) | eval-ir-reranker-dev-maxp-v4 |
-| `legalir-out-reranker-micro-v5` | `models/reranker-lora-micro-v5/` (LoRA adapter) | kernel (train-reranker-micro-v5) | eval-ir-reranker-dev-maxp-hybrid-v5 |
-| `legalir-out-rankings` | `rankings_dev_full.json` (6 scores/doc × 40 candidates × 500 câu dev) + `ltr_rerank.txt` (booster v1, OOF 0.9406) + `ltr_rerank_cross_sparse.txt` (booster v3 cross, OOF 0.9477) | kernel (dump-rankings-dev tự push) + local `push-dataset out-rankings` | train-ltr, eval/predict `*-ltr` |
+| `legalir-out-reranker-micro-v4` | `models/reranker-lora-micro-v4/` | kernel (train-reranker-micro-v4) | **ĐÃ LOẠI** — v4 FAIL gate |
+| `legalir-out-reranker-micro-v5` | `models/reranker-lora-micro-v5/` | kernel (train-reranker-micro-v5) | **ĐÃ LOẠI** — v5 FAIL gate |
+| `legalir-out-rankings` | `rankings_dev_full.json` (dump: champion hiện hành — **full-v3 từ 02/09**, backup cũ `*_sparse`/`_champ_backup` local) + `ltr_rerank.txt` (booster v1, OOF 0.9406) + `ltr_rerank_cross_sparse.txt` (booster v3 cross, OOF 0.9477) + `ltr_rerank_cross_fullv3.txt` (booster v3 trên dump full-v3, OOF 0.9518) | kernel (dump-rankings-dev tự push) + local `push-dataset out-rankings` | train-ltr, eval/predict `*-ltr` |
 
 ⚠️ **Bài học 2026-08-30:** local `push-dataset` ghi ĐÈ version hiện tại của
 dataset — v2 đã stage file dump hỏng (8×8532 từ smoke 27/8, code lúc đó chưa
@@ -218,37 +213,13 @@ kernel; dataset mount ở kernel luôn gắn version mới nhất, không pin đ
 `reranker.type=none`. Dense retrieval đã tắt trong config baseline nên hai step
 không mount `legalir-out-index` và không thể tự encode embedding.
 
-`predict-ir-qwen` cũng dùng `ir_baseline.yaml` (sparse-only), nhưng xếp lại 80
-candidate đầu bằng `Qwen/Qwen3-Reranker-0.6B` zero-shot từ HuggingFace — không
-cần out-index, không cần adapter. Prompt Qwen có instruction tiếng Anh cho
-truy hồi luật Việt; passage dài tối đa 4500 ký tự (đo tokenizer Qwen ≈ 1550
-token, dưới mức cắt 2048 tokens — trước đây passage 10000 ký tự ≈ 3400 token
-bị cắt về 2048, tốn compute vô ích), nội dung doc được cap 1MB trước khi trích
-passage vì 5 doc >1MB (max 7,9MB) làm `best_passage` mất tới 5s/call; điểm
-cuối = 75% Qwen score + 25% sparse. Đây là đường nộp nhanh nhất khi chưa
-có model fine-tune; `predict-ir-rerank` dành cho submission sau khi train LoRA.
-
-`predict-ir-qwen` đã chứng minh thất bại trên public test (Recall@5 0.7698 vs
-sparse 0.8153) — xem `docs/benchmark.md`. `predict-ir-bge` là đường thay thế:
-vẫn sparse-only nhưng xếp lại 40 candidate đầu (chốt từ benchmark candidate
-recall, xem `docs/benchmark.md`) bằng `BAAI/bge-reranker-v2-m3` zero-shot
-(transformer classifier, 2048 tokens, blend 0.25) — ~2h T4. Cũng thất bại trên
-public test (0.7923, xem `docs/benchmark.md`): hơn Qwen nhưng vẫn thua sparse.
-Kết luận: zero-shot không đi được — đích còn lại là fine-tune BGE với
-hard-negative pairs (`train-reranker` → `predict-ir-rerank`).
-
-`evaluate-qwen-reranker` cũng dùng sparse-only retrieval, nhưng xếp lại 80
-candidate đầu bằng `Qwen/Qwen3-Reranker-0.6B` zero-shot. Prompt của Qwen có
-instruction tiếng Anh cho truy hồi luật Việt; passage được phép dài đến 4500
-ký tự (≈ 1550 token, dưới mức cắt 2048) và input được cắt ở 2048 tokens. Step
-này là control trước fine-tune:
-chỉ khi nó hoặc một adapter đánh giá trên dev tăng điểm thì mới tạo submission
-rerank.
-
-`cross-validate-reranker` cũng dùng `ir_baseline.yaml`, nhưng train feature
-reranker trong từng fold và chỉ chấm các câu hỏi ngoài fold train. Kết quả là
-out-of-fold metrics ở top-k 3/4/5, không phải điểm train/evaluate trên cùng dữ
-liệu.
+**Steps đã loại bỏ (để khỏi nhầm với chuỗi sống):** zero-shot submission
+`predict-ir-qwen` (0.7698) / `predict-ir-bge` (0.7923) đều thua sparse 0.8153
+→ fine-tune mới là đích; `evaluate-qwen-reranker` (control zero-shot),
+`cross-validate-reranker` (feature reranker CV — tầng bỏ hoang), nhánh
+negatives đa nguồn **v4/v5** (mine/train/eval: 0.8957 / 0.8967 — FAIL gate,
+evidence chi tiết ở `docs/benchmark.md` §5). Config/step vẫn còn trong
+`kaggle_cli.py` nhưng không thuộc chuỗi production.
 
 ### Contract artifact pairs
 

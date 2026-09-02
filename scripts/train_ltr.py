@@ -34,21 +34,24 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from legal.retrieval.ltr import (
-    FEATURE_NAMES as ALL_FEATURE_NAMES,  # noqa: E402
-)
-from legal.retrieval.ltr import cross_candidate_block, unique_feature_names  # noqa: E402
+from legal.retrieval.ltr import cross_candidate_block, feature_names  # noqa: E402
+from legal.retrieval.ltr import unique_feature_names  # noqa: E402
 from legal.utils.config import load_config, project_path  # noqa: E402
 from legal.utils.data import load_documents, load_questions  # noqa: E402
 from legal.utils.logging import get_logger, setup_logging  # noqa: E402
 
 SCORE_KEYS = ("score", "lexical_score", "dense_score", "reference_score",
               "metadata_score", "reranker_score")
-FEATURE_NAMES = ALL_FEATURE_NAMES
 
 # Bump khi đổi CÁCH TÍNH features (khác n_features) — vào cache_path nên cache
 # tự invalid; vụ 02/09: vòng lặp đổi giữ nguyên số cột → cache phục vụ sai.
+# Variant retest v4/v31: kết luận cũ (0.9437) void — đo trên vòng lặp mất guard.
 FEATURE_VERSION = "v3-guard-1"
+CROSS_VARIANTS = {"v3": None, "v31": "v31-retest-1", "v4": "v4-retest-1"}
+
+
+def variant_feature_version(cross_variant: str) -> str:
+    return CROSS_VARIANTS[cross_variant] or FEATURE_VERSION
 
 
 def recall_at_k(order_ids: list[str], relevant: set[str], k: int = 5) -> float:
@@ -64,6 +67,8 @@ def main() -> None:
     parser.add_argument("--folds", type=int, default=5)
     parser.add_argument("--save-model", default="artifacts/ltr_rerank.txt",
                         help="Đường dẫn booster final (train trên toàn bộ câu)")
+    parser.add_argument("--cross-variant", choices=sorted(CROSS_VARIANTS), default="v3",
+                        help="v3 chuẩn (6 cross) | v31 (+title_jaccard_head1) | v4 (+contained_by_ratio, family_size, title_jaccard_head1) — retest trên code đã fix guard")
     parser.add_argument("--no-feature-cache", action="store_true",
                         help="Bỏ qua/ghi đè feature cache (bật khi đổi code features)")
     args = parser.parse_args()
@@ -95,18 +100,19 @@ def main() -> None:
         json.dumps({q.question_id: sorted(q.positive_document_ids) for q in questions},
                    sort_keys=True).encode("utf-8")
     ).hexdigest()[:12]
+    feature_version = variant_feature_version(args.cross_variant)
     cache_path = (
         ROOT / "artifacts" /
-        f"ltr_features_{FEATURE_VERSION}_{dump_digest}_{labels_digest}.pkl"
+        f"ltr_features_{feature_version}_{dump_digest}_{labels_digest}.pkl"
     )
     cache_hit = False
     if cache_path.exists() and not args.no_feature_cache:
         import joblib
 
         cached = joblib.load(cache_path)
-        if cached.get("n_features") != len(FEATURE_NAMES):
-            logger.warning("Cache stale (n_features %s != %d) — rebuild",
-                           cached.get("n_features"), len(FEATURE_NAMES))
+        if cached.get("n_features") != len(feature_names(args.cross_variant)):
+            logger.warning("Cache stale (n_features %s) — rebuild",
+                           cached.get("n_features"))
         else:
             groups = cached["groups"]
             labels = cached["labels"]
@@ -136,7 +142,9 @@ def main() -> None:
                 if document is not None:
                     rows_in.append((row, document))
             # Cross-candidate hierarchy features (tính 1 lần/nhóm — cần ĐẦY ĐỦ group)
-            cross_block = cross_candidate_block([doc for _, doc in rows_in])
+            cross_block = cross_candidate_block(
+                [doc for _, doc in rows_in], variant=args.cross_variant
+            )
             group_f, group_y = [], []
             for pos, (row, document) in enumerate(rows_in):
                 feats = [float(row.get(key) or 0.0) for key in SCORE_KEYS]
@@ -168,7 +176,7 @@ def main() -> None:
                 "group_questions": group_questions,
                 "skipped": skipped,
                 "outside_questions": outside_questions,
-                "n_features": len(FEATURE_NAMES),
+                "n_features": len(feature_names(args.cross_variant)),
             },
             cache_path,
         )
@@ -196,7 +204,8 @@ def main() -> None:
     def train_ranker(x: np.ndarray, y: np.ndarray, group: np.ndarray) -> "lgb.Booster":
         # feature_name PHẢI qua constructor của Dataset — truyền qua params chỉ
         # sinh UserWarning "will be ignored" và model file mất tên feature.
-        dataset = lgb.Dataset(x, label=y, group=group, feature_name=unique_feature_names())
+        dataset = lgb.Dataset(x, label=y, group=group,
+                              feature_name=unique_feature_names(args.cross_variant))
         return lgb.train(params, dataset, num_boost_round=200, callbacks=[lgb.log_evaluation(0)])
 
     rng = np.random.default_rng(2026)
@@ -296,7 +305,8 @@ def main() -> None:
     logger.info("Đã save model final → %s (%.1f KB)", save_path,
                 save_path.stat().st_size / 1024)
     importance = sorted(
-        zip(FEATURE_NAMES, final_ranker.feature_importance()), key=lambda x: -x[1]
+        zip(feature_names(args.cross_variant), final_ranker.feature_importance()),
+        key=lambda x: -x[1],
     )[:10]
     logger.info("Top-10 feature importance: %s",
                 {name: int(value) for name, value in importance})
