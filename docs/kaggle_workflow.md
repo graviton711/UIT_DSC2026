@@ -174,8 +174,8 @@ Step `train-reranker` tự push `out-reranker` sau khi xong.
 | `predict-ir-sparse` | CPU | data | submission sparse-only |
 | `predict-ir-qwen` | T4 | data | **ĐÃ LOẠI** (zero-shot Qwen 0.7698 < sparse 0.8153) |
 | `predict-ir-bge` | T4 | data | **ĐÃ LOẠI** (zero-shot BGE 0.7923 < sparse 0.8153) |
-| `predict-ir` | T4 | data, out-index, out-lexical | submission production first-stage (dense RRF) không reranker — diagnostic; LTR không áp (config không chứa ltr_model) |
-| `predict-ir-rerank` | T4 | data, out-reranker | sparse + LoRA fine-tuned (ir_baseline.yaml, dense tắt, candidate_k=40, batch 4, max_length 2048, blend 0.25) |
+| `predict-ir` | T4 | data, out-index, out-lexical | submission production first-stage (dense RRF) không reranker — diagnostic; LTR không áp (step không có ltr_model) |
+| `predict-ir-rerank` | T4 | data, out-reranker | sparse + LoRA fine-tuned (legacy_sparse.yaml, dense tắt, candidate_k=40, batch 4, max_length 2048, blend 0.25) |
 | `predict-ir-rerank-micro` | T4 | data, out-reranker-micro | như predict-ir-rerank nhưng dùng adapter `artifacts/models/reranker-lora-micro` — submission thử micro post-fix (dev 0.8727) trước khi quyết định full v3 |
 | `predict-ir-rerank-micro-maxp` | T4x2 | data, out-reranker-micro | submission micro + MaxP: `chunk_k=3`, **batch 16 fp16**, **`--parallel 2` sharding** → kỳ vọng ~1-1.3h. **Bản 1 GPU đã submit 2026-08-23: public 0.9157 / 0.1974** (dev 0.9017) — từng là tốt nhất (trước chunkk5); ghi đè submissions/ir/ |
 | `predict-ir-rerank-micro-maxp-chunkk5` | T4x2 | data, out-index, out-lexical, out-reranker-micro | như trên nhưng `chunk_k=5`: dev **0.9067** (+0.4, paired diff — bucket C thật). **ĐÃ SUBMIT 2026-08-26: public 0.9222 / 0.1990 — tốt nhất trước LTR** (dev +0.4 → public +0.65, tương quan giữ tốt) |
@@ -188,11 +188,19 @@ Step `train-reranker` tự push `out-reranker` sau khi xong.
 | `predict-ir-chunk-sparse-ltr-cross-full` | T4x2 | data, out-index, out-lexical, out-reranker, out-rankings | submission full-v3-sạch: adapter `reranker-lora` (2,351 steps = 1 epoch, dev pre-LTR **0.9177** vs 0.9067 — underfitting hypothesis ĐẠT, runtime 2.13h đo được) + booster `ltr_rerank_cross_fullv3.txt` trên dump mới (OOF **0.9518** vs 0.9477 — gate 2 ĐẠT, miss 34/500 = 9/22/3, rescued 15/lost 7). Mount `out-reranker` (không micro). **ĐÃ SUBMIT 2026-09-02: public 0.9343 / 0.2010 — best mới (+0.48; transfer >100% — gain pre-LTR structural)** |
 | `predict-qa` | T4 | data | submission |
 
+## Config map (05/09)
+
+Config đã gom: ir_baseline → legacy_sparse.yaml, ir_competitive →
+legacy_hybrid.yaml, bộ 6 ir_mine/index/train/preltr/ltr/champion →
+configs/production.yaml (1 file, mỗi bước đọc section của mình), bộ 6
+ir_smoke_* → configs/smoke.yaml. Vai trò từng file: [configs/README.md](../configs/README.md).
+
 ## Dataset
 
 | Dataset | Nội dung | Push từ | Dùng cho |
 |---|---|---|---|
 | `legalir-data` | data (legalir + legalqa) | local `push-dataset data` | tất cả |
+| `legalir-out-lexical` | lexical cache (`dense_cache/lexical_<fingerprint>.joblib` — TF-IDF word+char matrices + reference/metadata index) | local `push-dataset out-lexical` | **TỐI ƯU TỐC ĐỘ — không bắt buộc**: mount được thì bỏ fit TF-IDF (~10-12'/shard); thiếu → warning + fit lại từ đầu, pipeline vẫn chạy đúng. Fingerprint theo corpus — corpus đổi là cache miss tự nhiên |
 | `legalir-out-index` | vector db (dense_cache + index) | kernel (index-dense) | eval-ir-reranker-dev-maxp-hybrid, predict-ir |
 | `legalir-out-pairs` | `training_pairs.jsonl` | kernel (mine-reranker-pairs) | train-reranker |
 | `legalir-out-pairs-v3` | `training_pairs_v3.jsonl` (1 pos + 5 hard, 37,619 pairs, loại 500 câu dev — cho train-reranker-micro) + `training_pairs_v3_full.jsonl` (1 pos + 5 hard đã sort theo retrieval_score, 40,475 pairs = 6,748 câu × 6, coverage 99.9% — cho full v3) | local `push-dataset out-pairs-v3` (data/out/pairs-v3) | train-reranker-micro, train-reranker (full v3) |

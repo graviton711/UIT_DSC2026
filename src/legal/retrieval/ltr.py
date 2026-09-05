@@ -44,7 +44,24 @@ CROSS_FEATURE_NAMES = [
 # - title_jaccard_head1: jaccard(title_tokens[i], title_tokens[0]) — row 0 = head dump
 CROSS_V31_FEATURE_NAMES = ["title_jaccard_head1"]
 CROSS_V4_FEATURE_NAMES = ["contained_by_ratio", "family_size", "title_jaccard_head1"]
-EXTRA_CROSS_FEATURES = {"v31": CROSS_V31_FEATURE_NAMES, "v4": CROSS_V4_FEATURE_NAMES}
+# v32 (02/09): vintage signals — same-instrument = title-token jaccard (đã bỏ
+# token số) 2 tầng: ≥ 0.70 match tự do, 0.60-0.70 cần cùng doc_type (nhãn
+# doc_type lệch: 'luatxu' vs 'luat'; NĐ 123/2021 hàng hải 0.545 bị loại).
+# Đích: 157372 (BLDS 1995 vs 2015), 98184 (NĐ 46/2016 vs 100/2019),
+# 167426 (Luật XLVPHC 2012 vs 67/2020).
+# - newer_same_instrument: số doc cùng instrument có năm mới hơn (0 khi thiếu năm)
+# - same_instrument_count: độ lớn nhóm instrument
+# - is_oldest_same_instrument: 1 nếu i là bản cũ nhất nhóm (có năm)
+CROSS_V32_FEATURE_NAMES = [
+    "newer_same_instrument",
+    "same_instrument_count",
+    "is_oldest_same_instrument",
+]
+EXTRA_CROSS_FEATURES = {
+    "v31": CROSS_V31_FEATURE_NAMES,
+    "v4": CROSS_V4_FEATURE_NAMES,
+    "v32": CROSS_V32_FEATURE_NAMES,
+}
 FEATURE_NAMES = list(SCORE_KEYS) + list(PAIR_FEATURE_NAMES) + CROSS_FEATURE_NAMES
 
 _ALNUM_RE = re.compile(r"[^a-z0-9]")
@@ -59,6 +76,62 @@ def _title_tokens(text: str) -> frozenset[str]:
 def _family_key(document: Document | None, year: int | None) -> tuple:
     tokens = _TOKEN_RE.findall(str(document.title).lower().replace("đ", "d")) if document else []
     return (tuple(tokens[:2]), year)
+
+
+def _instrument_tokens(document: Document | None) -> frozenset[str]:
+    """Title tokens đã bỏ token TOÀN CHỮ SỐ (năm, số hiệu, doc-id) — title
+    'Bo luat Dan su 2005 33 2005 QH11 2463' vs 'Bo luat dan su 2015 296215':
+    jaccard thô 0.36 (dưới ngưỡng) vì token số pha loãng; bỏ đi → 0.8."""
+    if document is None:
+        return frozenset()
+    return frozenset(t for t in _title_tokens(document.title) if not t.isdigit())
+
+
+def _title_year(document: Document | None) -> int | None:
+    r"""Năm suy từ title CHO RIÊNG v32 (fallback từ metadata year trước): regex
+    \d{4}\b gãy khi title có '...2015 296215' (năm đứng trước doc-id) → fallback
+    token 4 chữ số trong 1900-2100 (range lọc số hiệu 2355, 142766...).
+    KHÔNG đụng years[] của cross_candidate_block — tránh silent-drift feature
+    v3 đã train (FEATURE_VERSION protocol)."""
+    if document is None:
+        return None
+    year = document.metadata.get("year")
+    if year:
+        return int(year)
+    match = _NUM_YEAR_RE.search(document.title.lower())
+    if match:
+        return int(match.group(2))
+    return next(
+        (
+            int(t)
+            for t in _TOKEN_RE.findall(document.title)
+            if len(t) == 4 and t.isdigit() and 1900 <= int(t) <= 2100
+        ),
+        None,
+    )
+
+
+def _same_instrument_mask(documents: list[Document | None]) -> list[list[bool]]:
+    """mask[i][j] = j cùng instrument với i: title-token jaccard (token đã bỏ
+    token số) theo 2 tầng — **≥ 0.70 match không cần doc_type** (nhãn doc_type
+    lệch: 'luatxu' vs 'luat' — Luật XLVPHC 2012 vs 67/2020); 0.60-0.70 cần cùng
+    doc_type (chặn false pair khác loại). Năm KHÔNG vào key — nhóm vintage
+    (cùng văn bản khác năm); khác _family_key (sibling cùng năm)."""
+    n = len(documents)
+    doc_types = [_alnum(d.metadata.get("doc_type", "") or "") if d else "" for d in documents]
+    token_sets = [_instrument_tokens(d) for d in documents]
+    mask = [[False] * n for _ in range(n)]
+    for i in range(n):
+        if not token_sets[i]:
+            continue
+        for j in range(i + 1, n):
+            if not token_sets[j]:
+                continue
+            union = token_sets[i] | token_sets[j]
+            jac = len(token_sets[i] & token_sets[j]) / len(union) if union else 0.0
+            if jac >= 0.70 or (jac >= 0.60 and doc_types[i] and doc_types[i] == doc_types[j]):
+                mask[i][j] = mask[j][i] = True
+    return mask
 
 
 def _alnum(text: str) -> str:
@@ -122,6 +195,8 @@ def cross_candidate_block(
         family_keys.append(_family_key(document, years[-1]))
     max_year = max((y for y in years if y is not None), default=None)
     extra = len(EXTRA_CROSS_FEATURES.get(variant, ()))
+    instrument_mask = _same_instrument_mask(documents) if variant == "v32" else None
+    extra = len(EXTRA_CROSS_FEATURES.get(variant, ()))
     block = np.zeros((n, len(CROSS_FEATURE_NAMES) + extra), dtype=np.float32)
     head_tokens = token_sets[0] if token_sets else frozenset()
     for i in range(n):
@@ -155,7 +230,30 @@ def cross_candidate_block(
             jaccard = len(token_sets[i] & head_tokens) / len(union) if union else 0.0
             if variant == "v4":
                 row += [contained / max(1, n - 1), float(family_keys.count(family_keys[i]))]
-            row.append(jaccard)
+            if variant == "v32":
+                # Vintage same-instrument — dùng _title_year (metadata + title
+                # fallback) thay years[] chung: BLDS 2015 year=None trong
+                # metadata nhưng title có '2015'. Docs thiếu năm cả 2 nguồn
+                # không tham gia newer/oldest.
+                my_year = _title_year(documents[i])
+                same = [j for j in range(n) if j != i and instrument_mask[i][j]]
+                same_years = [(_title_year(documents[j]), j) for j in same]
+                newer = (
+                    sum(1 for yj, _ in same_years if yj is not None and yj > my_year)
+                    if my_year is not None
+                    else 0
+                )
+                # oldest: chỉ tính partner CÓ năm — thiếu năm không phải bằng chứng
+                known_years = [yj for yj, _ in same_years if yj is not None]
+                oldest = (
+                    1.0
+                    if my_year is not None and known_years and min(known_years) >= my_year
+                    else 0.0
+                )
+                row += [float(newer), float(len(same)), oldest]
+            else:
+                # v31/v4: title_jaccard_head1 là feature cuối (v32 không có)
+                row.append(jaccard)
         block[i] = row
     return block
 

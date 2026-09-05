@@ -1,0 +1,102 @@
+"""Test resolution 3 tầng (CLI flag > config > default) trong cli.py."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from legal.cli import build_parser
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _parse_ir(argv: list[str]):
+    parser = build_parser()
+    return parser.parse_args(["--task", "ir", *argv])
+
+
+def test_train_transformer_no_flags_defaults(tmp_path: Path) -> None:
+    """Không config, không flag → default cũ (backward-compat benchmark steps)."""
+    args = _parse_ir(["train-transformer", "--pairs", "p", "--output", "o"])
+    assert args.max_length is None  # command sẽ resolve về 768
+    assert args.batch_size is None
+    assert args.gradient_checkpointing is None
+    assert args.group_by_length is None
+    assert args.max_steps is None
+
+
+def test_train_transformer_config_optional() -> None:
+    """--config giờ là optional (legacy benchmark steps không truyền vẫn chạy)."""
+    args = _parse_ir(["train-transformer", "--pairs", "p", "--output", "o"])
+    assert getattr(args, "config", None) is None
+
+
+def test_evaluate_rankings_out_tri_state() -> None:
+    """--rankings-out absent → resolve từ config output.rankings_out."""
+    args = _parse_ir(["evaluate", "--config", "configs/production.yaml"])
+    assert args.rankings_out is None  # command resolve từ config
+    assert args.questions is None  # command resolve từ config data.dev_questions
+
+
+def test_validate_submission_tri_state() -> None:
+    """--submission absent → command tự suy theo config output.submission."""
+    args = _parse_ir(["validate", "--config", "configs/production.yaml"])
+    assert args.submission is None
+
+
+def test_mine_output_tri_state() -> None:
+    """--output absent → command resolve từ config training.pairs_path."""
+    args = _parse_ir(["mine-negatives", "--config", "configs/production.yaml"])
+    assert args.output is None
+
+
+def test_train_transformer_resolves_nested_config_keys(monkeypatch) -> None:
+    """Regression 05/09: command_ir_train_transformer phải tự resolve
+    training.* từ config lồng nhau (resolve() cũ tra key chấm bằng `in config`
+    top-level → luôn default → smoke crash 'cần --pairs/--output'). Test gọi
+    COMMAND THẬT với train được mock — mirror logic trong test không bắt được
+    bug này."""
+    import legal.cli as cli_mod
+
+    captured: dict = {}
+
+    def fake_train(pairs, output, **kwargs):
+        captured["pairs"] = pairs
+        captured["output"] = output
+        captured.update(kwargs)
+
+    monkeypatch.setattr(cli_mod, "train_transformer_reranker", fake_train)
+    args = _parse_ir(["train-transformer", "--config", "configs/production.yaml"])
+    cli_mod.command_ir_train_transformer(args)
+    assert captured["pairs"] == "artifacts/training_pairs_v3.jsonl"
+    assert captured["output"] == "artifacts/models/reranker-lora"
+    assert captured["base_model"] == "BAAI/bge-reranker-v2-m3"
+    assert captured["max_length"] == 2048
+    assert captured["batch_size"] == 8
+    assert captured["max_steps"] == 2351
+    assert captured["gradient_checkpointing"] is True
+    assert captured["group_by_length"] is True
+
+
+def test_train_transformer_flags_override_config(monkeypatch) -> None:
+    """Tri-state: flag CLI thắng config."""
+    import legal.cli as cli_mod
+
+    captured: dict = {}
+
+    def fake_train(pairs, output, **kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(cli_mod, "train_transformer_reranker", fake_train)
+    args = _parse_ir([
+        "train-transformer", "--config", "configs/production.yaml",
+        "--max-steps", "10",
+    ])
+    cli_mod.command_ir_train_transformer(args)
+    assert captured["max_steps"] == 10  # flag đè 2351
+
+
+def test_train_transformer_config_resolves_via_command_path() -> None:
+    """Parser + config production: command có đủ pairs/output mà không cần flag."""
+    args = _parse_ir(["train-transformer", "--config", "configs/production.yaml"])
+    assert args.pairs is None and args.output is None  # đến từ config
+    assert getattr(args, "config", None) == "configs/production.yaml"

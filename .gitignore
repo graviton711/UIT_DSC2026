@@ -53,10 +53,11 @@ data/legalqa/public_test/
 data/legalqa/private-official.json
 data/legalqa/selected_contexts/
 
-# Track only data/README.md and sample fixtures; ignore all organizer data
+# Track only data/README.md; ignore all organizer data.
+# dev_500.json + train_rest.json sinh bằng scripts/split_dev.py (seed 2026) —
+# không track vì tái lập được bằng lệnh.
 data/*
 !data/README.md
-!data/sample/
 
 # AI agent instructions
 AGENTS.md
@@ -66,3 +67,7 @@ AGENTS.md
 .idea/
 .DS_Store
 Thumbs.db
+
+# Smoke submissions � t�i l?p b?t k? l�c n�o b?ng scripts/smoke_reproduce.py
+submissions/ir/submission_smoke.json
+submissions/ir/submission_smoke.zip

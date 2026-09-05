@@ -1,6 +1,7 @@
-# ROLE: BASE cho training/mining/diagnostic (index-dense, mine-negatives, train-*, bench-*, predict sparse-only).
-# Dense TẮT mặc định — các step cần dense tự override (enabled/model/fusion).
-# Production chain (eval/dump/predict dùng dense) chạy trên ir_competitive.yaml.
+# [LEGACY — biên bản phép thử, không thuộc chain reproduce hiện tại]
+# Sparse-only 0.8153 (dense TẮT mặc định — step cần dense tự override).
+# Đã chứng minh: zero-shot dense (0.7698/0.7923) thua sparse → fine-tune là đích.
+# Base dữ liệu cho mining + mọi phép thử benchmark step trong kaggle_cli.
 seed: 2026
 data:
   documents: data/legalir/selected_contexts

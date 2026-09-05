@@ -39,7 +39,7 @@ NEG_RANDOM_PER_QUESTION = 1
 
 
 def main() -> None:
-    config = load_config("configs/ir_baseline.yaml", [])
+    config = load_config("configs/legacy_sparse.yaml", [])
     source_path = ROOT / "artifacts" / "training_pairs.jsonl"
     dev_path = ROOT / "data" / "legalir" / "dev_500.json"
     out_artifacts = ROOT / "artifacts" / "training_pairs_v4.jsonl"

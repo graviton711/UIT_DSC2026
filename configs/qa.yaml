@@ -1,4 +1,8 @@
-# ROLE: QA Task 2 competitive — STALE: QA on hold, chưa sync với pipeline nào đang chạy (dense Qwen3-Embedding-0.6B chưa được benchmark trên Task 2).
+# QA Task 2 — competitive (generator LoRA).
+# STALE: QA on hold — chưa sync với pipeline nào đang chạy (dense
+# Qwen3-Embedding-0.6B chưa được benchmark trên Task 2).
+# Dùng cho: prepare-sft / train-generator / predict / validate QA.
+# Muốn zero-shot base model: --override generation.model_path=Qwen/Qwen3-1.7B.
 seed: 2026
 data:
   documents: data/legalqa/selected_contexts
@@ -34,7 +38,9 @@ reranker:
 generation:
   type: transformer
   architecture: causal
-  model_path: Qwen/Qwen3-1.7B
+  # LoRA adapter train bằng train-generator (output default cùng path) —
+  # muốn zero-shot base model thì override generation.model_path=Qwen/Qwen3-1.7B
+  model_path: artifacts/models/qa-lora
   chat_template: true
   top_documents: 4
   max_passage_chars: 3500
@@ -45,3 +51,6 @@ generation:
 memory:
   enabled: true
   threshold: 0.95
+output:
+  # submission.zip mặc định cho lệnh predict/validate QA (không cần --submission)
+  submission: submissions/qa/submission.zip

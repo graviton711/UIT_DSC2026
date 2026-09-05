@@ -27,12 +27,12 @@ import zipfile
 from pathlib import Path
 
 # ==== GENERATED CONFIG — kaggle_cli.py replace các placeholder (json.dumps) ====
-B64_ZIP = __B64_ZIP__  # noqa: F821
-MODULE = __MODULE__  # noqa: F821  — "ir" hoặc "qa"
-ARGS = __ARGS__  # noqa: F821  — list[str]
-MOUNTS = __MOUNTS__  # noqa: F821  — list str: "data", "out-index", "out-reranker"
-ENV_VARS = __ENV_VARS__  # noqa: F821  — list[(key, value)] từ .env (gồm KAGGLE_*)
-PUSH_DATASET = __PUSH_DATASET__  # noqa: F821  — None hoặc "out-index"/"out-reranker"
+B64_ZIP = __B64_ZIP__  # type: ignore  # noqa: F821
+MODULE = __MODULE__  # type: ignore  # noqa: F821  — "ir" hoặc "qa"
+ARGS = __ARGS__  # type: ignore  # noqa: F821  — list[str]
+MOUNTS = __MOUNTS__  # type: ignore  # noqa: F821  — list str: "data", "out-index", "out-reranker"
+ENV_VARS = __ENV_VARS__  # type: ignore  # noqa: F821  — list[(key, value)] từ .env (gồm KAGGLE_*)
+PUSH_DATASET = __PUSH_DATASET__  # type: ignore  # noqa: F821  — None hoặc "out-index"/"out-reranker"
 for _env_key, _env_value in ENV_VARS:
     os.environ.setdefault(_env_key, _env_value)
 
@@ -143,7 +143,7 @@ def setup_layout() -> None:
     if "data" in MOUNTS:
         data_input = find_input("legalir-data")
         if data_input is None:
-            LOGGER.warning("Không mount được legalir-data — chỉ có data/sample")
+            LOGGER.warning("Không mount được legalir-data — không có data — kernel sẽ thiếu corpus")
             log_input_tree()
         else:
             for name in ("legalir", "legalqa"):
@@ -197,20 +197,6 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-pairs-v3 → artifacts/training_pairs_v3.jsonl")
         else:
             LOGGER.warning("Không mount được legalir-out-pairs-v3 — thiếu training pairs v3")
-    if "out-pairs-v4" in MOUNTS:
-        source = find_input("legalir-out-pairs-v4")
-        if source is not None:
-            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
-            LOGGER.info("Copy out-pairs-v4 → artifacts/training_pairs_v4.jsonl")
-        else:
-            LOGGER.warning("Không mount được legalir-out-pairs-v4 — thiếu training pairs v4")
-    if "out-pairs-v5" in MOUNTS:
-        source = find_input("legalir-out-pairs-v5")
-        if source is not None:
-            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
-            LOGGER.info("Copy out-pairs-v5 → artifacts/training_pairs_v5.jsonl")
-        else:
-            LOGGER.warning("Không mount được legalir-out-pairs-v5 — thiếu training pairs v5")
     if "out-rankings" in MOUNTS:
         source = find_input("legalir-out-rankings")
         if source is not None:
@@ -232,24 +218,6 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-reranker-micro → artifacts/models/")
         else:
             LOGGER.warning("Không mount được legalir-out-reranker-micro — bắt đầu không có model micro")
-    if "out-reranker-micro-v4" in MOUNTS:
-        source = find_input("legalir-out-reranker-micro-v4")
-        if source is not None:
-            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
-            LOGGER.info("Copy out-reranker-micro-v4 → artifacts/models/")
-        else:
-            LOGGER.warning(
-                "Không mount được legalir-out-reranker-micro-v4 — bắt đầu không có model micro v4"
-            )
-    if "out-reranker-micro-v5" in MOUNTS:
-        source = find_input("legalir-out-reranker-micro-v5")
-        if source is not None:
-            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
-            LOGGER.info("Copy out-reranker-micro-v5 → artifacts/models/")
-        else:
-            LOGGER.warning(
-                "Không mount được legalir-out-reranker-micro-v5 — bắt đầu không có model micro v5"
-            )
 
 
 def install_deps() -> None:
@@ -263,7 +231,10 @@ def install_deps() -> None:
     packages = [
         "peft",
         "accelerate",
-        "transformers",
+        # <5: TrainingArguments mất group_by_length ở 5.x (khớp pin pyproject).
+        # Image Kaggle có thể bump lên 5.x bất cứ lúc nào — không pin là crash
+        # train-transformer giữa production run.
+        "transformers>=4.51,<5",
         "datasets",
         "faiss-cpu",
         "sentence-transformers",
@@ -280,18 +251,14 @@ def run_job() -> int:
     # launch 1 process nếu máy có 1 GPU. Các steps khác (evaluate/predict/
     # audit) vẫn single-process — chạy DDP sẽ nhân đôi công việc vô ích.
     is_migrate = bool(ARGS) and ARGS[0] == "migrate-datasets"
-    is_diag = bool(ARGS) and ARGS[0] == "diagnose-download"
     is_ltr = bool(ARGS) and ARGS[0] == "train-ltr"
     is_eval_candidates = bool(ARGS) and ARGS[0] == "eval-candidates-dev"
-    is_pyvi = bool(ARGS) and ARGS[0] == "pyvi-tokenize"
+    is_llm_smoke = bool(ARGS) and ARGS[0] == "llm-fixer-smoke"
     is_training = bool(ARGS) and ARGS[0] == "train-transformer"
     if is_migrate:
         # Migration datasets giữa accounts — script độc lập đọc env
         # (KAGGLE_* = acc đích, MIGRATE_SOURCE_* = acc nguồn từ .env).
         command = [sys.executable, str(PROJECT_DIR / "scripts" / "kaggle_migrate.py")]
-    elif is_diag:
-        # Micro-kernel chẩn đoán download/unzip trên kernel (CPU, không mount).
-        command = [sys.executable, str(PROJECT_DIR / "scripts" / "kaggle_diagnose_download.py")]
     elif is_ltr:
         # LTR combiner — train LightGBM OOF trên rankings dump (CPU).
         command = [sys.executable, str(PROJECT_DIR / "scripts" / "train_ltr.py")]
@@ -303,12 +270,12 @@ def run_job() -> int:
             str(PROJECT_DIR / "scripts" / "eval_candidates_dev.py"),
             *ARGS[1:],
         ]
-    elif is_pyvi:
-        # Pyvi tokenize toàn corpus + eval paired dev 500 — script độc lập;
-        # args sau tên step truyền thẳng cho script.
+    elif is_llm_smoke:
+        # LLM fixer smoke (3 miss + 2 control, Qwen3-1.7B thinking) — script
+        # độc lập, 1 GPU; args sau tên step truyền thẳng cho script.
         command = [
             sys.executable,
-            str(PROJECT_DIR / "scripts" / "pyvi_segment_corpus.py"),
+            str(PROJECT_DIR / "scripts" / "llm_fixer_smoke.py"),
             *ARGS[1:],
         ]
     elif is_training:
@@ -333,14 +300,9 @@ _MOUNT_SKIP: dict[str, tuple[str, ...]] = {
     "out-lexical": ("dense_cache",),
     "out-pairs": ("training_pairs.jsonl",),
     "out-pairs-v3": ("training_pairs_v3.jsonl", "training_pairs_v3_full.jsonl"),
-    "out-pairs-v4": ("training_pairs_v4.jsonl",),
-    "out-pairs-v5": ("training_pairs_v5.jsonl",),
-    "out-rankings": ("rankings_dev_full.json",),
-    "out-pyvi": ("pyvi_segments.jsonl",),
+    "out-rankings": ("rankings_dev_full.json", "ltr_oof_orders.json"),
     "out-reranker": ("models/reranker-lora",),
     "out-reranker-micro": ("models/reranker-lora-micro",),
-    "out-reranker-micro-v4": ("models/reranker-lora-micro-v4",),
-    "out-reranker-micro-v5": ("models/reranker-lora-micro-v5",),
 }
 
 
@@ -354,8 +316,8 @@ def collect_outputs() -> None:
         source = PROJECT_DIR / name
         if source.is_dir() and any(source.iterdir()):
 
-            def _ignore(directory: str, entries: list[str]) -> list[str]:
-                if Path(directory) != source:
+            def _ignore(directory: str, entries: list[str], _source: Path = source) -> list[str]:
+                if Path(directory) != _source:
                     return []
                 return [entry for entry in entries if entry in skip_top_level]
 
@@ -382,6 +344,7 @@ def _resolve_username() -> str:
             encoding="utf-8",
             errors="replace",
             timeout=60,
+            check=False,
         )
         text = result.stdout or ""
         start = text.find("[")
@@ -391,8 +354,8 @@ def _resolve_username() -> str:
                 ref = item.get("ref") or ""
                 if "/" in ref:
                     return ref.split("/", 1)[0]
-    except Exception:  # noqa: BLE001 — fallback chịu lỗi mọi thứ, rỗng là skip
-        pass
+    except Exception:  # fallback chịu lỗi mọi thứ, log DEBUG rồi trả rỗng
+        LOGGER.debug("Suy username từ kaggle CLI thất bại — trả rỗng", exc_info=True)
     return ""
 
 
@@ -405,14 +368,9 @@ def push_dataset(name: str) -> None:
         "out-lexical": "legalir-out-lexical",
         "out-pairs": "legalir-out-pairs",
         "out-pairs-v3": "legalir-out-pairs-v3",
-        "out-pairs-v4": "legalir-out-pairs-v4",
-        "out-pairs-v5": "legalir-out-pairs-v5",
         "out-rankings": "legalir-out-rankings",
-        "out-pyvi": "legalir-out-pyvi",
         "out-reranker": "legalir-out-reranker",
         "out-reranker-micro": "legalir-out-reranker-micro",
-        "out-reranker-micro-v4": "legalir-out-reranker-micro-v4",
-        "out-reranker-micro-v5": "legalir-out-reranker-micro-v5",
     }[name]
     owner = _resolve_username()
     if not owner:
@@ -446,19 +404,7 @@ def push_dataset(name: str) -> None:
         sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v3.jsonl"]
         sources = [s for s in sources if s.is_file()]
         title = "LegalIR reranker training pairs v3"
-    elif name == "out-pairs-v4":
-        sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v4.jsonl"]
-        sources = [s for s in sources if s.is_file()]
-        title = "LegalIR reranker training pairs v4"
-    elif name == "out-pairs-v5":
-        sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v5.jsonl"]
-        sources = [s for s in sources if s.is_file()]
-        title = "LegalIR reranker training pairs v5"
-    elif name == "out-reranker" or name in (
-        "out-reranker-micro",
-        "out-reranker-micro-v4",
-        "out-reranker-micro-v5",
-    ):
+    elif name == "out-reranker" or name == "out-reranker-micro":
         # Keep the dataset layout `models/reranker-lora/...`; mounting it into
         # PROJECT_DIR/artifacts restores the CLI path
         # `artifacts/models/reranker-lora` used by predict-ir-rerank.

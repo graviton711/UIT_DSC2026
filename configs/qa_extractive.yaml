@@ -1,4 +1,5 @@
-# ROLE: QA Task 2 base extractive (không dense, không reranker) — training/mining cho QA.
+# QA Task 2 — base extractive (không dense, không reranker).
+# Tham chiếu baseline; dùng cho inspect + training/mining của QA.
 seed: 2026
 data:
   documents: data/legalqa/selected_contexts

@@ -1,0 +1,89 @@
+# =====================================================================================
+# PRODUCTION — Task 1 LegalIR, toàn bộ chain reproduce dùng CHUNG file này.
+# (05/09: gộp 6 file ir_mine/index/train/preltr/ltr/champion — mỗi bước đọc đúng
+# section của mình, command nào cũng chỉ `--config configs/production.yaml`.)
+#
+# Bước → section đọc:
+#   mine-negatives    → data + retrieval (dense BỊ code tắt bắt buộc — mining
+#                       protocol sparse-only) + training.pairs_path
+#   index-dense       → data + retrieval.dense + indexing.db_path
+#   train-transformer → training.* (LoRA full-v3, 2,351 steps = 1 epoch)
+#   evaluate (dump)   → data.dev_questions + retrieval + reranker (ltr_model BỊ
+#                       code bỏ bắt buộc — dump luôn pre-LTR, so paired sạch)
+#                       + output.rankings_out
+#   train_ltr.py      → data.dev_questions + ltr.*
+#   predict/validate  → tất cả + reranker.ltr_model + output.submission
+# =====================================================================================
+seed: 2026
+
+data:
+  documents: data/legalir/selected_contexts
+  train_questions: data/legalir/train_rest.json   # sinh bằng scripts/split_dev.py (loại dev 500 khỏi mining — chống leak)
+  dev_questions: data/legalir/dev_500.json        # gate + dump rankings + train LTR
+  test_questions: data/legalir/public_test/public-official.json
+
+retrieval:
+  word_weight: 0.55
+  char_weight: 0.35
+  reference_weight: 0.10
+  metadata_weight: 0.10
+  word_ngram_range: [1, 2]
+  char_ngram_range: [3, 5]
+  chunking:
+    max_chars: 3500
+    overlap_chars: 250
+  max_word_features: 250000
+  max_char_features: 350000
+  candidate_k: 250
+  dense:
+    enabled: true
+    model: AITeamVN/Vietnamese_Embedding_v2
+    weight: 0.4            # fusion RRF query-time; index step không dùng weight
+    batch_size: 64         # encode corpus (index step); query encode cùng giá trị — throughput knob
+    max_length: 512
+    fusion: rrf
+
+indexing:
+  db_path: artifacts/index/legal.duckdb
+
+reranker:
+  type: transformer
+  model_path: artifacts/models/reranker-lora
+  candidate_k: 40
+  batch_size: 16
+  max_length: 2048
+  chunk_k: 5
+  retrieval_blend: 0.25
+  ltr_model: artifacts/ltr_rerank_cross_fullv3.txt   # chỉ predict đọc; evaluate tự bỏ (pre-LTR)
+
+training:
+  pairs_path: artifacts/training_pairs_v3.jsonl    # output của mine-negatives, input của train
+  output: artifacts/models/reranker-lora
+  base_model: BAAI/bge-reranker-v2-m3
+  epochs: 1.0
+  max_length: 2048
+  batch_size: 8
+  gradient_accumulation: 1
+  max_steps: 2351
+  save_steps: 400
+  save_total_limit: 2
+  gradient_checkpointing: true
+  group_by_length: true
+  pos_per_question: 1
+  neg_hard_per_question: 5
+  neg_random_per_question: 0
+
+ltr:
+  rankings: artifacts/rankings_dev_full.json       # dump của bước evaluate
+  save_model: artifacts/ltr_rerank_cross_fullv3.txt
+  oof_out: artifacts/ltr_oof_orders.json           # bản đồ miss OOF (đầu vào LLM fixer)
+  cross_variant: v3
+  folds: 5
+
+output:
+  rankings_out: artifacts/rankings_dev_full.json
+  # BTC chấm 0 nếu bất kỳ câu hỏi nào trả hơn 5 document_id.
+  top_k: 5
+  minimum_documents: 3
+  maximum_documents: 5
+  submission: submissions/ir/submission.zip

@@ -12,7 +12,7 @@ Output:
     bảng Recall@K 2 luồng in ra log (macro per-question |rel ∩ top-K| / |rel|)
     + đếm số câu có ≥1 gold ngoài từng mốc + dump `artifacts/candidates_dev.json`.
 
-Hybrid đi ĐÚNG code path production: RetrievalPipeline (ir_competitive, reranker
+Hybrid đi ĐÚNG code path production: RetrievalPipeline (legacy_hybrid, reranker
 ép `none`, ltr_model bỏ nếu có) → `pipeline.predict()` = RRF(sparse, dense) —
 cùng công thức `ranking.py`. Sparse-only chấm song song từ CÙNG LexicalRetriever
 (`score_all` + `metadata_scores_all`) với weights config — không đụng code
@@ -32,17 +32,17 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from legal.retrieval.pipeline import RetrievalPipeline  # noqa: E402
-from legal.utils.config import load_config, project_path  # noqa: E402
-from legal.utils.data import load_documents, load_questions  # noqa: E402
-from legal.utils.logging import get_logger, setup_logging  # noqa: E402
+from legal.retrieval.pipeline import RetrievalPipeline
+from legal.utils.config import load_config, project_path
+from legal.utils.data import load_documents, load_questions
+from legal.utils.logging import get_logger, setup_logging
 
 DEFAULT_CUTOFFS = (5, 10, 20, 30, 40, 50, 60, 80, 100, 150, 250)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--config", default="configs/ir_competitive.yaml")
+    parser.add_argument("--config", default="configs/legacy_hybrid.yaml")
     parser.add_argument("--questions", default="data/legalir/dev_500.json")
     parser.add_argument("--cutoffs", default=",".join(str(c) for c in DEFAULT_CUTOFFS))
     parser.add_argument("--max-questions", type=int, default=None)

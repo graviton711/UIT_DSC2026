@@ -1,0 +1,36 @@
+{
+  // Pylance/pyright đọc config này (editor + CLI).
+  // - venv trỏ .venv: hết "could not be resolved" cho numpy/torch/...
+  // - basic mode: bỏ strict-Optional noise (codebase style mutate-trong-fit)
+  // - reportMissingTypeStubs off: sklearn/vllm không ship stubs — 90% diagnostics
+  //   còn lại là false alarm từ stubless libs, không phải bug.
+  "typeCheckingMode": "basic",
+  "venvPath": ".",
+  "venv": ".venv",
+  "reportUndefinedVariable": "error",
+  "reportPossiblyUnboundVariable": "error",
+  "reportMissingTypeStubs": false,
+  // Stub-noise: sklearn/transformers/vllm không ship type stubs — các rule
+  // type-argument sinh hàng trăm false alarm trên API đúng runtime.
+  "reportArgumentType": "none",
+  "reportAttributeAccessIssue": "none",
+  "reportCallIssue": "none",
+  "reportOperatorIssue": "none",
+  "reportAssignmentType": "none",
+  "reportOptionalMemberAccess": "none",
+  "reportOptionalSubscript": "none",
+  "reportOptionalOperand": "none",
+  "reportOptionalIterable": "none",
+  "reportIndexIssue": "none",
+  "exclude": [
+    "data",
+    "artifacts",
+    "kaggle",
+    "submissions",
+    ".uv-cache",
+    ".venv",
+    ".cache",
+    ".git",
+    "**/__pycache__"
+  ]
+}

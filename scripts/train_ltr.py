@@ -9,7 +9,7 @@ Chạy trên KERNEL CPU (step `train-ltr`):
 Input:
     artifacts/rankings_dev_full.json  — dump từ step `dump-rankings-dev` (mount out-rankings)
     data/legalir/dev_500.json         — labels
-    documents                         — theo config ir_baseline.yaml (cho pair_features)
+    documents                         — theo config configs/production.yaml (cho pair_features)
 
 Đánh giá: OOF 5-fold (mỗi câu được xếp bởi model KHÔNG thấy nó) → recall@5
 paired vs thứ tự gốc của dump. Gate: +0.3 ròng mới tích hợp inference.
@@ -34,11 +34,14 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from legal.retrieval.ltr import cross_candidate_block, feature_names  # noqa: E402
-from legal.retrieval.ltr import unique_feature_names  # noqa: E402
-from legal.utils.config import load_config, project_path  # noqa: E402
-from legal.utils.data import load_documents, load_questions  # noqa: E402
-from legal.utils.logging import get_logger, setup_logging  # noqa: E402
+from legal.retrieval.ltr import (
+    cross_candidate_block,
+    feature_names,
+    unique_feature_names,
+)
+from legal.utils.config import load_config, project_path
+from legal.utils.data import load_documents, load_questions
+from legal.utils.logging import get_logger, setup_logging
 
 SCORE_KEYS = ("score", "lexical_score", "dense_score", "reference_score",
               "metadata_score", "reranker_score")
@@ -47,7 +50,7 @@ SCORE_KEYS = ("score", "lexical_score", "dense_score", "reference_score",
 # tự invalid; vụ 02/09: vòng lặp đổi giữ nguyên số cột → cache phục vụ sai.
 # Variant retest v4/v31: kết luận cũ (0.9437) void — đo trên vòng lặp mất guard.
 FEATURE_VERSION = "v3-guard-1"
-CROSS_VARIANTS = {"v3": None, "v31": "v31-retest-1", "v4": "v4-retest-1"}
+CROSS_VARIANTS = {"v3": None, "v31": "v31-retest-1", "v4": "v4-retest-1", "v32": "v32-vintage-1"}
 
 
 def variant_feature_version(cross_variant: str) -> str:
@@ -61,13 +64,15 @@ def recall_at_k(order_ids: list[str], relevant: set[str], k: int = 5) -> float:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--rankings", default="artifacts/rankings_dev_full.json")
-    parser.add_argument("--questions", default="data/legalir/dev_500.json")
-    parser.add_argument("--config", default="configs/ir_baseline.yaml")
-    parser.add_argument("--folds", type=int, default=5)
-    parser.add_argument("--save-model", default="artifacts/ltr_rerank.txt",
+    parser.add_argument("--rankings")
+    parser.add_argument("--questions")
+    parser.add_argument("--config", default="configs/production.yaml")
+    parser.add_argument("--folds", type=int)
+    parser.add_argument("--save-model",
                         help="Đường dẫn booster final (train trên toàn bộ câu)")
-    parser.add_argument("--cross-variant", choices=sorted(CROSS_VARIANTS), default="v3",
+    parser.add_argument("--oof-out",
+                        help="Bản đồ miss OOF (mặc định artifacts/ltr_oof_orders.json)")
+    parser.add_argument("--cross-variant", choices=sorted(CROSS_VARIANTS),
                         help="v3 chuẩn (6 cross) | v31 (+title_jaccard_head1) | v4 (+contained_by_ratio, family_size, title_jaccard_head1) — retest trên code đã fix guard")
     parser.add_argument("--no-feature-cache", action="store_true",
                         help="Bỏ qua/ghi đè feature cache (bật khi đổi code features)")
@@ -82,9 +87,26 @@ def main() -> None:
         logger.error("Thiếu lightgbm — đã có trong install_deps của runtime")
         sys.exit(1)
 
+    config = load_config(ROOT / args.config, [])
+    ltr_config: dict = config.get("ltr", {}) or {}
+
+    def resolve(flag_value, config_key: str, default):
+        """3 tầng: CLI flag (nếu truyền) > config ltr.* > default."""
+        if flag_value is not None:
+            return flag_value
+        return ltr_config.get(config_key, default)
+
+    args.rankings = resolve(args.rankings, "rankings", "artifacts/rankings_dev_full.json")
+    args.questions = resolve(
+        args.questions, "questions", config.get("data", {}).get("dev_questions", "data/legalir/dev_500.json")
+    )
+    args.folds = resolve(args.folds, "folds", 5)
+    args.save_model = resolve(args.save_model, "save_model", "artifacts/ltr_rerank.txt")
+    args.cross_variant = resolve(args.cross_variant, "cross_variant", "v3")
+    args.oof_out = resolve(args.oof_out, "oof_out", "artifacts/ltr_oof_orders.json")
+
     rankings = json.loads((ROOT / args.rankings).read_text(encoding="utf-8"))
     questions = load_questions(ROOT / args.questions, require_labels=True)
-    config = load_config(ROOT / args.config, [])
     documents = load_documents(project_path(config, config["data"]["documents"]))
     documents_by_id = {d.document_id: d for d in documents}
 
@@ -106,6 +128,11 @@ def main() -> None:
         f"ltr_features_{feature_version}_{dump_digest}_{labels_digest}.pkl"
     )
     cache_hit = False
+    groups: list[list[list[float]]] = []
+    labels: list[list[int]] = []
+    group_questions: list = []
+    skipped = 0
+    outside_questions: list[str] = []  # gold ngoài candidates — bucket outside
     if cache_path.exists() and not args.no_feature_cache:
         import joblib
 
@@ -127,7 +154,7 @@ def main() -> None:
     if not cache_hit:
         groups, labels, group_questions = [], [], []
         skipped = 0
-        outside_questions: list[str] = []  # gold ngoài candidates — bucket outside
+        outside_questions = []
         features_started = time.perf_counter()
         for q_index, question in enumerate(questions, start=1):
             rows = rankings.get(question.question_id)
@@ -201,7 +228,7 @@ def main() -> None:
         "seed": 2026,
     }
 
-    def train_ranker(x: np.ndarray, y: np.ndarray, group: np.ndarray) -> "lgb.Booster":
+    def train_ranker(x: np.ndarray, y: np.ndarray, group: np.ndarray) -> lgb.Booster:
         # feature_name PHẢI qua constructor của Dataset — truyền qua params chỉ
         # sinh UserWarning "will be ignored" và model file mất tên feature.
         dataset = lgb.Dataset(x, label=y, group=group,
@@ -266,10 +293,10 @@ def main() -> None:
             }
 
     base = float(np.mean(baseline_recalls))
-    ltr = float(np.mean(ltr_recalls))
-    gain = ltr - base
+    ltr_recall = float(np.mean(ltr_recalls))
+    gain = ltr_recall - base
     logger.info("recall@5 baseline = %.4f", base)
-    logger.info("recall@5 LTR-OOF  = %.4f", ltr)
+    logger.info("recall@5 LTR-OOF  = %.4f", ltr_recall)
     logger.info("GAIN ròng = %+.4f (rescued %d / lost %d)", gain, len(rescued), len(lost))
     verdict = "ĐẠT — tích hợp inference" if gain >= 0.003 else "KHÔNG ĐẠT — ghi nhận, sang lever kế"
     logger.info("Gate +0.3: %s", verdict)
@@ -281,11 +308,12 @@ def main() -> None:
     total_miss = sum(buckets.values())
     logger.info("Miss map OOF (honest): %d/%d câu miss → %s",
                 total_miss, len(questions), buckets)
-    out_orders = ROOT / "artifacts" / "ltr_oof_orders.json"
+    out_orders = ROOT / args.oof_out
+    out_orders.parent.mkdir(parents=True, exist_ok=True)
     out_orders.write_text(
         json.dumps(
             {
-                "oof_recall_at_5": round(ltr, 4),
+                "oof_recall_at_5": round(ltr_recall, 4),
                 "baseline_recall_at_5": round(base, 4),
                 "miss_buckets": buckets,
                 "questions": oof_records,

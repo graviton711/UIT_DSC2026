@@ -229,6 +229,16 @@ Trình tự giả thuyết → kết quả → quyết định (chi tiết số 
   gate-eval luôn `--rankings-out` trong cùng kernel (tên file riêng chống đè
   dump champion); đo runtime bằng benchmark trước mọi train dài — hết thời
   ước lượng.
+- **02/09 (tối)** **LTR-v3.2 vintage features — FAIL, đóng sổ** (0 GPU, ~10'):
+  3 features same-instrument (`newer_same_instrument` / `same_instrument_count`
+  / `is_oldest_same_instrument` — jaccard 2 tầng 0.70/0.60+doc_type, năm suy
+  title riêng `_title_year` tránh silent-drift v3; v3 bit-identical verified
+  trên dump mới). Signal đúng hướng trên đích (98184: gold newer 1 < blk 2;
+  157372 sau `_title_year`: gold 0 < blk 1; 167426: blk oldest=1) nhưng
+  **OOF 0.9437 < 0.9518** (lost 8 — cũ 7), model không dùng 3 cột mới
+  (importance top-10 không có). Bài học: tín hiệu đích đúng ≠ model học được —
+  v4 (sibling) và v32 (vintage) cùng chết vì cùng pattern: LTR 20K rows quá
+  mỏng cho feature thưa. Nhóm vintage/sửa-đổi chuyển sang LLM fixer.
 
 ## 7. Sweep N chunk candidate (chunk-level mining)
 

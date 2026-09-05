@@ -68,7 +68,7 @@ def _die(message: str) -> None:
 def run(cmd: list[str], env: dict[str, str], cwd: str | None = None) -> subprocess.CompletedProcess[str]:
     env = {**env, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
     return subprocess.run(cmd, env=env, cwd=cwd, text=True, encoding="utf-8",
-                          errors="replace", capture_output=True)
+                          errors="replace", capture_output=True, check=False)
 
 
 def creds_env(user: str | None, token: str) -> dict[str, str]:

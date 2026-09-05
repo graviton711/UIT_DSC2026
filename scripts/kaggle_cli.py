@@ -48,30 +48,10 @@ GPU = os.getenv("KAGGLE_GPU", "NvidiaTeslaT4")
 POLL_INTERVAL = 60
 
 # module, args, timeout_h, use_gpu, mounts, push_dataset_name — args chạy nguyên vẹn như local.
-# verify dùng reranker.type=none vì smoke chỉ kiểm tra luồng cơ bản.
 STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
-    "verify": (
-        "ir",
-        "evaluate --config configs/ir_smoke.yaml --override reranker.type=none",
-        1,
-        False,
-        ["data"],
-        None,
-    ),
-    "verify-gpu": (
-        "ir",
-        (
-            "index-dense --config configs/ir_smoke.yaml "
-            "--override reranker.type=none --override retrieval.dense.enabled=true"
-        ),
-        1,
-        True,
-        ["data"],
-        None,
-    ),
     "evaluate-sparse": (
         "ir",
-        "evaluate --config configs/ir_baseline.yaml --override reranker.type=none",
+        "evaluate --config configs/legacy_sparse.yaml --override reranker.type=none",
         3,
         False,
         ["data"],
@@ -80,7 +60,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     "evaluate-sparse-candidates": (
         "ir",
         (
-            "evaluate-candidates --config configs/ir_baseline.yaml "
+            "evaluate-candidates --config configs/legacy_sparse.yaml "
             "--override reranker.type=none "
             "--cutoffs 5,10,20,30,40,50,60,80,100,150,250"
         ),
@@ -88,17 +68,6 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         False,
         ["data"],
         None,
-    ),
-    "pyvi-tokenize": (
-        # Pyvi word-segmentation toàn corpus (multiprocessing) → dataset
-        # out-pyvi; cùng kernel eval paired dev 500 sparse-only (regex cached
-        # vs pyvi, char channel giữ nguyên). Gate integrate: pyvi @40 > baseline.
-        "ir",
-        "pyvi-tokenize --questions data/legalir/dev_500.json",
-        6,
-        True,
-        ["data", "out-lexical"],
-        "out-pyvi",
     ),
     "eval-candidates-dev": (
         # Đo candidate Recall@K dev 500 — sparse-only vs hybrid RRF trong 1
@@ -112,34 +81,9 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-index", "out-lexical"],
         None,
     ),
-    "evaluate-qwen-reranker": (
-        "ir",
-        (
-            "evaluate --config configs/ir_baseline.yaml "
-            "--override reranker.type=qwen "
-            "--override reranker.model_path=Qwen/Qwen3-Reranker-0.6B "
-            "--override reranker.candidate_k=80 "
-            "--override reranker.batch_size=2 "
-            "--override reranker.max_length=2048 "
-            "--override reranker.passage_max_chars=4500 "
-            "--override reranker.max_content_chars=1000000"
-        ),
-        8,
-        True,
-        ["data"],
-        None,
-    ),
-    "cross-validate-reranker": (
-        "ir",
-        "cross-validate --config configs/ir_baseline.yaml --folds 5",
-        6,
-        False,
-        ["data"],
-        None,
-    ),
     "mine-reranker-pairs": (
         "ir",
-        "mine-negatives --config configs/ir_baseline.yaml --output artifacts/training_pairs.jsonl",
+        "mine-negatives --config configs/legacy_sparse.yaml --output artifacts/training_pairs.jsonl",
         4,
         False,
         ["data"],
@@ -147,7 +91,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     ),
     "sweep-chunk-n": (
         "ir",
-        "mine-negatives --config configs/ir_baseline.yaml --sweep --max-questions 1000",
+        "mine-negatives --config configs/legacy_sparse.yaml --sweep --max-questions 1000",
         1,
         False,
         ["data"],
@@ -181,16 +125,23 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["out-pairs"],
         None,
     ),
-    "index-dense": (
+    "llm-fixer-smoke": (
+        # Smoke LLM fixer: 3 câu miss (157372 vintage / 50608 sibling /
+        # 115494 khung-con) + 2 control, Qwen3-1.7B thinking, 2 lượt đảo
+        # thứ tự — quyết định sống/chết lever trước khi chi tier-1 (~1h).
+        # out-rankings cung cấp dump + oof orders (champion 0.9343).
         "ir",
-        (
-            "index-dense --config configs/ir_baseline.yaml "
-            "--override retrieval.dense.enabled=true "
-            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
-            "--override retrieval.dense.weight=0.7 "
-            "--override retrieval.dense.max_length=512 "
-            "--override retrieval.dense.batch_size=64"
-        ),
+        "llm-fixer-smoke --k 20",
+        2,
+        True,
+        ["data", "out-rankings"],
+        None,
+    ),
+    "index-dense": (
+        # Section production (retrieval.dense) — model/maxlen/batch khớp bộ
+        # override cũ; weight không tham gia fingerprint index (chỉ fusion-time).
+        "ir",
+        "index-dense --config configs/production.yaml",
         3,
         True,
         ["data"],
@@ -199,7 +150,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     "index-dense-smoke": (
         "ir",
         (
-            "index-dense --config configs/ir_baseline.yaml "
+            "index-dense --config configs/legacy_sparse.yaml "
             "--override retrieval.dense.enabled=true "
             "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
             "--override retrieval.dense.weight=0.7 "
@@ -228,14 +179,10 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         None,
     ),
     "train-reranker": (
+        # Hyperparams sống trong configs/production.yaml (dùng chung local) —
+        # 2,351 steps = 1 epoch pairs v3 không dev; runtime 2.13h đo được.
         "ir",
-        (
-            "train-transformer --pairs artifacts/training_pairs_v3.jsonl "
-            "--output artifacts/models/reranker-lora --max-length 2048 "
-            "--gradient-checkpointing --group-by-length --max-steps 2351 --batch-size 8 "
-            "--gradient-accumulation 1 --save-steps 400 "
-            "--pos-per-question 1 --neg-hard-per-question 5 --neg-random-per-question 0"
-        ),
+        "train-transformer --config configs/production.yaml",
         10,
         True,
         ["data", "out-pairs-v3"],
@@ -255,24 +202,10 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-pairs-v3"],
         "out-reranker-micro",
     ),
-    "train-reranker-micro-v4": (
-        "ir",
-        (
-            "train-transformer --pairs artifacts/training_pairs_v4.jsonl "
-            "--output artifacts/models/reranker-lora-micro-v4 --max-length 2048 "
-            "--gradient-checkpointing --max-steps 1045 --batch-size 8 "
-            "--gradient-accumulation 1 --save-steps 400 "
-            "--pos-per-question 2 --neg-hard-per-question 5 --neg-random-per-question 1"
-        ),
-        8,
-        True,
-        ["data", "out-pairs-v4"],
-        "out-reranker-micro-v4",
-    ),
     "eval-ir-reranker-dev": (
         "ir",
         (
-            "evaluate --config configs/ir_baseline.yaml "
+            "evaluate --config configs/legacy_sparse.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro "
             "--override reranker.candidate_k=40 "
@@ -289,7 +222,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     "eval-ir-reranker-dev-maxp": (
         "ir",
         (
-            "evaluate --config configs/ir_baseline.yaml "
+            "evaluate --config configs/legacy_sparse.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro "
             "--override reranker.candidate_k=40 "
@@ -304,28 +237,10 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-reranker-micro"],
         None,
     ),
-    "eval-ir-reranker-dev-maxp-v4": (
-        "ir",
-        (
-            "evaluate --config configs/ir_baseline.yaml "
-            "--override reranker.type=transformer "
-            "--override reranker.model_path=artifacts/models/reranker-lora-micro-v4 "
-            "--override reranker.candidate_k=40 "
-            "--override reranker.batch_size=8 "
-            "--override reranker.max_length=2048 "
-            "--override reranker.retrieval_blend=0.25 "
-            "--override reranker.chunk_k=3 "
-            "--questions data/legalir/dev_500.json"
-        ),
-        3,
-        True,
-        ["data", "out-reranker-micro-v4"],
-        None,
-    ),
     "eval-ir-reranker-dev-maxp-hybrid": (
         "ir",
         (
-            "evaluate --config configs/ir_competitive.yaml "
+            "evaluate --config configs/legacy_hybrid.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro "
             "--override reranker.candidate_k=40 "
@@ -348,7 +263,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     "eval-ir-reranker-dev-maxp-hybrid-smoke": (
         "ir",
         (
-            "evaluate --config configs/ir_competitive.yaml "
+            "evaluate --config configs/legacy_hybrid.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro "
             "--override reranker.candidate_k=40 "
@@ -371,7 +286,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     "debug-dense-fusion": (
         "ir",
         (
-            "debug-dense-fusion --config configs/ir_baseline.yaml "
+            "debug-dense-fusion --config configs/legacy_sparse.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro "
             "--override reranker.candidate_k=40 "
@@ -395,7 +310,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     "audit-ir-dev": (
         "ir",
         (
-            "audit --config configs/ir_baseline.yaml "
+            "audit --config configs/legacy_sparse.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro "
             "--override reranker.candidate_k=40 "
@@ -414,7 +329,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     "audit-ir-reranker-dev-maxp-hybrid": (
         "ir",
         (
-            "audit --config configs/ir_competitive.yaml "
+            "audit --config configs/legacy_hybrid.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro "
             "--override reranker.candidate_k=40 "
@@ -441,7 +356,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         # pre-LTR 26/08 đã stale, quyết định lever kế (scorer vs candidates).
         "ir",
         (
-            "audit --config configs/ir_competitive.yaml "
+            "audit --config configs/legacy_hybrid.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro "
             "--override reranker.candidate_k=40 "
@@ -466,7 +381,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     "bench-dense-pool": (
         "ir",
         (
-            "bench-dense-pool --config configs/ir_baseline.yaml "
+            "bench-dense-pool --config configs/legacy_sparse.yaml "
             "--questions data/legalir/dev_500.json "
             "--model AITeamVN/Vietnamese_Embedding_v2 "
             "--top-chunks 200 --batch-size 64 --max-seq 512 "
@@ -479,46 +394,15 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     ),
     "predict-ir-sparse": (
         "ir",
-        "predict --config configs/ir_baseline.yaml --override reranker.type=none",
+        "predict --config configs/legacy_sparse.yaml --override reranker.type=none",
         3,
         False,
         ["data"],
         None,
     ),
-    "predict-ir-qwen": (
-        "ir",
-        (
-            "predict --config configs/ir_baseline.yaml --override reranker.type=qwen "
-            "--override reranker.model_path=Qwen/Qwen3-Reranker-0.6B "
-            "--override reranker.candidate_k=80 "
-            "--override reranker.batch_size=8 "
-            "--override reranker.max_length=2048 "
-            "--override reranker.passage_max_chars=4500 "
-            "--override reranker.max_content_chars=1000000"
-        ),
-        8,
-        True,
-        ["data"],
-        None,
-    ),
-    "predict-ir-bge": (
-        "ir",
-        (
-            "predict --config configs/ir_baseline.yaml --override reranker.type=transformer "
-            "--override reranker.model_path=BAAI/bge-reranker-v2-m3 "
-            "--override reranker.candidate_k=40 "
-            "--override reranker.batch_size=4 "
-            "--override reranker.max_length=2048 "
-            "--override reranker.retrieval_blend=0.25"
-        ),
-        8,
-        True,
-        ["data"],
-        None,
-    ),
     "predict-ir": (
         "ir",
-        "predict --config configs/ir_competitive.yaml --override reranker.type=none",
+        "predict --config configs/legacy_hybrid.yaml --override reranker.type=none",
         8,
         True,
         ["data", "out-index", "out-lexical"],
@@ -527,7 +411,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     "predict-ir-rerank": (
         "ir",
         (
-            "predict --config configs/ir_baseline.yaml "
+            "predict --config configs/legacy_sparse.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora "
             "--override reranker.candidate_k=40 "
@@ -543,7 +427,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     "predict-ir-rerank-micro": (
         "ir",
         (
-            "predict --config configs/ir_baseline.yaml "
+            "predict --config configs/legacy_sparse.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro "
             "--override reranker.candidate_k=40 "
@@ -559,7 +443,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     "predict-ir-rerank-micro-maxp": (
         "ir",
         (
-            "predict --config configs/ir_baseline.yaml "
+            "predict --config configs/legacy_sparse.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro "
             "--override reranker.candidate_k=40 "
@@ -577,7 +461,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     "predict-ir-rerank-micro-maxp-chunkk5": (
         "ir",
         (
-            "predict --config configs/ir_baseline.yaml "
+            "predict --config configs/legacy_sparse.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro "
             "--override reranker.candidate_k=40 "
@@ -592,65 +476,10 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-index", "out-lexical", "out-reranker-micro"],
         None,
     ),
-    "mine-dense-pairs-v5": (
-        "ir",
-        (
-            "mine-dense-pairs-v5 --config configs/ir_baseline.yaml "
-            "--override retrieval.dense.enabled=true "
-            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
-            "--override retrieval.dense.max_length=512 "
-            "--override retrieval.dense.batch_size=64 "
-            "--pairs-in artifacts/training_pairs.jsonl "
-            "--questions data/legalir/dev_500.json "
-            "--output artifacts/training_pairs_v5.jsonl "
-            "--num-dense 2 --sparse-hard 3 --range-min 10 --range-max 100 --margin 0.05"
-        ),
-        3,
-        True,
-        ["data", "out-pairs", "out-index"],
-        "out-pairs-v5",
-    ),
-    "train-reranker-micro-v5": (
-        "ir",
-        (
-            "train-transformer --pairs artifacts/training_pairs_v5.jsonl "
-            "--output artifacts/models/reranker-lora-micro-v5 --max-length 2048 "
-            "--gradient-checkpointing --max-steps 844 --batch-size 8 "
-            "--gradient-accumulation 2 --save-steps 400 "
-            "--pos-per-question 1 --neg-hard-per-question 5 --neg-random-per-question 0"
-        ),
-        8,
-        True,
-        ["data", "out-pairs-v5"],
-        "out-reranker-micro-v5",
-    ),
-    "eval-ir-reranker-dev-maxp-hybrid-v5": (
-        "ir",
-        (
-            "evaluate --config configs/ir_competitive.yaml "
-            "--override reranker.type=transformer "
-            "--override reranker.model_path=artifacts/models/reranker-lora-micro-v5 "
-            "--override reranker.candidate_k=40 "
-            "--override reranker.batch_size=16 "
-            "--override reranker.max_length=2048 "
-            "--override reranker.retrieval_blend=0.25 "
-            "--override reranker.chunk_k=3 "
-            "--override retrieval.dense.enabled=true "
-            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
-            "--override retrieval.dense.fusion=rrf "
-            "--override retrieval.dense.max_length=512 "
-            "--parallel 2 "
-            "--questions data/legalir/dev_500.json"
-        ),
-        3,
-        True,
-        ["data", "out-index", "out-lexical", "out-reranker-micro-v5"],
-        None,
-    ),
     "eval-ir-reranker-dev-maxp-hybrid-chunkk5": (
         "ir",
         (
-            "evaluate --config configs/ir_competitive.yaml "
+            "evaluate --config configs/legacy_hybrid.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro "
             "--override reranker.candidate_k=40 "
@@ -671,25 +500,14 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         None,
     ),
     "eval-ir-reranker-dev-maxp-hybrid-chunkk5-full": (
-        # Gate 1 cho full-v3-sạch (2,351 steps = 1 epoch): clone nguyên config
-        # mốc 0.9067 của eval-chunkk5, chỉ đổi adapter sang reranker-lora (full).
+        # Gate 1 cho full-v3-sạch (2,351 steps = 1 epoch): config production (reranker)
+        # (adapter reranker-lora + chunk_k=5 + dense rrf — mirrors mốc 0.9067).
         # --rankings-out ghi dump 6 scores×40 candidates cùng kernel (bài học
         # 02/09: đừng sót kernel dump riêng) — tên file RIÊNG, không đè
         # rankings_dev_full.json (dump champion v3) nếu gate FAIL.
         "ir",
         (
-            "evaluate --config configs/ir_competitive.yaml "
-            "--override reranker.type=transformer "
-            "--override reranker.model_path=artifacts/models/reranker-lora "
-            "--override reranker.candidate_k=40 "
-            "--override reranker.batch_size=16 "
-            "--override reranker.max_length=2048 "
-            "--override reranker.retrieval_blend=0.25 "
-            "--override reranker.chunk_k=5 "
-            "--override retrieval.dense.enabled=true "
-            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
-            "--override retrieval.dense.fusion=rrf "
-            "--override retrieval.dense.max_length=512 "
+            "evaluate --config configs/production.yaml "
             "--rankings-out artifacts/rankings_dev_full_v3full.json "
             "--parallel 2 "
             "--questions data/legalir/dev_500.json"
@@ -704,7 +522,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         # chunk_k=5) → push out-rankings — đầu vào cho step train-ltr.
         "ir",
         (
-            "evaluate --config configs/ir_competitive.yaml "
+            "evaluate --config configs/legacy_hybrid.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro "
             "--override reranker.candidate_k=40 "
@@ -734,7 +552,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         # production dump local, restore từ backup *_sparse).
         "ir",
         (
-            "evaluate --config configs/ir_competitive.yaml "
+            "evaluate --config configs/legacy_hybrid.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro "
             "--override reranker.candidate_k=40 "
@@ -757,10 +575,11 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         None,
     ),
     "train-ltr": (
-        # LTR combiner — LightGBM OOF 5-fold trên rankings dump (CPU kernel,
-        # không tốn quota GPU). In gain paired vs baseline ngay cuối log.
+        # LTR combiner - LightGBM OOF 5-fold tr�n rankings dump (CPU kernel,
+        # kh�ng t?n quota GPU). In gain paired vs baseline ngay cu?i log.
+        # Params trong configs/production.yaml (dùng chung local).
         "ir",
-        "train-ltr",
+        "train-ltr --config configs/production.yaml",
         3,
         False,
         ["data", "out-rankings"],
@@ -771,7 +590,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         # head-40 chạy trơn trước khi chi 3h kernel eval full.
         "ir",
         (
-            "evaluate --config configs/ir_competitive.yaml "
+            "evaluate --config configs/legacy_hybrid.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro "
             "--override reranker.candidate_k=40 "
@@ -798,7 +617,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         # (0.9067) cùng config dump (dense rrf bật, reranker-lora-micro).
         "ir",
         (
-            "evaluate --config configs/ir_competitive.yaml "
+            "evaluate --config configs/legacy_hybrid.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro "
             "--override reranker.candidate_k=40 "
@@ -827,7 +646,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         # Mirror eval chunkk5 (0.9067) — paired, KHÔNG LTR.
         "ir",
         (
-            "evaluate --config configs/ir_competitive.yaml "
+            "evaluate --config configs/legacy_hybrid.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro "
             "--override reranker.candidate_k=40 "
@@ -854,7 +673,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         # dense thì dense_score all-zero → model rơi nhầm nhánh "dense thấp").
         "ir",
         (
-            "predict --config configs/ir_competitive.yaml "
+            "predict --config configs/legacy_hybrid.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro "
             "--override reranker.candidate_k=40 "
@@ -880,7 +699,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         # chỉ đổi booster. out-rankings mới phải chứa ltr_rerank_cross_sparse.txt.
         "ir",
         (
-            "predict --config configs/ir_competitive.yaml "
+            "predict --config configs/legacy_hybrid.yaml "
             "--override reranker.type=transformer "
             "--override reranker.model_path=artifacts/models/reranker-lora-micro "
             "--override reranker.candidate_k=40 "
@@ -904,23 +723,9 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         # Submission full-v3-sạch: adapter reranker-lora (1 epoch, dev pre-LTR
         # 0.9177 vs 0.9067) + booster LTR trên dump mới (OOF 0.9518 vs 0.9477).
         # Gate 2 PASS 02/09. out-rankings mới phải chứa ltr_rerank_cross_fullv3.txt.
+        # Config production.yaml (reranker + ltr_model) — dùng chung local.
         "ir",
-        (
-            "predict --config configs/ir_competitive.yaml "
-            "--override reranker.type=transformer "
-            "--override reranker.model_path=artifacts/models/reranker-lora "
-            "--override reranker.candidate_k=40 "
-            "--override reranker.batch_size=16 "
-            "--override reranker.max_length=2048 "
-            "--override reranker.retrieval_blend=0.25 "
-            "--override reranker.chunk_k=5 "
-            "--override reranker.ltr_model=artifacts/ltr_rerank_cross_fullv3.txt "
-            "--override retrieval.dense.enabled=true "
-            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
-            "--override retrieval.dense.fusion=rrf "
-            "--override retrieval.dense.max_length=512 "
-            "--parallel 2"
-        ),
+        "predict --config configs/production.yaml --parallel 2",
         8,
         True,
         ["data", "out-index", "out-lexical", "out-reranker", "out-rankings"],
@@ -928,10 +733,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     ),
     "predict-qa": (
         "qa",
-        (
-            "predict --config configs/qa_competitive.yaml "
-            "--override generation.model_path=artifacts/models/qa-lora"
-        ),
+        "predict --config configs/qa.yaml",
         8,
         True,
         ["data"],
@@ -942,16 +744,6 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         # (acc nguồn) đặt trong .env local; env_vars_block() tự nhúng sang kernel.
         "ir",
         "migrate-datasets",
-        3,
-        False,
-        [],
-        None,
-    ),
-    "diagnose-download": (
-        # Micro-kernel CPU: chẩn đoán download/unzip trên kernel (kaggle --version,
-        # zip thô size/entries, --unzip count, df /tmp) — không đụng pipeline.
-        "ir",
-        "diagnose-download",
         3,
         False,
         [],
@@ -976,14 +768,6 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
         "legalir-out-reranker-micro",
         [ROOT / "data" / "out" / "reranker-micro"],
     ),
-    "out-pairs-v4": (
-        "legalir-out-pairs-v4",
-        [ROOT / "data" / "out" / "pairs-v4" / "training_pairs_v4.jsonl"],
-    ),
-    "out-reranker-micro-v4": (
-        "legalir-out-reranker-micro-v4",
-        [ROOT / "data" / "out" / "reranker-micro-v4"],
-    ),
     "out-lexical": (
         "legalir-out-lexical",
         [ROOT / "artifacts" / "dense_cache" / "lexical_71156fdaa93cd68f3bfc.joblib"],
@@ -995,19 +779,8 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
             ROOT / "artifacts" / "ltr_rerank.txt",
             ROOT / "artifacts" / "ltr_rerank_cross_sparse.txt",
             ROOT / "artifacts" / "ltr_rerank_cross_fullv3.txt",
+            ROOT / "artifacts" / "ltr_oof_orders.json",
         ],
-    ),
-    "out-pyvi": (
-        "legalir-out-pyvi",
-        [ROOT / "artifacts" / "pyvi_segments.jsonl"],
-    ),
-    "out-pairs-v5": (
-        "legalir-out-pairs-v5",
-        [ROOT / "data" / "out" / "pairs-v5" / "training_pairs_v5.jsonl"],
-    ),
-    "out-reranker-micro-v5": (
-        "legalir-out-reranker-micro-v5",
-        [ROOT / "data" / "out" / "reranker-micro-v5"],
     ),
 }
 
@@ -1020,7 +793,6 @@ REQUIRED_OUTPUTS: dict[str, tuple[str, ...]] = {
     "dump-rankings-dev-smoke": ("artifacts/rankings_dev_full.json",),
     "train-ltr": ("artifacts/ltr_rerank.txt",),
     "eval-candidates-dev": ("artifacts/candidates_dev.json",),
-    "pyvi-tokenize": ("artifacts/pyvi_recall.json",),
     "audit-ir-dev-ltr": ("artifacts/audit_ltr/report.json",),
 }
 

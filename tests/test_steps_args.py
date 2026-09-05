@@ -23,10 +23,9 @@ STEPS = _load_steps()
 # độc lập, không đi qua legal.cli parser.
 PSEUDO_COMMANDS = {
     "migrate-datasets",
-    "diagnose-download",
     "train-ltr",
     "eval-candidates-dev",
-    "pyvi-tokenize",
+    "llm-fixer-smoke",
 }
 
 

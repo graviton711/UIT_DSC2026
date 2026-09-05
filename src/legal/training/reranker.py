@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import json
 import logging
 import os
@@ -11,12 +10,8 @@ from typing import Any
 import joblib
 import numpy as np
 from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import GroupKFold
 
-from legal.retrieval.evaluation import evaluate_rankings
-from legal.retrieval.ranking import HybridRanker
 from legal.retrieval.rerank import FEATURE_NAMES, pair_features
-from legal.utils.config import project_path
 from legal.utils.models import Document, Question
 
 from .pairs import mine_training_pairs
@@ -99,77 +94,6 @@ def train_feature_reranker(
     }
     joblib.dump(payload, destination, compress=3)
     return {"questions": len(questions), "pairs": len(records), "features": features.shape[1]}
-
-
-def cross_validate_feature_reranker(
-    config: dict[str, Any],
-    documents: list[Document],
-    questions: list[Question],
-    output_dir: str | Path,
-    folds: int = 5,
-    negatives_per_query: int = 12,
-) -> dict[str, Any]:
-    groups = np.asarray(["|".join(sorted(question.positive_document_ids)) for question in questions])
-    unique_groups = np.unique(groups)
-    n_splits = min(folds, len(unique_groups))
-    if n_splits < 2:
-        raise ValueError("Cần ít nhất 2 document_id đúng khác nhau để cross-validation")
-    splitter = GroupKFold(n_splits=n_splits)
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    all_rankings = {}
-    fold_metrics = []
-    question_indices = np.arange(len(questions))
-    for fold, (train_indices, validation_indices) in enumerate(
-        splitter.split(question_indices, groups=groups), start=1
-    ):
-        train_questions = [questions[index] for index in train_indices]
-        validation_questions = [questions[index] for index in validation_indices]
-        model_path = output_dir / f"feature_reranker_fold_{fold}.joblib"
-        train_feature_reranker(
-            config,
-            documents,
-            train_questions,
-            model_path,
-            negatives_per_query=negatives_per_query,
-        )
-        fold_config = copy.deepcopy(config)
-        fold_config["reranker"]["type"] = "feature"
-        fold_config["reranker"]["model_path"] = str(model_path.resolve())
-        pipeline = HybridRanker(
-            fold_config,
-            documents,
-            cache_dir=project_path(config, "artifacts/dense_cache"),
-        )
-        rankings = pipeline.predict(validation_questions)
-        all_rankings.update(rankings)
-        fold_metrics.append(
-            evaluate_rankings(
-                validation_questions,
-                rankings,
-                top_k=int(config["output"].get("top_k", 5)),
-            )
-        )
-    by_top_k = {
-        str(top_k): evaluate_rankings(questions, all_rankings, top_k=top_k)
-        for top_k in (3, 4, 5)
-    }
-    configured_top_k = int(config["output"].get("top_k", 5))
-    recommended_top_k = max(
-        (3, 4, 5),
-        key=lambda top_k: (
-            by_top_k[str(top_k)]["recall"],
-            by_top_k[str(top_k)]["precision"],
-            -top_k,
-        ),
-    )
-    return {
-        "folds": n_splits,
-        "aggregate": by_top_k[str(configured_top_k)],
-        "by_top_k": by_top_k,
-        "recommended_top_k": recommended_top_k,
-        "per_fold": fold_metrics,
-    }
 
 
 def train_transformer_reranker(

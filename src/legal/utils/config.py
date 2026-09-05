@@ -8,6 +8,13 @@ from typing import Any
 
 import yaml
 
+# Top-level keys hợp lệ — typo trong yaml phải lỗi ngay thay vì im lặng rơi vào
+# defaults (config gộp 1-file-per-profile: sai key = sai pipeline).
+KNOWN_TOP_LEVEL_KEYS = frozenset(
+    {"seed", "logging", "data", "retrieval", "indexing", "reranker", "training",
+     "ltr", "generation", "memory", "output"}
+)
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "seed": 2026,
     "logging": {"level": "INFO", "file": "artifacts/logs/runtime.log"},
@@ -67,10 +74,26 @@ def _apply_overrides(config: dict[str, Any], overrides: Iterable[str]) -> None:
         node[parts[-1]] = value
 
 
+def _load_yaml(path: Path) -> dict[str, Any]:
+    with path.open("r", encoding="utf-8") as handle:
+        return yaml.safe_load(handle) or {}
+
+
 def load_config(path: str | Path, overrides: Iterable[str] = ()) -> dict[str, Any]:
     config_path = Path(path).resolve()
-    with config_path.open("r", encoding="utf-8") as handle:
-        user_config = yaml.safe_load(handle) or {}
+    user_config = _load_yaml(config_path)
+    if "base" in user_config:
+        # Kế thừa giữa file đã bỏ 05/09 — 1-file-per-profile, file tự chứa.
+        raise ValueError(
+            f"{config_path.name}: key 'base' không còn được hỗ trợ — "
+            "config phải tự chứa (xem configs/README.md)"
+        )
+    unknown = set(user_config) - KNOWN_TOP_LEVEL_KEYS - {"_config_path", "_project_root"}
+    if unknown:
+        raise ValueError(
+            f"{config_path.name}: key không hợp lệ: {sorted(unknown)} — "
+            f"hợp lệ: {sorted(KNOWN_TOP_LEVEL_KEYS)}"
+        )
     config = _deep_update(default_config(), user_config)
     _apply_overrides(config, overrides)
     config["_config_path"] = str(config_path)

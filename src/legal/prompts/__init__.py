@@ -6,24 +6,28 @@ from typing import Any
 
 import yaml
 
-PROMPTS_DIR = Path(__file__).parent
+_PROMPTS_DIR = Path(__file__).parent
 _PLACEHOLDER_RE = re.compile(r"{{\s*(\w+)\s*}}")
-_CACHE: dict[str, str] = {}
+_CACHE: dict[str, dict[str, Any]] = {}
 
 
-def load_prompt(name: str) -> str:
-    """Load a prompt template from the prompts directory (cached)."""
-    template = _CACHE.get(name)
-    if template is None:
-        path = PROMPTS_DIR / f"{name}.yaml"
+def load_prompt_payload(name: str) -> dict[str, Any]:
+    """Load full prompt payload (system_prompt/few_shot_examples/template...)."""
+    payload = _CACHE.get(name)
+    if payload is None:
+        path = _PROMPTS_DIR / f"{name}.yaml"
         if not path.exists():
             raise FileNotFoundError(f"Không có prompt template: {name}")
         payload = yaml.safe_load(path.read_text(encoding="utf-8"))
         if not isinstance(payload, dict) or "template" not in payload:
             raise ValueError(f"Prompt {name} phải có key 'template'")
-        template = str(payload["template"]).strip()
-        _CACHE[name] = template
-    return template
+        _CACHE[name] = payload
+    return payload
+
+
+def load_prompt(name: str) -> str:
+    """Load a prompt template from the prompts directory (cached)."""
+    return str(load_prompt_payload(name)["template"]).strip()
 
 
 def render_prompt(name: str, **kwargs: Any) -> str:

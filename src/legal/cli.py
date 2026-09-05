@@ -37,7 +37,6 @@ from legal.retrieval.submission import (
     validate_submission as ir_validate_submission,
 )
 from legal.training import (
-    cross_validate_feature_reranker,
     mine_training_pairs,
     prepare_sft_records,
     save_training_pairs,
@@ -46,7 +45,6 @@ from legal.training import (
     train_generator,
     train_transformer_reranker,
 )
-from legal.training.mine_dense import mine_dense_pairs_v5
 from legal.utils.config import load_config, project_path
 from legal.utils.data import load_documents, load_questions
 from legal.utils.graceful import force_utf8_stdio, run_cli
@@ -159,6 +157,13 @@ def command_ir_train_feature(args) -> None:
 def command_ir_mine(args) -> None:
     config = load_config(args.config, args.override)
     logger = _setup_logging(config)
+    # Mining protocol sparse-only: hard-negatives phải cùng phân phối retrieval
+    # thô (trước rerank/dense) như lúc dump/predict chọn candidate. Vào code
+    # thay vì tin config — config gộp production.yaml bật dense cho eval/predict.
+    dense = config.setdefault("retrieval", {}).setdefault("dense", {})
+    if dense.get("enabled"):
+        dense["enabled"] = False
+        logger.info("Mining protocol sparse-only — tắt retrieval.dense.enabled (bị bật trong config)")
     documents = _load_documents(config)
     questions = _load_ir_questions(config, "train_questions", True)
     if args.sweep:
@@ -210,7 +215,7 @@ def command_ir_mine(args) -> None:
             dedup_per_doc=args.dedup,
             neg_min_rank=args.neg_min_rank,
         )
-    output = project_path(config, args.output)
+    output = project_path(config, args.output or config.get("training", {}).get("pairs_path", "artifacts/training_pairs.jsonl"))
     save_training_pairs(output, records)
     logger.info("Đã ghi %d pairs vào %s", len(records), output)
     _print({"saved_to": str(output), "pairs": len(records)})
@@ -218,25 +223,64 @@ def command_ir_mine(args) -> None:
 
 def command_ir_train_transformer(args) -> None:
     logger = _setup_logging({})
+    config = load_config(args.config, args.override) if getattr(args, "config", None) else {}
+
+    def resolve(flag_value, config_key: str, default):
+        """3 tầng: CLI flag (nếu truyền) > config training.* > default."""
+        if flag_value is not None:
+            return flag_value
+        node: Any = config
+        for part in config_key.split("."):
+            if not isinstance(node, dict) or part not in node:
+                return default
+            node = node[part]
+        return node
+
+    def resolve_flag(flag_value, config_key: str, default: bool) -> bool:
+        """Cho store_true flag: None (absent) → config → default."""
+        if flag_value:
+            return True
+        value = resolve(None, config_key, default)
+        return bool(value)
+
+    pairs = resolve(args.pairs, "training.pairs_path", None)
+    output = resolve(args.output, "training.output", None)
+    if not pairs or not output:
+        raise ValueError(
+            "train-transformer cần --pairs/--output hoặc config training.pairs_path/training.output"
+        )
+
     with stage(logger, "train transformer reranker"):
         train_transformer_reranker(
-            args.pairs,
-            args.output,
-            base_model=args.base_model,
-            epochs=args.epochs,
-            max_length=args.max_length,
-            batch_size=args.batch_size,
-            gradient_accumulation_steps=args.gradient_accumulation,
-            max_steps=args.max_steps,
-            max_train_samples=args.max_train_samples,
-            resume=args.resume,
-            save_steps=args.save_steps,
-            save_total_limit=args.save_total_limit,
-            gradient_checkpointing=args.gradient_checkpointing,
-            group_by_length=args.group_by_length,
-            pos_per_question=args.pos_per_question,
-            neg_hard_per_question=args.neg_hard_per_question,
-            neg_random_per_question=args.neg_random_per_question,
+            pairs,
+            output,
+            base_model=resolve(args.base_model, "training.base_model", "BAAI/bge-reranker-v2-m3"),
+            epochs=resolve(args.epochs, "training.epochs", 2.0),
+            max_length=resolve(args.max_length, "training.max_length", 768),
+            batch_size=resolve(args.batch_size, "training.batch_size", 1),
+            gradient_accumulation_steps=resolve(
+                args.gradient_accumulation, "training.gradient_accumulation", 16
+            ),
+            max_steps=resolve(args.max_steps, "training.max_steps", -1),
+            max_train_samples=resolve(args.max_train_samples, "training.max_train_samples", None),
+            resume=resolve_flag(args.resume, "training.resume", False),
+            save_steps=resolve(args.save_steps, "training.save_steps", None),
+            save_total_limit=resolve(args.save_total_limit, "training.save_total_limit", 2),
+            gradient_checkpointing=resolve_flag(
+                args.gradient_checkpointing, "training.gradient_checkpointing", False
+            ),
+            group_by_length=resolve_flag(
+                args.group_by_length, "training.group_by_length", False
+            ),
+            pos_per_question=resolve(
+                args.pos_per_question, "training.pos_per_question", None
+            ),
+            neg_hard_per_question=resolve(
+                args.neg_hard_per_question, "training.neg_hard_per_question", None
+            ),
+            neg_random_per_question=resolve(
+                args.neg_random_per_question, "training.neg_random_per_question", None
+            ),
         )
 
 
@@ -334,12 +378,19 @@ def command_ir_evaluate(args) -> None:
     parallel = int(getattr(args, "parallel", 1) or 1)
     shard_count = int(getattr(args, "shard_count", 1) or 1)
     config = load_config(args.config, args.override)
+    # Dump/evaluate luôn pre-LTR: gate paired so pre-LTR vs OOF — nếu lọt
+    # ltr_model thì dump là post-LTR và mọi số gate sai lệch. Vào code thay vì
+    # tin config (config gộp production.yaml chứa ltr_model cho predict).
+    popped_ltr = config.get("reranker", {}).pop("ltr_model", None)
     logger = _setup_logging(config)
+    if popped_ltr:
+        logger.info("Evaluate/dump pre-LTR — bỏ reranker.ltr_model=%s", popped_ltr)
     documents = _load_documents(config)
-    if args.questions:
-        with stage(logger, f"load {args.questions}"):
+    questions_arg = args.questions or config.get("data", {}).get("dev_questions")
+    if questions_arg:
+        with stage(logger, f"load {questions_arg}"):
             questions = load_questions(
-                project_path(config, args.questions), require_labels=True
+                project_path(config, questions_arg), require_labels=True
             )
     else:
         questions = _load_ir_questions(config, "train_questions", True)
@@ -347,6 +398,8 @@ def command_ir_evaluate(args) -> None:
         questions = questions[: args.max_questions]
         logger.info("Debug: chỉ đánh giá %d câu đầu", len(questions))
     top_k = args.top_k or int(config["output"].get("top_k", 5))
+
+    rankings_out = args.rankings_out or config.get("output", {}).get("rankings_out")
 
     if parallel > 1 and shard_count == 1:
         # Parent: spawn shards (mỗi GPU một nửa câu), gộp rankings, evaluate.
@@ -358,10 +411,10 @@ def command_ir_evaluate(args) -> None:
         rankings_full: dict[str, list[str]] = {}
         for part in parts:
             rankings_full.update(json.loads(Path(part).read_text(encoding="utf-8")))
-        if getattr(args, "rankings_out", None):
+        if rankings_out:
             candidate_k = int(config.get("reranker", {}).get("candidate_k", 40))
-            Path(args.rankings_out).parent.mkdir(parents=True, exist_ok=True)
-            Path(args.rankings_out).write_text(
+            Path(rankings_out).parent.mkdir(parents=True, exist_ok=True)
+            Path(rankings_out).write_text(
                 json.dumps(
                     {qid: rows[:candidate_k] for qid, rows in rankings_full.items()},
                     ensure_ascii=False,
@@ -382,7 +435,7 @@ def command_ir_evaluate(args) -> None:
         pipeline = RetrievalPipeline(config, documents)
     with stage(logger, f"predict + evaluate top_k={top_k}"):
         rankings = pipeline.predict(questions)
-    if getattr(args, "rankings_out", None):
+    if rankings_out:
         candidate_k = int(config.get("reranker", {}).get("candidate_k", 40))
         rankings_payload = {
             question_id: [
@@ -399,8 +452,8 @@ def command_ir_evaluate(args) -> None:
             ]
             for question_id, rows in rankings.items()
         }
-        Path(args.rankings_out).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.rankings_out).write_text(
+        Path(rankings_out).parent.mkdir(parents=True, exist_ok=True)
+        Path(rankings_out).write_text(
             json.dumps(rankings_payload, ensure_ascii=False), encoding="utf-8"
         )
         return
@@ -590,56 +643,6 @@ def command_ir_debug_dense_fusion(args) -> None:
     _print(report)
 
 
-def command_ir_mine_dense_pairs(args) -> None:
-    config = load_config(args.config, args.override)
-    logger = _setup_logging(config)
-    documents = _load_documents(config)
-    exclude_ids: set[str] = set()
-    if args.questions:
-        with stage(logger, f"load {args.questions} (loại khỏi mine)"):
-            dev_questions = load_questions(
-                project_path(config, args.questions), require_labels=True
-            )
-            exclude_ids = {question.question_id for question in dev_questions}
-    with stage(
-        logger,
-        f"mine dense pairs ({args.num_dense} dense + {args.sparse_hard} sparse-hard/câu, "
-        f"rank ≥ {args.range_min}, margin {args.margin})",
-    ):
-        report = mine_dense_pairs_v5(
-            config,
-            documents,
-            base_pairs_path=project_path(config, args.pairs_in),
-            output_path=project_path(config, args.output),
-            exclude_question_ids=exclude_ids,
-            cache_dir=project_path(config, "artifacts/dense_cache"),
-            num_dense=args.num_dense,
-            sparse_hard_per_question=args.sparse_hard,
-            range_min=args.range_min,
-            range_max=args.range_max,
-            relative_margin=args.margin,
-            batch_size=args.batch_size,
-        )
-    _print(report)
-
-
-def command_ir_cross_validate(args) -> None:
-    config = load_config(args.config, args.override)
-    logger = _setup_logging(config)
-    documents = _load_documents(config)
-    questions = _load_ir_questions(config, "train_questions", True)
-    with stage(logger, f"cross-validate {args.folds} folds"):
-        result = cross_validate_feature_reranker(
-            config,
-            documents,
-            questions,
-            project_path(config, args.output_dir),
-            folds=args.folds,
-            negatives_per_query=args.negatives,
-        )
-    _print(result)
-
-
 def command_ir_predict(args) -> None:
     parallel = int(getattr(args, "parallel", 1) or 1)
     shard_count = int(getattr(args, "shard_count", 1) or 1)
@@ -661,8 +664,7 @@ def command_ir_predict(args) -> None:
         payload: dict[str, dict[str, list[str]]] = {}
         for part in parts:
             payload.update(json.loads(Path(part).read_text(encoding="utf-8")))
-        json_path = project_path(config, args.json_output or "submissions/ir/submission.json")
-        zip_path = project_path(config, args.zip_output or "submissions/ir/submission.zip")
+        json_path, zip_path = _submission_paths(config, args)
         ir_create_submission_files(payload, json_path, zip_path)
         result = ir_validate_submission(
             zip_path,
@@ -694,8 +696,7 @@ def command_ir_predict(args) -> None:
             json.dumps(payload, ensure_ascii=False), encoding="utf-8"
         )
         return
-    json_path = project_path(config, args.json_output or "submissions/ir/submission.json")
-    zip_path = project_path(config, args.zip_output or "submissions/ir/submission.zip")
+    json_path, zip_path = _submission_paths(config, args)
     ir_create_submission_files(payload, json_path, zip_path)
     result = ir_validate_submission(
         zip_path,
@@ -708,14 +709,31 @@ def command_ir_predict(args) -> None:
     _print({"json": str(json_path), "zip": str(zip_path), **result})
 
 
+def _submission_paths(config, args) -> tuple[Path, Path]:
+    """(json, zip) cho bài nộp — flag > config output.submission > default.
+
+    output.submission trỏ file ZIP; json sinh cạnh đó (cùng tên, .json).
+    Trước đây zip/json là hardcode — predict ghi đè bài nộp thật dù config
+    trỏ chỗ khác (vụ đè dump 02/09 là cùng bệnh).
+    """
+    default = config.get("output", {}).get("submission", "submissions/ir/submission.zip")
+    zip_path = project_path(config, args.zip_output or default)
+    json_path = project_path(config, args.json_output or zip_path.with_suffix(".json"))
+    return json_path, zip_path
+
+
 def command_ir_validate(args) -> None:
     config = load_config(args.config, args.override)
     logger = _setup_logging(config)
     documents = _load_documents(config)
     questions = _load_ir_questions(config, "test_questions", False)
+    submission = (
+        args.submission
+        or config.get("output", {}).get("submission", "submissions/ir/submission.zip")
+    )
     with stage(logger, "validate submission"):
         result = ir_validate_submission(
-            args.submission,
+            submission,
             expected_question_ids={question.question_id for question in questions},
             valid_document_ids={document.document_id for document in documents},
             minimum_documents=int(config["output"].get("minimum_documents", 3)),
@@ -769,8 +787,9 @@ def command_qa_predict(args) -> None:
     with stage(logger, "predict test set"):
         answers = pipeline.predict(test_examples)
     payload = answers_to_submission(test_examples, answers)
-    json_path = project_path(config, args.json_output or "submissions/qa/submission.json")
-    zip_path = project_path(config, args.zip_output or "submissions/qa/submission.zip")
+    default = config.get("output", {}).get("submission", "submissions/qa/submission.zip")
+    zip_path = project_path(config, args.zip_output or default)
+    json_path = project_path(config, args.json_output or zip_path.with_suffix(".json"))
     qa_create_submission_files(payload, json_path, zip_path)
     result = qa_validate_submission(
         zip_path, expected_question_ids={example.question_id for example in test_examples}
@@ -783,9 +802,13 @@ def command_qa_validate(args) -> None:
     config = load_config(args.config, args.override)
     logger = _setup_logging(config)
     test_examples = _load_qa_examples(config, "test_questions", False)
+    submission = (
+        args.submission
+        or config.get("output", {}).get("submission", "submissions/qa/submission.zip")
+    )
     with stage(logger, "validate submission"):
         result = qa_validate_submission(
-            args.submission,
+            submission,
             expected_question_ids={example.question_id for example in test_examples},
         )
     _print(result)
@@ -851,8 +874,13 @@ def command_qa_train_generator(args) -> None:
         )
 
 
-def _add_common_args(parser: argparse.ArgumentParser, *, with_override: bool = True) -> None:
-    parser.add_argument("--config", required=True)
+def _add_common_args(
+    parser: argparse.ArgumentParser,
+    *,
+    with_override: bool = True,
+    required_config: bool = True,
+) -> None:
+    parser.add_argument("--config", required=required_config)
     if with_override:
         _add_override_argument(parser)
 
@@ -957,26 +985,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     debug_fusion.set_defaults(func=command_ir_debug_dense_fusion, task="ir")
 
-    mine_dense = subparsers.add_parser(
-        "mine-dense-pairs-v5",
-        help="(IR) Mine pairs v5: pos 1 + sparse-hard 3 + dense-hard 2/câu (margin 95%, rank ≥ 10)",
-    )
-    _add_common_args(mine_dense)
-    mine_dense.add_argument("--pairs-in", default="artifacts/training_pairs.jsonl")
-    mine_dense.add_argument("--questions", help="(IR) File câu hỏi dev — loại khỏi mine")
-    mine_dense.add_argument("--output", default="artifacts/training_pairs_v5.jsonl")
-    mine_dense.add_argument("--num-dense", type=int, default=2, help="Số dense-hard negatives/câu")
-    mine_dense.add_argument(
-        "--sparse-hard", type=int, default=3, help="Số sparse-hard negatives/câu (giữ từ base pairs)"
-    )
-    mine_dense.add_argument("--range-min", type=int, default=10, help="Bỏ N hạng dense đầu (chống false negative)")
-    mine_dense.add_argument("--range-max", type=int, default=100, help="Search top-N dense chunks")
-    mine_dense.add_argument(
-        "--margin", type=float, default=0.05, help="Relative margin: neg phải thấp hơn gold-MaxP ≥ 5%%"
-    )
-    mine_dense.add_argument("--batch-size", type=int, default=64)
-    mine_dense.set_defaults(func=command_ir_mine_dense_pairs, task="ir")
-
     predict = subparsers.add_parser("predict", help="Tạo submission.json và submission.zip")
     _add_common_args(predict)
     predict.add_argument("--json-output")
@@ -989,7 +997,7 @@ def build_parser() -> argparse.ArgumentParser:
     predict.set_defaults(func=None)
     validate = subparsers.add_parser("validate", help="Kiểm tra bài nộp")
     validate.add_argument("--config", required=True)
-    validate.add_argument("--submission", required=True)
+    validate.add_argument("--submission")
     _add_override_argument(validate)
     validate.set_defaults(func=None)
 
@@ -1002,7 +1010,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     mine = subparsers.add_parser("mine-negatives", help="(IR) Tạo positive/hard-negative pairs")
     _add_common_args(mine)
-    mine.add_argument("--output", default="artifacts/training_pairs.jsonl")
+    mine.add_argument("--output")
     mine.add_argument("--negatives", type=int, default=12)
     mine.add_argument("--random", type=int, default=2)
     mine.add_argument(
@@ -1032,35 +1040,39 @@ def build_parser() -> argparse.ArgumentParser:
     mine.set_defaults(func=command_ir_mine, task="ir")
 
     transformer = subparsers.add_parser("train-transformer", help="(IR) Fine-tune LoRA reranker")
-    transformer.add_argument("--pairs", required=True)
-    transformer.add_argument("--output", required=True)
-    transformer.add_argument("--base-model", default="BAAI/bge-reranker-v2-m3")
-    transformer.add_argument("--epochs", type=float, default=2.0)
-    transformer.add_argument("--max-length", type=int, default=768)
-    transformer.add_argument("--batch-size", type=int, default=1)
-    transformer.add_argument("--gradient-accumulation", type=int, default=16)
+    # --config optional: chain production truyền (params trong ir_train.yaml);
+    # benchmark steps không truyền (flags trực tiếp) vẫn chạy như cũ.
+    _add_common_args(transformer, required_config=False)
+    transformer.add_argument("--pairs")
+    transformer.add_argument("--output")
+    transformer.add_argument("--base-model")
+    transformer.add_argument("--epochs", type=float)
+    transformer.add_argument("--max-length", type=int)
+    transformer.add_argument("--batch-size", type=int)
+    transformer.add_argument("--gradient-accumulation", type=int)
     transformer.add_argument(
         "--max-steps",
         type=int,
-        default=-1,
-        help="Giới hạn số optimizer steps (dùng để benchmark); -1 = toàn bộ epoch",
+        help="Giới hạn số optimizer steps (dùng để benchmark); không truyền = toàn bộ epoch",
     )
     transformer.add_argument(
         "--max-train-samples",
         type=int,
         help="Chỉ lấy N pairs đầu để microbenchmark; mặc định dùng toàn bộ",
     )
-    transformer.add_argument("--resume", action="store_true")
+    transformer.add_argument("--resume", action="store_true", default=None)
     transformer.add_argument("--save-steps", type=int)
-    transformer.add_argument("--save-total-limit", type=int, default=2)
+    transformer.add_argument("--save-total-limit", type=int)
     transformer.add_argument(
         "--gradient-checkpointing",
         action="store_true",
+        default=None,
         help="Bật gradient checkpointing (tốn ~20-35%% throughput; chỉ cần khi memory-bound)",
     )
     transformer.add_argument(
         "--group-by-length",
         action="store_true",
+        default=None,
         help="Ghép batch theo độ dài token hóa (LengthGroupedSampler) — cắt waste của dynamic padding; samples/epoch không đổi",
     )
     transformer.add_argument(
@@ -1096,15 +1108,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     index_dense.set_defaults(func=command_ir_index_dense, task="ir")
 
-    cross_validate = subparsers.add_parser(
-        "cross-validate", help="(IR) GroupKFold theo document_id để ước lượng tổng quát hóa"
-    )
-    _add_common_args(cross_validate)
-    cross_validate.add_argument("--output-dir", default="artifacts/cv")
-    cross_validate.add_argument("--folds", type=int, default=5)
-    cross_validate.add_argument("--negatives", type=int, default=12)
-    cross_validate.set_defaults(func=command_ir_cross_validate, task="ir")
-
     # QA-only commands.
     prepare_sft = subparsers.add_parser("prepare-sft", help="(QA) Xuất JSONL huấn luyện generator")
     _add_common_args(prepare_sft)
@@ -1115,7 +1118,8 @@ def build_parser() -> argparse.ArgumentParser:
     train_generator_parser = subparsers.add_parser("train-generator", help="(QA) Fine-tune LoRA generator")
     _add_common_args(train_generator_parser)
     train_generator_parser.add_argument("--input")
-    train_generator_parser.add_argument("--output", default="artifacts/task2/legalqa-lora")
+    # Output khớp generation.model_path của qa_competitive.yaml — hết drift
+    train_generator_parser.add_argument("--output", default="artifacts/models/qa-lora")
     train_generator_parser.add_argument("--base-model", default="Qwen/Qwen3-1.7B")
     train_generator_parser.add_argument("--epochs", type=float, default=2.0)
     train_generator_parser.add_argument("--max-length", type=int, default=2048)

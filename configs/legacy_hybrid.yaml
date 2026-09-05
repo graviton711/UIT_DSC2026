@@ -1,7 +1,7 @@
-# ROLE: PRODUCTION chain — mirror submission tốt nhất 0.9277 (predict-ir-rerank-micro-maxp-chunkk5-ltr, 2026-08-30).
-# Sparse 4 channel + dense RRF (AITeamVN/Vietnamese_Embedding_v2) → bge-reranker-v2-m3 + adapter micro (MaxP chunk_k=5) → top-5.
-# LTR (ltr_model) là override per-step — KHÔNG đặt ở đây để các step eval non-LTR so paired không bị lọt LTR.
-# ir_baseline.yaml = base cho training/mining/diagnostic (dense TẮT); ir_smoke.yaml = fixture smoke.
+# [LEGACY — biên bản phép thử, không thuộc chain reproduce hiện tại]
+# Hybrid + rerank micro — mốc 0.9277 (dense rrf + adapter reranker-lora-micro).
+# Vai trò sống sót: audit-ir-dev-ltr + dump-rankings-dev dùng section này
+# (candidate_k 40, chunk_k 5, dense rrf — khớp dump config champion).
 seed: 2026
 data:
   documents: data/legalir/selected_contexts

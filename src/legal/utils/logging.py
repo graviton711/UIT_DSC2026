@@ -23,6 +23,11 @@ def setup_logging(level: str | int = logging.INFO, log_file: str | Path | None =
         level = getattr(logging, level.upper(), logging.INFO)
     root = logging.getLogger("legal")
     root.setLevel(level)
+    if log_file:
+        # mkdir TRƯỚC guard idempotent — lần gọi sau (handlers đã tồn tại)
+        # vẫn phải bảo đảm parent tồn tại, không phụ thuộc thứ tự caller.
+        destination = Path(log_file)
+        destination.parent.mkdir(parents=True, exist_ok=True)
     if root.handlers:
         return
     formatter = logging.Formatter(LOG_FORMAT, datefmt=TIME_FORMAT)
@@ -31,7 +36,6 @@ def setup_logging(level: str | int = logging.INFO, log_file: str | Path | None =
     root.addHandler(console)
     if log_file:
         destination = Path(log_file)
-        destination.parent.mkdir(parents=True, exist_ok=True)
         file_handler = logging.FileHandler(destination, encoding="utf-8")
         file_handler.setFormatter(formatter)
         root.addHandler(file_handler)
