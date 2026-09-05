@@ -217,8 +217,8 @@ dataset — v2 đã stage file dump hỏng (8×8532 từ smoke 27/8, code lúc �
 truncate) đè dump tốt của v1. Chỉ push local khi file local chắc chắn mới hơn
 kernel; dataset mount ở kernel luôn gắn version mới nhất, không pin được.
 
-`evaluate-sparse` và `predict-ir-sparse` dùng `ir_baseline.yaml` với
-`reranker.type=none`. Dense retrieval đã tắt trong config baseline nên hai step
+`evaluate-sparse` và `predict-ir-sparse` dùng `legacy_sparse.yaml` với
+`reranker.type=none`. Dense retrieval đã tắt trong config legacy_sparse nên hai step
 không mount `legalir-out-index` và không thể tự encode embedding.
 
 **Steps đã loại bỏ (để khỏi nhầm với chuỗi sống):** zero-shot submission

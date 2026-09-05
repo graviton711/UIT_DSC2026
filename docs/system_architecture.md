@@ -120,7 +120,7 @@ Chung fingerprint từ `chunking.load_chunks` → artifact build trên Kaggle co
 |---|---|
 | `ranking.py` | `HybridRanker` — blend lexical+dense+reference+metadata, offset bảo toàn thứ tự candidate; nhận reranker qua DI; `_ltr_rescore` reorder head qua `LTRRescorer` |
 | `ltr.py` | `LTRRescorer` — booster LightGBM xếp lại head-40 candidates theo 23 features (6 scores + 11 `pair_features` + 6 cross-candidate hierarchy từ title), model flat qua `reranker.ltr_model`: chuẩn `artifacts/ltr_rerank.txt` (OOF 0.9406), v3 cross `artifacts/ltr_rerank_cross_sparse.txt` (OOF 0.9477), v3 cross trên dump full-v3 `artifacts/ltr_rerank_cross_fullv3.txt` (OOF 0.9518) |
-| `rerank.py` | `pair_features` (11 đặc trưng) + `FEATURE_NAMES`, `FeatureReranker`, `TransformerReranker` (LoRA fine-tuned — production), `QwenReranker` (causal yes/no, legacy), `build_reranker` |
+| `rerank.py` | `pair_features` (11 đặc trưng) + `FEATURE_NAMES`, `FeatureReranker`, `TransformerReranker` (LoRA fine-tuned — production), `build_reranker` |
 | `evaluation.py` | `evaluate_rankings` — Recall/Precision top_k 1-5 (metric chính thức IR) |
 | `submission.py` | `rankings_to_submission`, `create_submission_files`, `validate_submission` (3-5 doc/câu) |
 

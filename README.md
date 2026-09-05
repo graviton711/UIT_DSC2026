@@ -78,7 +78,7 @@ uv run legal --task ir mine-negatives --config configs/production.yaml
 ```
 
 Kỳ vọng: ~37-40K pairs ghi vào `artifacts/training_pairs_v3.jsonl` (chunk-level
-mining trên train_rest — config `ir_mine.yaml` trỏ mining chỉ thấy 6.500 câu;
+mining trên train_rest — `production.yaml` trỏ mining chỉ thấy 6.500 câu;
 dev 500 không nằm trong mining — chống leak, đúng protocol "0 dev leak").
 
 ### Bước 2 — Dense index (GPU, ~2-2.5h trên T4×2)
