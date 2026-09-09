@@ -6,7 +6,7 @@ qua CLI (`legal --task ir|qa train-*`).
 | File | Trách nhiệm |
 |---|---|
 | `pairs.py` | `mine_training_pairs`/`save_training_pairs` — **chunk-level mining**: top-`reranker.chunk_n` chunk (mặc định 100) theo điểm sparse; chunk thuộc doc trong answer → positive (giữ mọi chunk), chunk sai → negative (skip `reranker.chunk_neg_min_rank` hạng đầu tránh false negative, dedup `reranker.chunk_neg_dedup`, random sample `negatives_per_query` trong window, seed config); skip câu không có positive chunk. Mỗi chunk là 1 record với nhãn của doc. `sweep_chunk_n` — khảo sát N để chốt `chunk_n`: sort điểm chunk 1 lần/câu, với mỗi N log % câu có positive, median positives/câu, median rank negative → đã chốt N=100 (retained 96.4%, median 11 pos/câu, độ hard negative không đổi từ N=40). Cả mine lẫn sweep dùng chung `_negative_chunk_candidates` (không drift) |
-| `reranker.py` | `train_feature_reranker`, `cross_validate_feature_reranker`, `train_transformer_reranker` (LoRA, `--resume`/`save_steps`/`max_steps`; `--pos-per-question`/`--neg-hard-per-question`/`--neg-random-per-question` cắt theo câu — giữ 100% coverage, `_cap_pairs_per_question`; hard/random phân nhóm theo `retrieval_score` > 0 / == 0) |
+| `reranker.py` | `train_feature_reranker`, `train_transformer_reranker` (LoRA, `--resume`/`save_steps`/`max_steps`; `--pos-per-question`/`--neg-hard-per-question`/`--neg-random-per-question` cắt theo câu — giữ 100% coverage, `_cap_pairs_per_question`; hard/random phân nhóm theo `retrieval_score` > 0 / == 0) |
 | `sft.py` | `prepare_sft_records`, `train_generator` (LoRA, `--resume`/`save_steps`) |
 
 Dependency: `legal.utils`, `legal.chunking`, `legal.indexing`, `legal.retrieval`, `legal.generation`, `legal.prompts`.

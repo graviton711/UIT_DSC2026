@@ -46,7 +46,7 @@ from legal.utils.data import load_documents, load_questions
 from legal.utils.logging import get_logger, setup_logging, stage
 
 LOGGER = get_logger("llm-fixer-smoke")
-FINAL_RE = re.compile(r"FINAL_ANSWER:\s*([A-Z])\b", re.IGNORECASE)
+ANSWER_JSON_RE = re.compile(r"\"answer\"\s*:\s*\"([A-Z])\"", re.IGNORECASE)
 THINK_END = "</think>"
 
 # Pin version đã chứng minh ở project HACKAITHON (Kaggle T4, vLLM v1)
@@ -130,13 +130,14 @@ def prepare_gpu_env() -> None:
 
 
 def parse_answer(text: str, num_choices: int) -> str | None:
-    """Chữ cái lựa chọn sau </think> — tầng chính + fallback quét đuôi
-    (pattern extractor.py HACKAITHON). Trả về chữ cái hoa hoặc None."""
+    """Chữ cái lựa chọn sau </think> — tầng chính: JSON `"answer": "C"`
+    (khuyến nghị model card Qwen3 cho MCQ); fallback quét đuôi. Trả chữ cái
+    hoa hoặc None."""
     if THINK_END not in text:
         return None
     body = text.split(THINK_END, 1)[1]
     valid = {chr(65 + i) for i in range(num_choices)}
-    match = FINAL_RE.search(body)
+    match = ANSWER_JSON_RE.search(body)
     if match and match.group(1).upper() in valid:
         return match.group(1).upper()
     tail = body[-200:]
@@ -164,8 +165,8 @@ def build_candidates(
         document = docs_by_id.get(doc_id)
         if document is None:
             continue
-        excerpt = best_passage(query, document, max_chars=400)
-        excerpt = " ".join(str(excerpt).split())[:400]
+        excerpt = best_passage(query, document, max_chars=2000)
+        excerpt = " ".join(str(excerpt).split())[:2000]
         meta = document.metadata
         letter = chr(65 + len(ids))
         lines.append(
@@ -182,21 +183,23 @@ def build_llm(model: str, gpu_mem: float):
     attention_config kwarg có thể không tồn tại trên bản vLLM khác → guard
     TypeError (bài học presence_penalty), fallback vào env var đã set sẵn.
     """
-    from vllm import LLM  # type: ignore
-
-    common = {
-        "model": model,
-        "tensor_parallel_size": 1,
-        "trust_remote_code": True,
-        "dtype": "half",
-        "max_model_len": 8192,
-        "gpu_memory_utilization": gpu_mem,
-        "enforce_eager": True,
-        "enable_prefix_caching": True,
-        "disable_custom_all_reduce": True,
-        "reasoning_parser": "qwen3",
-    }
     try:
+        from vllm import LLM  # type: ignore
+        from vllm.config import ReasoningConfig  # type: ignore
+
+        common = {
+            "model": model,
+            "tensor_parallel_size": 1,
+            "trust_remote_code": True,
+            "dtype": "half",
+            "max_model_len": 32768,  # native Qwen3-1.7B — 20×2000 chars + think 3072
+            "gpu_memory_utilization": gpu_mem,
+            "enforce_eager": True,
+            "enable_prefix_caching": True,
+            "disable_custom_all_reduce": True,
+            "reasoning_parser": "qwen3",
+            "reasoning_config": ReasoningConfig(),
+        }
         return LLM(**common, attention_config={"backend": ATTENTION_BACKEND})
     except (TypeError, ValueError) as exc:
         if ATTENTION_BACKEND not in str(exc) and "attention_config" not in str(exc):
@@ -205,6 +208,8 @@ def build_llm(model: str, gpu_mem: float):
             "LLM() không nhận attention_config (%s) — dựa vào env var %s",
             exc, "VLLM_ATTENTION_BACKEND",
         )
+        from vllm import LLM  # type: ignore
+
         return LLM(**common)
 
 
@@ -213,7 +218,7 @@ def main() -> None:
     parser.add_argument("--miss", nargs="*", default=["157372", "50608", "115494"])
     parser.add_argument("--controls", type=int, default=2)
     parser.add_argument("--k", type=int, default=20)
-    parser.add_argument("--think-budget", type=int, default=2048)
+    parser.add_argument("--think-budget", type=int, default=3072)
     parser.add_argument("--max-tokens", type=int, default=2560)
     parser.add_argument("--model", default="Qwen/Qwen3-1.7B")
     parser.add_argument("--gpu-mem", type=float, default=0.82)

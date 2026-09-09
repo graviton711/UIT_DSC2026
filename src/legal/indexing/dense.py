@@ -15,49 +15,6 @@ from legal.utils.models import Document
 from .sparse import _chunk_texts, _minmax
 
 
-def _batch_by_token_budget(
-    texts: list[str],
-    model: Any,
-    token_budget: int,
-    fallback_batch_size: int,
-) -> list[list[int]]:
-    """Greedy bin-packing: chia texts thành các batch sao cho tổng token ≤ budget.
-
-    Nếu token_budget ≤ 0 hoặc tokenizer không available → fallback về
-    batch theo count (fallback_batch_size).
-    """
-    if token_budget <= 0:
-        return [list(range(i, min(i + fallback_batch_size, len(texts)))) for i in range(0, len(texts), fallback_batch_size)]
-
-    tokenizer = getattr(model, "tokenizer", None)
-    if tokenizer is None:
-        return [list(range(i, min(i + fallback_batch_size, len(texts)))) for i in range(0, len(texts), fallback_batch_size)]
-
-    lengths: list[int] = []
-    for text in texts:
-        enc = tokenizer(text, add_special_tokens=False, truncation=False)
-        lengths.append(len(enc["input_ids"]))
-
-    indexed = sorted(enumerate(lengths), key=lambda x: x[1], reverse=True)
-
-    batches: list[list[int]] = []
-    current_batch: list[int] = []
-    current_sum = 0
-
-    for idx, length in indexed:
-        if current_batch and current_sum + length > token_budget:
-            batches.append(current_batch)
-            current_batch = []
-            current_sum = 0
-        current_batch.append(idx)
-        current_sum += length
-
-    if current_batch:
-        batches.append(current_batch)
-
-    return batches
-
-
 def resolve_dense_config(config: Mapping[str, Any]) -> dict[str, Any]:
     """Tách dense config, thừa kế `chunking` từ retrieval khi dense không khai báo."""
     retrieval = config.get("retrieval", {})

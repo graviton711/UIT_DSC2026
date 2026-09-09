@@ -1,6 +1,6 @@
 # Kiến trúc hệ thống
 
-Ngày cập nhật: 2026-09-02.
+Ngày cập nhật: 2026-09-05.
 
 ## 1. Tổng quan
 
@@ -137,10 +137,12 @@ Chung fingerprint từ `chunking.load_chunks` → artifact build trên Kaggle co
 
 | File | Trách nhiệm |
 |---|---|
-| `__init__.py` | `load_prompt(name)` → dict từ YAML; `render_prompt(name, **kwargs)` |
+| `__init__.py` | `load_prompt(name)` → dict từ YAML; `render_prompt(name, **kwargs)`; `load_prompt_payload(name)` (system_prompt + few-shot cho LLM fixer) |
 | `rag_answer.yaml` | Prompt RAG (câu hỏi + ngữ cảnh pháp lý) |
 | `instruction.yaml` | Prompt SFT (câu hỏi đơn) |
 | `rewrite_query.yaml` | Prompt rewrite query (dùng khi cần nâng retrieval) |
+| `llm_fixer.yaml` | Prompt LLM fixer — sibling resolver sau-LTR (MCQ chữ cái + RESPONSE FORMAT `FINAL_ANSWER`; MCQ fixer đã KILL — giữ làm negative result) |
+| `llm_score_pointwise.yaml` | Prompt pointwise score probe — LLM chấm điểm [0,1] từng (query, doc) độc lập, JSON `"score"` (bước 0 lever LLM v2, gate §9 benchmark) |
 
 ### `legal.training` — train reranker + SFT
 

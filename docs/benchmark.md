@@ -258,6 +258,13 @@ pairs (cắt bằng `--max-train-samples`).
 
 ## 8. Trạng thái + roadmap (2026-09-02)
 
+> **Tên file dump champion:** dump full-v3 sinh từ kernel gate-1
+> (`eval-ir-reranker-dev-maxp-hybrid-chunkk5-full`) ban đầu ghi
+> `rankings_dev_full_v3full.json` (tên riêng chống đè dump micro khi gate FAIL);
+> từ 09/09 step này ghi thẳng tên chuẩn `rankings_dev_full.json` (nội dung
+> tương đương — cùng adapter full-v3) và tự push `out-rankings`. Các bản ghi
+> `_v3full` trong biên bản cũ = tên gọi của dump champion hiện nay.
+
 Submission tốt nhất **public 0.9343 / 0.2010** (full-v3-sạch 1 epoch + LTR-v3
 trên dump mới, 02/09); cách top-1 leaderboard (0.96) +2.57. **Chuỗi full-v3
 đã qua 2 gate (dev pre-LTR 0.9177 / OOF 0.9518) và đã submit — transfer
@@ -277,17 +284,9 @@ Retest v4/v3.1 (code
 được). Audit 26/08 (45/1/9) pre-LTR — stale.
 
 **Lever thực còn lại (research 01-02/09 so với top teams ALQAC/Zalo/SoICT — thứ tự ưu tiên cập nhật sau underfitting-fix):**
-- **LLM fixer sibling (Qwen3-1.7B — MỚI, ưu tiên #1):** bệnh sibling 6/8 còn
-  miss là thiếu tín hiệu phân biệt — cross-encoder/LTR không sinh được thêm;
-  LLM với constrained classification + metadata bệnh + thinking mode có cơ hội
-  reasoning khác cấu trúc. Kế hoạch 2 tầng gate (tier-0 tok/s benchmark ~15',
-  tier-1: 34 miss + 66 control — sống: rescue ≥ 5/34 VÀ damage ≤ 2/66, tier-2:
-  full dev vs 0.9518). Chỉ 1.7B hợp lệ — **constraint tổng tham số pipeline
-  < 4B** (đã dùng 1.14B; xem system_architecture §5); fail tier-1 = lever
-  chết (không có model lớn hơn). Thiết kế chống position-bias: 2 lượt đảo
-  thứ tự, disagree → giữ LTR. Lần fail judge cũ (-29.4) KHÔNG phủ định hướng
-  này: trước đó pointwise p_yes top-20 thay thế LTR; nay là lớp fixer hẹp
-  sau-LTR theo pattern "disagreement resolver" (MeVer/CheckThat-2026, rank 6/37).
+- **LLM fixer sibling (Qwen3-1.7B — ~~ưu tiên #1~~ ĐÃ KILL 05-06/09, xem §9):**
+  2 thiết kế MCQ độc lập cùng 0/3 rescue; lever tiếp tục qua pointwise score
+  probe (§9) — không theo đuổi MCQ fixer thêm.
 - **2-3 epochs train** (rẻ — 2.13h/epoch đã đo): gặt các câu cách top-5 1-3
   hạng (6 câu); không giải sibling. Chạy sau LLM fixer tier-1 nếu còn quota.
 - **v7 iterative mining** (dump-train inference 10h → blocker làm negative):
@@ -335,3 +334,48 @@ phủ định bởi vụ này: khác cách hỏi/thêm metadata bệnh/hẹp ph�
 → fine-tune +6.1 là giá trị thật), **candidate_k 40→80** (hybrid @80 0.9773 =
 +0.5 thôi — không tương xứng chi phí rerank ×2), **model ≥ 4B bất kỳ** —
 vi phạm constraint cuộc thi (tổng tham số pipeline < 4B, đã dùng 1.14B).
+
+## 9. Lever LLM post-LTR: lịch sử + bước 0 đang chạy (06/09)
+
+**KILL 1 — MCQ fixer (05-06/09):** 2 thiết kế độc lập (excerpt 400/k8/k2010
+vs excerpt 2000/k20/max_model_len 32K), cùng verdict 0/3 rescue. Audit raw
+dump: (1) all-A 5/5 lượt-1 = few-shot gold-ở-A + position anchor; (2) model
+tự nói "2015 mới hơn" rồi vẫn chọn Luật 1995 = mâu thuẫn nội tại run-2 →
+limit năng lực 1.7B trong paradigm select-1-of-20; (3) 50608: best_passage
+che Điều 14 gold (lỗi excerpt pipeline, không phải model). Step
+`llm-fixer-smoke` + `llm_fixer.yaml` giữ lại làm negative result.
+
+**Chẩn đoán 34 miss (06/09, tính từ dump champion):** 25/34 nằm rank 6-25 với
+score gap top1-gold median **0.63** (reranker sai tự tin, không phải phân vân);
+3 câu rank-6 gap <0.05 (near-tie xoay ngẫu nhiên — nhóm `2-3 epochs train`);
+9 ngoài top-40 (first-stage). LLM lever chỉ nhắm nhóm 22 câu gap-lớn.
+
+**Bước 0 — pointwise score probe (step `llm-score-probe`, ~25' T4):** đổi
+paradigm theo đội vô địch VLSP DRiLL 2025 (EDM/ELCOM, F2 0.7261; paper
+2025.vlsp-1.19): LLM không chọn doc — LLM **chấm điểm liên tục [0,1] từng
+(query, doc) độc lập** (pointwise CoT + anchor 0/0.5/1, JSON `"score"`) →
+score thành feature cho LightGBM listwise fusion. Probe test giả định duy
+nhất: **Qwen3-1.7B pointwise score có tách gold khỏi non-gold không** —
+quần thể tự tính từ dump champion: **24 miss (gate-eligible 23 + confound
+50608) + 20 control (pool 466)** ≈ 880 calls ≈ 25'; top-20 shuffle
+seed-fixed, think 1024, sampling model card (0.6/0.95/20/presence 1.5).
+Run đầu 06/09 hỏng (quần thể 0/0 → KILL rỗng): `load_questions` trả LIST
+mà probe lookup theo `qid in dev_list` — fix map theo qid + fail-loud guard
+quần thể rỗng + `select_population()` thành hàm thuần khóa test.
+
+**Gate pre-registered (khóa trong `tests/test_llm_score_probe.py` — không
+sửa sau run):**
+- **ALIVE**: ≥60% gate-miss có outside-gold trong top-3 theo LLM score VÀ
+  ≥95% control giữ gold top-3.
+- **INVALID**: parse_fail_rate >10% (lỗi format — kết quả vô hiệu, sửa prompt
+  rồi chạy lại, không kết tội năng lực).
+- **Còn lại: KILL** — đóng sổ lever LLM v2, mọi kết luận chỉ từ raw
+  `artifacts/llm_score_probe_raw.jsonl`.
+- 50608 loại khỏi gate (excerpt che Điều 14 gold — known confound, diagnostic
+  only). 50808 (gold@rank-25) + 9 câu outside loại khỏi quần thể (ngoài tầm
+  window top-20).
+
+**Nếu ALIVE:** xây fusion — pointwise score top-20 (đủ train queries cho
+LightGBM, ước tính ~5-8h GPU full) + collective top-10 → 2 features mới vào
+LTR-v3 → retrain OOF, gate so vs 0.9518. Nếu KILL: chuyển `2-3 epochs train`
+(3 near-tie) + first-stage bench (9 outside) — benchmark.md §lever list.

@@ -26,6 +26,7 @@ PSEUDO_COMMANDS = {
     "train-ltr",
     "eval-candidates-dev",
     "llm-fixer-smoke",
+    "llm-score-probe",
 }
 
 
