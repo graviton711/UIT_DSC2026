@@ -46,6 +46,7 @@ RUNTIME = Path(__file__).resolve().parent / "kaggle_runtime.py"
 KERNEL_SLUG_NAME = "legalir-runner"
 GPU = os.getenv("KAGGLE_GPU", "NvidiaTeslaT4")
 POLL_INTERVAL = 60
+CANCELLED_KERNEL_STATUSES = ("cancel_acknowledged", "cancelled", "canceled")
 
 # module, args, timeout_h, use_gpu, mounts, push_dataset_name — args chạy nguyên vẹn như local.
 STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
@@ -1109,7 +1110,10 @@ def poll_kernel() -> str:
         if status != last:
             logger.info("→ %s", status)
             last = status
-        if status in ("complete", "error"):
+        # Kaggle reports cancellation as a terminal state too.  Without this
+        # branch the local watcher keeps polling forever after the remote
+        # kernel has already stopped.
+        if status in ("complete", "error", *CANCELLED_KERNEL_STATUSES):
             return status
         time.sleep(POLL_INTERVAL)
 
@@ -1210,6 +1214,11 @@ def print_log_tail(results: Path) -> None:
 
 def finish_run(step: str, status: str) -> None:
     """Pull kết quả (complete) hoặc log (error), rồi xóa state."""
+    if status in CANCELLED_KERNEL_STATUSES:
+        clear_state()
+        logger.info("→ Kernel đã bị hủy trên Kaggle — đã xóa local run-state")
+        return
+
     out_dir = OUTPUT_DIR / time.strftime("%Y%m%d-%H%M%S")
     out_dir.mkdir(parents=True, exist_ok=True)
     pull_output(out_dir)
