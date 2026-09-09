@@ -43,19 +43,9 @@ kaggle/output/
 .cache/
 .uv-cache/
 
-# Organizer datasets (large / released separately)
-data/legalir/train.json
-data/legalir/public_test/
-data/legalir/private-official.json
-data/legalir/selected_contexts/
-data/legalqa/train.json
-data/legalqa/public_test/
-data/legalqa/private-official.json
-data/legalqa/selected_contexts/
-
-# Track only data/README.md; ignore all organizer data.
-# dev_500.json + train_rest.json sinh bằng scripts/split_dev.py (seed 2026) —
-# không track vì tái lập được bằng lệnh.
+# Track only data/README.md; ignore all organizer data (nếu tên file BTC
+# phát hành khác, sửa đường dẫn trong YAML). dev_500.json + train_rest.json
+# sinh bằng scripts/split_dev.py (seed 2026) — không track vì tái lập được.
 data/*
 !data/README.md
 
@@ -68,6 +58,6 @@ AGENTS.md
 .DS_Store
 Thumbs.db
 
-# Smoke submissions � t�i l?p b?t k? l�c n�o b?ng scripts/smoke_reproduce.py
+# Smoke submissions — tái lập bất kỳ lúc nào bằng scripts/smoke_reproduce.py
 submissions/ir/submission_smoke.json
 submissions/ir/submission_smoke.zip

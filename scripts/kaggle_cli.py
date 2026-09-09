@@ -13,6 +13,11 @@ Ctrl+C: kernel vẫn chạy ngầm. State ở `kaggle/.run-state.json`; chạy l
 
 Chạy: `python scripts/kaggle_cli.py <cmd>` (Windows) hoặc `./scripts/kaggle.sh <cmd>`
 cmd: run <step> | resume | push-dataset <name> | pull-output | status | clear-state
+
+Chain chính thức (data → submission, T4×2): mine-pairs-v3 → index-dense →
+train-reranker → eval-...-full (gate 1 + dump, tự push out-rankings) →
+train-ltr → predict-ir-chunk-sparse-ltr-cross-full. Chi tiết:
+docs/kaggle_workflow.md.
 """
 
 from __future__ import annotations
@@ -81,6 +86,17 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-index", "out-lexical"],
         None,
     ),
+    "mine-pairs-v3": (
+        # Chain step — mine pairs v3 (1 pos + 5 hard, KHÔNG dev) đúng config
+        # production (train_rest.json — cần split_dev.py chạy local trước khi
+        # push-dataset data). Tự push out-pairs-v3 → train-reranker mount được.
+        "ir",
+        "mine-negatives --config configs/production.yaml",
+        4,
+        False,
+        ["data"],
+        "out-pairs-v3",
+    ),
     "mine-reranker-pairs": (
         "ir",
         "mine-negatives --config configs/legacy_sparse.yaml --output artifacts/training_pairs.jsonl",
@@ -132,6 +148,18 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         # out-rankings cung cấp dump + oof orders (champion 0.9343).
         "ir",
         "llm-fixer-smoke --k 20",
+        2,
+        True,
+        ["data", "out-rankings"],
+        None,
+    ),
+    "llm-score-probe": (
+        # Bước 0 lever LLM v2 — pointwise score probe: Qwen3-1.7B chấm từng
+        # (query, doc) độc lập trên top-20 (34 miss + 20 control, ~900 calls,
+        # ~25'), gate pre-registered trong docs/benchmark.md §8. MCQ fixer
+        # (llm-fixer-smoke) đã KILL — step giữ lại làm negative result.
+        "ir",
+        "llm-score-probe --k 20 --controls 20",
         2,
         True,
         ["data", "out-rankings"],
@@ -500,26 +528,33 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         None,
     ),
     "eval-ir-reranker-dev-maxp-hybrid-chunkk5-full": (
-        # Gate 1 cho full-v3-sạch (2,351 steps = 1 epoch): config production (reranker)
-        # (adapter reranker-lora + chunk_k=5 + dense rrf — mirrors mốc 0.9067).
-        # --rankings-out ghi dump 6 scores×40 candidates cùng kernel (bài học
-        # 02/09: đừng sót kernel dump riêng) — tên file RIÊNG, không đè
-        # rankings_dev_full.json (dump champion v3) nếu gate FAIL.
+        # Gate 1 + dump champion trong cùng kernel (config production = adapter
+        # full-v3): eval dev 500 pre-LTR + dump 6 scores×40 candidates với TÊN
+        # CHUẨN rankings_dev_full.json — dump luôn sinh bởi adapter full-v3,
+        # khớp phân phối predict (bài học 02/09: dump micro + predict full là
+        # lệch phân phối). Tự push out-rankings cho train-ltr.
         "ir",
         (
             "evaluate --config configs/production.yaml "
-            "--rankings-out artifacts/rankings_dev_full_v3full.json "
+            "--rankings-out artifacts/rankings_dev_full.json "
             "--parallel 2 "
             "--questions data/legalir/dev_500.json"
         ),
         3,
         True,
-        ["data", "out-index", "out-lexical", "out-reranker"],
-        None,
+        # out-lexical KHÔNG mount: cache tốc độ, không thuộc chain (tài khoản
+        # mới không có dataset này — cmd_run die ở mount check; thiếu thì kernel
+        # tự fit TF-IDF ~10-12'/shard).
+        ["data", "out-index", "out-reranker"],
+        "out-rankings",
     ),
     "dump-rankings-dev": (
         # Dump rankings ĐẦY ĐỦ 6 scores/doc cho 500 câu dev (config tốt nhất
         # chunk_k=5) → push out-rankings — đầu vào cho step train-ltr.
+        # ⚠️ LEGACY (biên bản booster micro): dump phân phối ADAPTER MICRO —
+        # KHÔNG dùng làm dump cho chain fullv3 (dump hiện hành do gate-1
+        # eval-...-full sinh với adapter full-v3). Auto-push out-rankings đè
+        # version dataset — chỉ chạy khi chắc chắn muốn dump micro.
         "ir",
         (
             "evaluate --config configs/legacy_hybrid.yaml "
@@ -752,26 +787,32 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
 }
 
 # name → (slug, [thư mục nguồn local]) — nguồn được copy vào staging khi push.
+def _lexical_caches() -> list[Path]:
+    """Cache TF-IDF full corpus cho out-lexical — resolve bằng glob thay vì
+    hardcode fingerprint (corpus đổi → fingerprint đổi). Chọn file LỚN NHẤT:
+    cache production (~1.5GB) phân biệt rõ với cache smoke/subset (~33MB)."""
+    caches = (ROOT / "artifacts" / "dense_cache").glob("lexical_*.joblib")
+    ordered = sorted(caches, key=lambda path: path.stat().st_size, reverse=True)
+    return ordered[:1]
+
+
 DATASETS: dict[str, tuple[str, list[Path]]] = {
     "data": ("legalir-data", [ROOT / "data" / "legalir", ROOT / "data" / "legalqa"]),
-    "out-index": ("legalir-out-index", [ROOT / "data" / "out" / "index"]),
-    "out-pairs": ("legalir-out-pairs", [ROOT / "data" / "out" / "pairs"]),
+    # Nguồn local = vị trí THẬT của artifact sau pull (trước đây trỏ data/out/*
+    # đã bị dọn → push-dataset stage dataset rỗng). Layout khớp kernel push:
+    # out-index (dense_cache + index), out-reranker (models/reranker-lora*).
+    "out-index": (
+        "legalir-out-index",
+        [ROOT / "artifacts" / "dense_cache", ROOT / "artifacts" / "index"],
+    ),
+    "out-pairs": ("legalir-out-pairs", [ROOT / "artifacts" / "training_pairs.jsonl"]),
     "out-pairs-v3": (
         "legalir-out-pairs-v3",
-        [
-            ROOT / "data" / "out" / "pairs-v3" / "training_pairs_v3.jsonl",
-            ROOT / "data" / "out" / "pairs-v3" / "training_pairs_v3_full.jsonl",
-        ],
+        [ROOT / "artifacts" / "pairs-v3" / "training_pairs_v3.jsonl"],
     ),
-    "out-reranker": ("legalir-out-reranker", [ROOT / "data" / "out" / "reranker"]),
-    "out-reranker-micro": (
-        "legalir-out-reranker-micro",
-        [ROOT / "data" / "out" / "reranker-micro"],
-    ),
-    "out-lexical": (
-        "legalir-out-lexical",
-        [ROOT / "artifacts" / "dense_cache" / "lexical_71156fdaa93cd68f3bfc.joblib"],
-    ),
+    "out-reranker": ("legalir-out-reranker", [ROOT / "artifacts" / "models"]),
+    "out-reranker-micro": ("legalir-out-reranker-micro", [ROOT / "artifacts" / "models"]),
+    "out-lexical": ("legalir-out-lexical", _lexical_caches()),
     "out-rankings": (
         "legalir-out-rankings",
         [
@@ -788,10 +829,13 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
 # File sản phẩm bắt buộc theo step — finish_run assert sau pull để lỗi kiểu
 # v14 (kernel exit 0 nhưng thiếu model do _MOUNT_SKIP) không lọt qua âm thầm.
 REQUIRED_OUTPUTS: dict[str, tuple[str, ...]] = {
+    "mine-pairs-v3": ("artifacts/training_pairs_v3.jsonl",),
+    "eval-ir-reranker-dev-maxp-hybrid-chunkk5-full": ("artifacts/rankings_dev_full.json",),
     "dump-rankings-dev": ("artifacts/rankings_dev_full.json",),
     "dump-rankings-dev-chunk-dense": ("artifacts/rankings_dev_full.json",),
     "dump-rankings-dev-smoke": ("artifacts/rankings_dev_full.json",),
-    "train-ltr": ("artifacts/ltr_rerank.txt",),
+    # production.yaml ltr.save_model — booster champion fullv3 (không phải ltr_rerank.txt cũ)
+    "train-ltr": ("artifacts/ltr_rerank_cross_fullv3.txt",),
     "eval-candidates-dev": ("artifacts/candidates_dev.json",),
     "audit-ir-dev-ltr": ("artifacts/audit_ltr/report.json",),
 }
@@ -1040,13 +1084,19 @@ def cmd_push_dataset(name: str) -> None:
         die(f"Dataset không hợp lệ: {name} (có: {', '.join(DATASETS)})")
     slug, sources = DATASETS[name]
     staging = KAGGLE_DIR / "dataset-stage" / slug
+    # Staging = đúng nội dung sources khai báo (bài học 30/08: file rác sót lại
+    # trong staging từ lần push trước đi theo dataset vĩnh viễn).
+    if staging.exists():
+        shutil.rmtree(staging)
     staging.mkdir(parents=True, exist_ok=True)
+    staged = 0
     for source in sources:
         if source.is_file():
             target = staging / source.name
             if target.exists():
                 target.unlink()
             shutil.copy2(source, target)
+            staged += 1
             continue
         if not source.is_dir():
             logger.warning("Bỏ qua %s (chưa tồn tại)", source)
@@ -1055,6 +1105,9 @@ def cmd_push_dataset(name: str) -> None:
         if target.exists():
             shutil.rmtree(target)
         shutil.copytree(source, target)
+        staged += 1
+    if staged == 0:
+        die(f"Không có nguồn nào tồn tại cho dataset {name}: {sources}")
     (staging / ".keep").write_text("keep", encoding="utf-8")
     (staging / "dataset-metadata.json").write_text(
         json.dumps(

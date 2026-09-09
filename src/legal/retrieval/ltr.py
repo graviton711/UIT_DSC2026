@@ -194,7 +194,6 @@ def cross_candidate_block(
         token_sets.append(_title_tokens(document.title) if document else frozenset())
         family_keys.append(_family_key(document, years[-1]))
     max_year = max((y for y in years if y is not None), default=None)
-    extra = len(EXTRA_CROSS_FEATURES.get(variant, ()))
     instrument_mask = _same_instrument_mask(documents) if variant == "v32" else None
     extra = len(EXTRA_CROSS_FEATURES.get(variant, ()))
     block = np.zeros((n, len(CROSS_FEATURE_NAMES) + extra), dtype=np.float32)
@@ -319,8 +318,5 @@ class LTRRescorer:
         documents_by_id: dict[str, Document],
     ) -> np.ndarray:
         """Điểm LTR cho từng row (thứ tự giữ nguyên so với input)."""
-        import pandas as pd
-
         features = ltr_feature_matrix(query, rows, documents_by_id)
-        frame = pd.DataFrame(features, columns=FEATURE_NAMES)
-        return np.asarray(self.booster.predict(frame), dtype=np.float32)
+        return np.asarray(self.booster.predict(features), dtype=np.float32)

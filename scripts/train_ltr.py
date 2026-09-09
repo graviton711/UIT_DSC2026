@@ -7,7 +7,9 @@ Chạy trên KERNEL CPU (step `train-ltr`):
     python scripts/train_ltr.py --save-model artifacts/ltr_rerank.txt
 
 Input:
-    artifacts/rankings_dev_full.json  — dump từ step `dump-rankings-dev` (mount out-rankings)
+    artifacts/rankings_dev_full.json  — dump champion từ kernel gate-1
+                                        eval-ir-reranker-dev-maxp-hybrid-chunkk5-full
+                                        (mount out-rankings; sinh bởi adapter full-v3)
     data/legalir/dev_500.json         — labels
     documents                         — theo config configs/production.yaml (cho pair_features)
 

@@ -137,32 +137,7 @@ uv run legal --task qa predict --config configs/qa.yaml
 uv run legal --task qa validate --config configs/qa.yaml
 ```
 
-## 5. Chạy trên Kaggle (T4×2)
-
-Cùng pipeline, cho máy không có GPU:
-
-```bash
-echo KAGGLE_API_TOKEN=<token> > .env
-python scripts/kaggle_cli.py push-dataset data                     # đẩy data lên 1 lần
-python scripts/kaggle_cli.py run index-dense                       # sau đó chain step
-python scripts/kaggle_cli.py run train-reranker
-python scripts/kaggle_cli.py run dump-rankings-dev
-python scripts/kaggle_cli.py run train-ltr
-python scripts/kaggle_cli.py push-dataset out-rankings             # booster về dataset
-python scripts/kaggle_cli.py run predict-ir-chunk-sparse-ltr-cross-full
-python scripts/kaggle_cli.py pull-output                           # kết quả về local
-```
-
-Kaggle steps dùng **cùng file config** với local (`configs/production.yaml`) —
-không có drift giữa 2 môi trường.
-
-Lưu ý mounts: `out-index` (do step `index-dense` tự push) là bắt buộc cho
-eval/predict; `out-lexical` chỉ là cache tốc độ — thiếu nó kernel fit lại
-TF-IDF (~10-12'/shard) nhưng vẫn chạy đúng, nên không có trong chain trên.
-
-Toàn bộ step + dataset + runtime đo được: [docs/kaggle_workflow.md](docs/kaggle_workflow.md).
-
-## 6. Kiểm tra trước khi nộp
+## 5. Kiểm tra trước khi nộp
 
 ```powershell
 uv run pytest -q
@@ -172,8 +147,8 @@ uv run ruff check src tests scripts
 ## Cấu trúc
 
 ```text
-configs/                 production.yaml + smoke.yaml (chain 1), qa_*.yaml (chain 2), legacy_*.yaml (biên bản)
-                         Chi tiết: configs/README.md
+configs/                 production.yaml + smoke.yaml (chain 1), qa_*.yaml (chain 2),
+                         legacy_*.yaml (biên bản phép thử — vai trò từng file: configs/README.md)
 data/legalir, legalqa/   Dữ liệu chính thức; sample/ là fixture smoke test
 src/legal/
   chunking/              Chunk + metadata
@@ -184,7 +159,9 @@ src/legal/
   training/              Mining pairs + train reranker + SFT generator
   utils/                 Config, logging, data, io, text
 submissions/ir, qa/      Bài nộp
-scripts/                 kaggle_cli.py (điều phối kernel), train_ltr.py, split_dev.py, smoke_reproduce.py
+scripts/                 split_dev.py, train_ltr.py, smoke_reproduce.py, eval_candidates_dev.py,
+                         llm_score_probe.py, llm_fixer_smoke.py,
+                         kaggle_cli.py + kaggle_runtime.py + kaggle_migrate.py (Kaggle — dev nội bộ)
 tests/                   Unit tests
 ```
 

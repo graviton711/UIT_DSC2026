@@ -253,7 +253,7 @@ def run_job() -> int:
     is_migrate = bool(ARGS) and ARGS[0] == "migrate-datasets"
     is_ltr = bool(ARGS) and ARGS[0] == "train-ltr"
     is_eval_candidates = bool(ARGS) and ARGS[0] == "eval-candidates-dev"
-    is_llm_smoke = bool(ARGS) and ARGS[0] == "llm-fixer-smoke"
+    is_llm_smoke = bool(ARGS) and ARGS[0] in ("llm-fixer-smoke", "llm-score-probe")
     is_training = bool(ARGS) and ARGS[0] == "train-transformer"
     if is_migrate:
         # Migration datasets giữa accounts — script độc lập đọc env
@@ -271,11 +271,13 @@ def run_job() -> int:
             *ARGS[1:],
         ]
     elif is_llm_smoke:
-        # LLM fixer smoke (3 miss + 2 control, Qwen3-1.7B thinking) — script
-        # độc lập, 1 GPU; args sau tên step truyền thẳng cho script.
+        # LLM smoke scripts (llm_fixer_smoke.py = MCQ fixer đã KILL /
+        # llm_score_probe.py = pointwise probe bước 0) — script độc lập,
+        # 1 GPU; args sau tên step truyền thẳng cho script.
+        script = "llm_score_probe.py" if ARGS[0] == "llm-score-probe" else "llm_fixer_smoke.py"
         command = [
             sys.executable,
-            str(PROJECT_DIR / "scripts" / "llm_fixer_smoke.py"),
+            str(PROJECT_DIR / "scripts" / script),
             *ARGS[1:],
         ]
     elif is_training:
@@ -299,7 +301,7 @@ _MOUNT_SKIP: dict[str, tuple[str, ...]] = {
     "out-index": ("dense_cache", "index"),
     "out-lexical": ("dense_cache",),
     "out-pairs": ("training_pairs.jsonl",),
-    "out-pairs-v3": ("training_pairs_v3.jsonl", "training_pairs_v3_full.jsonl"),
+    "out-pairs-v3": ("training_pairs_v3.jsonl",),
     "out-rankings": ("rankings_dev_full.json", "ltr_oof_orders.json"),
     "out-reranker": ("models/reranker-lora",),
     "out-reranker-micro": ("models/reranker-lora-micro",),
@@ -392,11 +394,17 @@ def push_dataset(name: str) -> None:
         sources = [s for s in sources if s.is_file()]
         title = "LegalIR reranker training pairs"
     elif name == "out-rankings":
-        # rankings_dev_full.json (dump) + ltr_rerank.txt (booster từ step
-        # train-ltr) — push những file nào đang tồn tại.
+        # rankings_dev_full.json (dump champion) + booster LTR — push những
+        # file nào đang tồn tại. Gate-1 eval push dump (booster chưa có);
+        # train-ltr push booster fullv3 (production.yaml ltr.save_model).
+        # Backup booster/dump cũ chỉ sống trong version history Kaggle.
         sources = [
             OUTPUT_DIR / "artifacts" / f
-            for f in ("rankings_dev_full.json", "ltr_rerank.txt")
+            for f in (
+                "rankings_dev_full.json",
+                "ltr_rerank_cross_fullv3.txt",
+                "ltr_oof_orders.json",
+            )
         ]
         sources = [s for s in sources if s.is_file()]
         title = "LegalIR out-rankings"

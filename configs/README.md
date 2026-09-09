@@ -7,7 +7,7 @@
 | `qa.yaml` | Task 2 competitive (generator LoRA) — **STALE**, QA on hold | QA steps |
 | `qa_extractive.yaml` | Task 2 baseline extractive — tham chiếu | `inspect`, mining QA |
 | `legacy_sparse.yaml` | **[Biên bản phép thử]** sparse-only 0.8153 — không thuộc chain hiện tại | kaggle legacy steps |
-| `legacy_hybrid.yaml` | **[Biên bản phép thử]** hybrid+rerank micro 0.9277; 2 step đang sống còn dùng (`audit-ir-dev-ltr`, `dump-rankings-dev`) | kaggle legacy steps |
+| `legacy_hybrid.yaml` | **[Biên bản phép thử]** hybrid+rerank micro 0.9277 — còn 2 step sống nhưng chỉ phục vụ biên bản/booster cũ: `audit-ir-dev-ltr`, `dump-rankings-dev` (dump phân phối micro). Chain production 0.9343 KHÔNG dùng file này | kaggle legacy steps |
 
 Không có kế thừa giữa file (`base:` đã bỏ 05/09) — mỗi file tự chứa, một lệnh
 = một file. Giá trị trùng giữa các file là **cố ý**: giống nhau vì cùng protocol
