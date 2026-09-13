@@ -68,18 +68,22 @@ Chain đầy đủ **chỉ từ data BTC**, khớp submission 0.9343. Tổng ~8-
 uv run python scripts/split_dev.py
 ```
 
-Sinh `data/legalir/dev_500.json` (500 câu đo gate + đầu vào LTR) và
-`data/legalir/train_rest.json` (6.500 câu train) — shuffle seed 2026, deterministic.
+Sinh `data/legalir/dev_500.json` (500 câu — đo gate, đầu vào LTR, và
+`training.exclude_dev` của mine) — shuffle seed 2026, deterministic.
 
-### Bước 1 — Mine training pairs (CPU, ~15-20')
+### Bước 1 — Mine training pairs (CPU, ~10')
 
 ```powershell
 uv run legal --task ir mine-negatives --config configs/production.yaml
 ```
 
-Kỳ vọng: ~37-40K pairs ghi vào `artifacts/training_pairs_v3.jsonl` (chunk-level
-mining trên train_rest — `production.yaml` trỏ mining chỉ thấy 6.500 câu;
-dev 500 không nằm trong mining — chống leak, đúng protocol "0 dev leak").
+Kỳ vọng: **37.619 pairs / 6.272 câu** ghi vào `artifacts/training_pairs_v3.jsonl`
+— champion protocol 17/08 (đọc từ `production.yaml`): mine trên **train.json
+7.000 câu thứ tự gốc**, cap **1 positive + 5 hard negative** mỗi câu theo thứ tự
+sample, **loại 500 câu dev** (`training.exclude_dev` — chống leak). Mine in
+SHA256 — tham chiếu champion
+`1666c3b1...41ba5d6f` (protocol-equivalent: hard negatives có thể lệch vài
+hàng ở biên do perturbation score ~1e-3, không ảnh hưởng chất lượng train).
 
 ### Bước 2 — Dense index (GPU, ~2-2.5h trên T4×2)
 

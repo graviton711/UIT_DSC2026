@@ -1503,10 +1503,10 @@ requires-dist = [
     { name = "scipy", specifier = ">=1.13" },
     { name = "scipy", marker = "extra == 'core'", specifier = "==1.18.0" },
     { name = "sentence-transformers", marker = "extra == 'ml'", specifier = ">=4.0" },
-    { name = "torch", marker = "extra == 'ml'", specifier = "==2.11.0+cu128", index = "https://download.pytorch.org/whl/cu128" },
+    { name = "torch", marker = "extra == 'ml'", index = "https://download.pytorch.org/whl/cu128" },
     { name = "tqdm", specifier = ">=4.66" },
     { name = "tqdm", marker = "extra == 'core'", specifier = "==4.70.0" },
-    { name = "transformers", marker = "extra == 'ml'", specifier = ">=4.51,<5" },
+    { name = "transformers", marker = "extra == 'ml'" },
 ]
 provides-extras = ["core", "ml"]
 

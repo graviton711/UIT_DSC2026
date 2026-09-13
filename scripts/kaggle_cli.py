@@ -87,15 +87,29 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         None,
     ),
     "mine-pairs-v3": (
-        # Chain step — mine pairs v3 (1 pos + 5 hard, KHÔNG dev) đúng config
-        # production (train_rest.json — cần split_dev.py chạy local trước khi
-        # push-dataset data). Tự push out-pairs-v3 → train-reranker mount được.
+        # Chain step — mine pairs đúng champion protocol 17/08 (1 pos + 5 hard,
+        # KHÔNG dev): mine trên train.json (thứ tự gốc) qua training.cap_*/exclude_dev
+        # trong production.yaml. Fit lexical TF-IDF → push out-lexical (cache)
+        # + out-pairs-v3 (pairs) để các bước sau dùng lại.
+        # Mount out-lexical nếu đã tồn tại từ lần chạy trước → skip fit TF-IDF.
         "ir",
         "mine-negatives --config configs/production.yaml",
         4,
         False,
-        ["data"],
-        "out-pairs-v3",
+        ["data", "out-lexical"],
+        ("out-pairs-v3", "out-lexical"),
+    ),
+    "mine-pairs-v3-dense": (
+        # Dense consensus positive selection (ViDRILL): giữ chunk positive
+        # có điểm dense cao nhất thay vì chunk đầu theo thứ tự sparse.
+        # Yêu cầu out-index (dense embeddings npz) + out-lexical (TF-IDF cache).
+        # Output: out-pairs-dense + out-lexical (cache tái sử dụng).
+        "ir",
+        "mine-negatives --config configs/production.yaml --use-dense-positive",
+        4,
+        False,
+        ["data", "out-lexical", "out-index"],
+        ("out-pairs-dense", "out-lexical"),
     ),
     "mine-reranker-pairs": (
         "ir",
@@ -172,7 +186,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         "index-dense --config configs/production.yaml",
         3,
         True,
-        ["data"],
+        ["data", "out-lexical"],
         "out-index",
     ),
     "index-dense-smoke": (
@@ -229,6 +243,44 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         True,
         ["data", "out-pairs-v3"],
         "out-reranker-micro",
+    ),
+    "train-reranker-micro-dense": (
+        # Dense consensus micro test: cùng config train-reranker-micro
+        # nhưng mount out-pairs-dense (pairs từ mine-pairs-v3-dense).
+        # batch_size=8 (match production — 16 OOM trên T4 14.5GB).
+        "ir",
+        (
+            "train-transformer --pairs artifacts/training_pairs_v3.jsonl "
+            "--output artifacts/models/reranker-lora-micro --max-length 2048 "
+            "--gradient-checkpointing --max-steps 844 --batch-size 8 "
+            "--gradient-accumulation 1 --save-steps 400 "
+            "--pos-per-question 1 --neg-hard-per-question 5 --neg-random-per-question 0"
+        ),
+        8,
+        True,
+        ["data", "out-pairs-dense"],
+        "out-reranker-micro",
+    ),
+    "train-reranker-micro-vn": (
+        # A/B base model: cùng config train-reranker-micro nhưng base
+        # BAAI/bge-reranker-v2-m3 → AITeamVN/Vietnamese_Reranker (finetune
+        # 1.1M triplets VN, cùng kiến trúc XLM-R cross-encoder → drop-in
+        # qua --base-model, 0 code mới). Output dir RIÊNG để không đè
+        # out-reranker-micro (bài học micro-dense). Gate full-train: eval
+        # -vn ≥ micro sparse 0.8727 + 1.0.
+        "ir",
+        (
+            "train-transformer --pairs artifacts/training_pairs_v3.jsonl "
+            "--base-model AITeamVN/Vietnamese_Reranker "
+            "--output artifacts/models/reranker-lora-micro-vn --max-length 2048 "
+            "--gradient-checkpointing --max-steps 844 --batch-size 8 "
+            "--gradient-accumulation 1 --save-steps 400 "
+            "--pos-per-question 1 --neg-hard-per-question 5 --neg-random-per-question 0"
+        ),
+        8,
+        True,
+        ["data", "out-pairs-v3"],
+        "out-reranker-micro-vn",
     ),
     "eval-ir-reranker-dev": (
         "ir",
@@ -309,6 +361,59 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         3,
         True,
         ["data", "out-index", "out-lexical", "out-reranker-micro"],
+        None,
+    ),
+    "eval-vn-reranker-zero-shot": (
+        # Smoke A/B base (bước 1/2): AITeamVN/Vietnamese_Reranker zero-shot,
+        # CÙNG config eval micro (hybrid RRF + chunk_k=3) để so công bằng.
+        # Model tải từ HF lúc chạy — không mount local. Gate đi tiếp micro-
+        # LoRA: > bge zero-shot 0.8453. Fail load → kill ngay, rẻ.
+        "ir",
+        (
+            "evaluate --config configs/legacy_hybrid.yaml "
+            "--override reranker.type=transformer "
+            "--override reranker.model_path=AITeamVN/Vietnamese_Reranker "
+            "--override reranker.candidate_k=40 "
+            "--override reranker.batch_size=16 "
+            "--override reranker.max_length=2048 "
+            "--override reranker.retrieval_blend=0.25 "
+            "--override reranker.chunk_k=3 "
+            "--override retrieval.dense.enabled=true "
+            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
+            "--override retrieval.dense.fusion=rrf "
+            "--override retrieval.dense.max_length=512 "
+            "--parallel 2 "
+            "--questions data/legalir/dev_500.json"
+        ),
+        3,
+        True,
+        ["data", "out-index", "out-lexical"],
+        None,
+    ),
+    "eval-ir-reranker-dev-maxp-hybrid-vn": (
+        # Eval A/B base (bước 2/2): micro-LoRA trên base VN (từ
+        # train-reranker-micro-vn). So trực tiếp vs micro sparse 0.8727 —
+        # gate full-train ≥ 0.8827 (+1.0).
+        "ir",
+        (
+            "evaluate --config configs/legacy_hybrid.yaml "
+            "--override reranker.type=transformer "
+            "--override reranker.model_path=artifacts/models/reranker-lora-micro-vn "
+            "--override reranker.candidate_k=40 "
+            "--override reranker.batch_size=16 "
+            "--override reranker.max_length=2048 "
+            "--override reranker.retrieval_blend=0.25 "
+            "--override reranker.chunk_k=3 "
+            "--override retrieval.dense.enabled=true "
+            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
+            "--override retrieval.dense.fusion=rrf "
+            "--override retrieval.dense.max_length=512 "
+            "--parallel 2 "
+            "--questions data/legalir/dev_500.json"
+        ),
+        3,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-micro-vn"],
         None,
     ),
     "debug-dense-fusion": (
@@ -542,10 +647,8 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ),
         3,
         True,
-        # out-lexical KHÔNG mount: cache tốc độ, không thuộc chain (tài khoản
-        # mới không có dataset này — cmd_run die ở mount check; thiếu thì kernel
-        # tự fit TF-IDF ~10-12'/shard).
-        ["data", "out-index", "out-reranker"],
+        # out-lexical: cache TF-IDF — skip fit ~10-12'/shard.
+        ["data", "out-index", "out-reranker", "out-lexical"],
         "out-rankings",
     ),
     "dump-rankings-dev": (
@@ -576,7 +679,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         3,
         True,
         ["data", "out-index", "out-lexical", "out-reranker-micro"],
-        "out-rankings",
+        None,
     ),
     "dump-rankings-dev-chunk-dense": (
         # Dump rankings 500 câu dev dưới chunk_selection=dense (eval ĐẠT gate
@@ -610,15 +713,15 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         None,
     ),
     "train-ltr": (
-        # LTR combiner - LightGBM OOF 5-fold tr�n rankings dump (CPU kernel,
-        # kh�ng t?n quota GPU). In gain paired vs baseline ngay cu?i log.
-        # Params trong configs/production.yaml (dùng chung local).
+        # LTR combiner - LightGBM OOF 5-fold trên rankings dump (CPU kernel,
+        # không tốn quota GPU). Push out-rankings (bao gồm booster mới)
+        # để predict-ir-chunk-sparse-ltr-cross-full mount.
         "ir",
         "train-ltr --config configs/production.yaml",
         3,
         False,
         ["data", "out-rankings"],
-        None,
+        "out-rankings",
     ),
     "eval-ir-reranker-dev-maxp-chunkk5-ltr-smoke": (
         # Smoke LTR: 8 câu, không push — kiểm chứng nạp booster + rescore
@@ -766,12 +869,36 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-index", "out-lexical", "out-reranker", "out-rankings"],
         None,
     ),
+    "prepare-sft": (
+        # CPU — chuẩn bị SFT JSONL từ train.json cho LoRA generator.
+        # Output: artifacts/task2/sft.jsonl (không push dataset, đủ cho
+        # train-generator chạy tiếp trong cùng kernel hoặc step sau).
+        "qa",
+        "prepare-sft --config configs/qa.yaml",
+        1,
+        False,
+        ["data"],
+        None,
+    ),
+    "train-generator": (
+        # T4 — fine-tune LoRA Qwen3-1.7B generator trên SFT JSONL.
+        # Input: artifacts/task2/sft.jsonl (từ prepare-sft).
+        # Output: artifacts/models/qa-lora/ → push out-qa-generator.
+        "qa",
+        "train-generator --config configs/qa.yaml",
+        8,
+        True,
+        ["data"],
+        "out-qa-generator",
+    ),
     "predict-qa": (
+        # T4 — predict Task 2, tạo submission.zip.
+        # Input: data + model (từ out-qa-generator mount hoặc local).
         "qa",
         "predict --config configs/qa.yaml",
         8,
         True,
-        ["data"],
+        ["data", "out-qa-generator"],
         None,
     ),
     "migrate-datasets": (
@@ -808,19 +935,22 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
     "out-pairs": ("legalir-out-pairs", [ROOT / "artifacts" / "training_pairs.jsonl"]),
     "out-pairs-v3": (
         "legalir-out-pairs-v3",
-        [ROOT / "artifacts" / "pairs-v3" / "training_pairs_v3.jsonl"],
+        [ROOT / "artifacts" / "training_pairs_v3.jsonl"],
+    ),
+    "out-pairs-dense": (
+        "legalir-out-pairs-dense",
+        [ROOT / "artifacts" / "training_pairs_v3.jsonl"],
     ),
     "out-reranker": ("legalir-out-reranker", [ROOT / "artifacts" / "models"]),
     "out-reranker-micro": ("legalir-out-reranker-micro", [ROOT / "artifacts" / "models"]),
+    "out-reranker-micro-vn": ("legalir-out-reranker-micro-vn", [ROOT / "artifacts" / "models"]),
+    "out-qa-generator": ("legalir-out-qa-generator", [ROOT / "artifacts" / "models"]),
     "out-lexical": ("legalir-out-lexical", _lexical_caches()),
     "out-rankings": (
         "legalir-out-rankings",
         [
             ROOT / "artifacts" / "rankings_dev_full.json",
-            ROOT / "artifacts" / "ltr_rerank.txt",
-            ROOT / "artifacts" / "ltr_rerank_cross_sparse.txt",
             ROOT / "artifacts" / "ltr_rerank_cross_fullv3.txt",
-            ROOT / "artifacts" / "ltr_oof_orders.json",
         ],
     ),
 }
@@ -830,6 +960,7 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
 # v14 (kernel exit 0 nhưng thiếu model do _MOUNT_SKIP) không lọt qua âm thầm.
 REQUIRED_OUTPUTS: dict[str, tuple[str, ...]] = {
     "mine-pairs-v3": ("artifacts/training_pairs_v3.jsonl",),
+    "mine-pairs-v3-dense": ("artifacts/training_pairs_v3.jsonl",),
     "eval-ir-reranker-dev-maxp-hybrid-chunkk5-full": ("artifacts/rankings_dev_full.json",),
     "dump-rankings-dev": ("artifacts/rankings_dev_full.json",),
     "dump-rankings-dev-chunk-dense": ("artifacts/rankings_dev_full.json",),
@@ -992,7 +1123,7 @@ def env_vars_block() -> str:
     )
 
 
-def render_script(module: str, args: str, mounts: list[str], push_dataset: str | None) -> str:
+def render_script(module: str, args: str, mounts: list[str], push_datasets: list[str] | None) -> str:
     source = RUNTIME.read_text(encoding="utf-8")
     replacements = {
         "__B64_ZIP__": json.dumps(pack_source()),
@@ -1000,7 +1131,7 @@ def render_script(module: str, args: str, mounts: list[str], push_dataset: str |
         "__ARGS__": json.dumps(args.split()),
         "__MOUNTS__": json.dumps(mounts),
         "__ENV_VARS__": env_vars_block(),
-        "__PUSH_DATASET__": json.dumps(push_dataset) if push_dataset else "None",
+        "__PUSH_DATASETS__": json.dumps(push_datasets or []),
     }
     for placeholder, value in replacements.items():
         if placeholder not in source:
@@ -1031,10 +1162,10 @@ def write_metadata(use_gpu: bool, mounts: list[str]) -> None:
     )
 
 
-def push_kernel(module: str, args: str, use_gpu: bool, mounts: list[str], push_dataset: str | None) -> None:
+def push_kernel(module: str, args: str, use_gpu: bool, mounts: list[str], push_datasets: list[str] | None) -> None:
     KERNEL_DIR.mkdir(parents=True, exist_ok=True)
     (KERNEL_DIR / "kaggle_run.py").write_text(
-        render_script(module, args, mounts, push_dataset), encoding="utf-8"
+        render_script(module, args, mounts, push_datasets), encoding="utf-8"
     )
     write_metadata(use_gpu, mounts)
     logger.info(
@@ -1291,6 +1422,7 @@ def cmd_run(step: str) -> None:
     if step not in STEPS:
         die(f"Step không hợp lệ: {step} (có: {', '.join(STEPS)})")
     module, args, _, use_gpu, mounts, push_dataset = STEPS[step]
+    push_datasets = [push_dataset] if isinstance(push_dataset, str) else list(push_dataset) if push_dataset else None
     state = load_state()
     if state:
         logger.info(
@@ -1311,7 +1443,7 @@ def cmd_run(step: str) -> None:
             die(
                 f"Dataset {slug} chưa tồn tại — chạy: python scripts/kaggle_cli.py push-dataset {name}"
             )
-    push_kernel(module, args, use_gpu, mounts, push_dataset)
+    push_kernel(module, args, use_gpu, mounts, push_datasets)
     save_state(step)
     logger.info("→ VM: python -m legal.cli --task %s %s", module, args)
     try:

@@ -44,7 +44,8 @@ class HybridRanker:
         self.documents_by_id = {document.document_id: document for document in documents}
         self.ltr = None
         ltr_model = self.reranker_config.get("ltr_model")
-        if ltr_model:
+        reranker_type = self.reranker_config.get("type", "none")
+        if ltr_model and reranker_type != "none":
             # Import muộn — tránh kéo lightgbm vào các pipeline không dùng LTR.
             from legal.retrieval.ltr import LTRRescorer
             from legal.utils.config import project_path

@@ -4,10 +4,10 @@
 # section của mình, command nào cũng chỉ `--config configs/production.yaml`.)
 #
 # Bước → section đọc:
-#   mine-negatives    → data + retrieval (dense BỊ code tắt bắt buộc — mining
-#                       protocol sparse-only) + training.pairs_path
+#   mine-negatives    → data + retrieval (mặc định sparse-only; thêm
+#                       --use-dense-positive để dùng dense consensus) + training.pairs_path
 #   index-dense       → data + retrieval.dense + indexing.db_path
-#   train-transformer → training.* (LoRA full-v3, 2,351 steps = 1 epoch)
+#   train-transformer → training.* (LoRA full-v3, 1 epoch — 2-epoch overfit 13/09, revert)
 #   evaluate (dump)   → data.dev_questions + retrieval + reranker (ltr_model BỊ
 #                       code bỏ bắt buộc — dump luôn pre-LTR, so paired sạch)
 #                       + output.rankings_out
@@ -18,8 +18,8 @@ seed: 2026
 
 data:
   documents: data/legalir/selected_contexts
-  train_questions: data/legalir/train_rest.json   # sinh bằng scripts/split_dev.py (loại dev 500 khỏi mining — chống leak)
-  dev_questions: data/legalir/dev_500.json        # gate + dump rankings + train LTR
+  train_questions: data/legalir/train.json        # mine trên FULL train.json 7.000 câu, thứ tự gốc (đúng protocol mine gốc 17/08); dev loại ở tầng pairs qua training.exclude_dev
+  dev_questions: data/legalir/dev_500.json        # gate + dump rankings + train LTR + exclude_dev của mine
   test_questions: data/legalir/public_test/public-official.json
 
 retrieval:
@@ -58,13 +58,16 @@ reranker:
 
 training:
   pairs_path: artifacts/training_pairs_v3.jsonl    # output của mine-negatives, input của train
+  cap_pos: 1                                       # champion protocol 17/08: 1 positive đầu/câu theo thứ tự sample
+  cap_hard: 5                                      # 5 hard negative đầu/câu (không sort — giữ thứ tự window)
+  exclude_dev: true                                # loại 500 câu dev khỏi pairs (mine đủ để giữ rng stream)
   output: artifacts/models/reranker-lora
   base_model: BAAI/bge-reranker-v2-m3
   epochs: 1.0
+  max_steps: 2351                               # cap champion 02/09 (≈1 epoch) — khóa số steps, chống drift khi pairs đổi
   max_length: 2048
   batch_size: 8
   gradient_accumulation: 1
-  max_steps: 2351
   save_steps: 400
   save_total_limit: 2
   gradient_checkpointing: true

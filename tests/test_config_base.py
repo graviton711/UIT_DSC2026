@@ -63,7 +63,7 @@ def test_production_bit_identical_to_champion_chain() -> None:
     assert dense["weight"] == 0.4
     assert config["seed"] == 2026
     assert config["data"]["documents"] == "data/legalir/selected_contexts"
-    assert config["data"]["train_questions"] == "data/legalir/train_rest.json"
+    assert config["data"]["train_questions"] == "data/legalir/train.json"
     assert config["data"]["dev_questions"] == "data/legalir/dev_500.json"
     # LTR + training + output đúng production
     assert config["training"]["max_steps"] == 2351

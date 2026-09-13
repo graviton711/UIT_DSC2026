@@ -1,7 +1,7 @@
 """Kaggle kernel runner — chạy TRÊN VM Kaggle (kernel_type=script).
 
 Template: scripts/kaggle_cli.py replace placeholder __B64_ZIP__, __ARGS__,
-__MOUNTS__, __ENV_VARS__, __PUSH_DATASET__ rồi `kaggle kernels push`.
+__MOUNTS__, __ENV_VARS__, __PUSH_DATASETS__ rồi `kaggle kernels push`.
 
 Sau job: gom kết quả vào /kaggle/working/output/, push dataset nếu step yêu cầu
 (out-index/out-reranker), cleanup phần còn lại, local pull output sau complete.
@@ -32,7 +32,7 @@ MODULE = __MODULE__  # type: ignore  # noqa: F821  — "ir" hoặc "qa"
 ARGS = __ARGS__  # type: ignore  # noqa: F821  — list[str]
 MOUNTS = __MOUNTS__  # type: ignore  # noqa: F821  — list str: "data", "out-index", "out-reranker"
 ENV_VARS = __ENV_VARS__  # type: ignore  # noqa: F821  — list[(key, value)] từ .env (gồm KAGGLE_*)
-PUSH_DATASET = __PUSH_DATASET__  # type: ignore  # noqa: F821  — None hoặc "out-index"/"out-reranker"
+PUSH_DATASETS = __PUSH_DATASETS__  # type: ignore  # noqa: F821  — list, ví dụ ["out-pairs-v3", "out-lexical"]
 for _env_key, _env_value in ENV_VARS:
     os.environ.setdefault(_env_key, _env_value)
 
@@ -197,6 +197,13 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-pairs-v3 → artifacts/training_pairs_v3.jsonl")
         else:
             LOGGER.warning("Không mount được legalir-out-pairs-v3 — thiếu training pairs v3")
+    if "out-pairs-dense" in MOUNTS:
+        source = find_input("legalir-out-pairs-dense")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-pairs-dense → artifacts/training_pairs_v3.jsonl")
+        else:
+            LOGGER.warning("Không mount được legalir-out-pairs-dense — thiếu dense consensus pairs")
     if "out-rankings" in MOUNTS:
         source = find_input("legalir-out-rankings")
         if source is not None:
@@ -218,6 +225,20 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-reranker-micro → artifacts/models/")
         else:
             LOGGER.warning("Không mount được legalir-out-reranker-micro — bắt đầu không có model micro")
+    if "out-reranker-micro-vn" in MOUNTS:
+        source = find_input("legalir-out-reranker-micro-vn")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-reranker-micro-vn → artifacts/models/")
+        else:
+            LOGGER.warning("Không mount được legalir-out-reranker-micro-vn — bắt đầu không có model micro-vn")
+    if "out-qa-generator" in MOUNTS:
+        source = find_input("legalir-out-qa-generator")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-qa-generator → artifacts/models/")
+        else:
+            LOGGER.warning("Không mount được legalir-out-qa-generator — bắt đầu không có QA model")
 
 
 def install_deps() -> None:
@@ -231,10 +252,12 @@ def install_deps() -> None:
     packages = [
         "peft",
         "accelerate",
-        # <5: TrainingArguments mất group_by_length ở 5.x (khớp pin pyproject).
-        # Image Kaggle có thể bump lên 5.x bất cứ lúc nào — không pin là crash
-        # train-transformer giữa production run.
-        "transformers>=4.51,<5",
+        # Nguyên bản champion 01/09: không pin → pip giữ version transformers sẵn
+        # trong image Kaggle (bare install không nâng cấp). Pin >=4.51,<5 cũ
+        # lôi 4.x mới nhất từ PyPI → khác version image champion → gradient
+        # checkpointing đổi hành vi, loss 0.59→0.79, gate 0.9177→0.866.
+        # Nếu image bump 5.x (mất group_by_length) → crash sớm, pin lại là xong.
+        "transformers",
         "datasets",
         "faiss-cpu",
         "sentence-transformers",
@@ -243,6 +266,11 @@ def install_deps() -> None:
     ]
     if run([sys.executable, "-m", "pip", "install", "-q", "-e", ".[core]", *packages]) != 0:
         raise RuntimeError("pip install thất bại")
+    # Fingerprint env — pip -q không lộ version, cần để truy khi kết quả lệch.
+    run([sys.executable, "-c",
+         "import torch,transformers,accelerate,peft;"
+         "print('ENV', torch.__version__, transformers.__version__, "
+         "accelerate.__version__, peft.__version__)"])
 
 
 def run_job() -> int:
@@ -302,9 +330,12 @@ _MOUNT_SKIP: dict[str, tuple[str, ...]] = {
     "out-lexical": ("dense_cache",),
     "out-pairs": ("training_pairs.jsonl",),
     "out-pairs-v3": ("training_pairs_v3.jsonl",),
+    "out-pairs-dense": ("training_pairs_v3.jsonl",),
     "out-rankings": ("rankings_dev_full.json", "ltr_oof_orders.json"),
     "out-reranker": ("models/reranker-lora",),
     "out-reranker-micro": ("models/reranker-lora-micro",),
+    "out-reranker-micro-vn": ("models/reranker-lora-micro-vn",),
+    "out-qa-generator": ("models/qa-lora",),
 }
 
 
@@ -370,9 +401,12 @@ def push_dataset(name: str) -> None:
         "out-lexical": "legalir-out-lexical",
         "out-pairs": "legalir-out-pairs",
         "out-pairs-v3": "legalir-out-pairs-v3",
+        "out-pairs-dense": "legalir-out-pairs-dense",
         "out-rankings": "legalir-out-rankings",
         "out-reranker": "legalir-out-reranker",
         "out-reranker-micro": "legalir-out-reranker-micro",
+        "out-reranker-micro-vn": "legalir-out-reranker-micro-vn",
+        "out-qa-generator": "legalir-out-qa-generator",
     }[name]
     owner = _resolve_username()
     if not owner:
@@ -412,13 +446,23 @@ def push_dataset(name: str) -> None:
         sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v3.jsonl"]
         sources = [s for s in sources if s.is_file()]
         title = "LegalIR reranker training pairs v3"
-    elif name == "out-reranker" or name == "out-reranker-micro":
+    elif name == "out-pairs-dense":
+        sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v3.jsonl"]
+        sources = [s for s in sources if s.is_file()]
+        title = "LegalIR reranker training pairs (dense consensus)"
+    elif name == "out-reranker" or name == "out-reranker-micro" or name == "out-reranker-micro-vn":
         # Keep the dataset layout `models/reranker-lora/...`; mounting it into
         # PROJECT_DIR/artifacts restores the CLI path
         # `artifacts/models/reranker-lora` used by predict-ir-rerank.
         sources = [OUTPUT_DIR / "artifacts" / "models"]
         sources = [s for s in sources if s.is_dir()]
         title = "LegalIR out-reranker (model lora)"
+    elif name == "out-qa-generator":
+        # Keep the dataset layout `models/qa-lora/...`; mounting it into
+        # PROJECT_DIR/artifacts restores `artifacts/models/qa-lora`.
+        sources = [OUTPUT_DIR / "artifacts" / "models"]
+        sources = [s for s in sources if s.is_dir()]
+        title = "LegalIR QA generator (LoRA Qwen3-1.7B)"
     else:
         return
 
@@ -529,8 +573,9 @@ def main() -> None:
         success = False
     try:
         collect_outputs()
-        if success and PUSH_DATASET:
-            push_dataset(PUSH_DATASET)
+        if success and PUSH_DATASETS:
+            for ds in PUSH_DATASETS:
+                push_dataset(ds)
     finally:
         cleanup()
     print(

@@ -51,8 +51,12 @@ def test_production_training_config_resolution() -> None:
     assert training["pos_per_question"] == 1
     assert training["neg_hard_per_question"] == 5
     assert training["neg_random_per_question"] == 0
-    # mining loại dev
-    assert config["data"]["train_questions"] == "data/legalir/train_rest.json"
+    # Champion protocol mine: cap trên thứ tự sample + loại dev ở tầng pairs
+    assert training["cap_pos"] == 1
+    assert training["cap_hard"] == 5
+    assert training["exclude_dev"] is True
+    # mine chạy trên FULL train.json (thứ tự gốc — đúng mine gốc 17/08)
+    assert config["data"]["train_questions"] == "data/legalir/train.json"
 
 
 def test_production_ltr_config_resolution() -> None:

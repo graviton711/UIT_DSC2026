@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import random
 from pathlib import Path
 from statistics import median
@@ -12,6 +13,8 @@ from legal.retrieval.ranking import HybridRanker
 from legal.utils.config import project_path
 from legal.utils.io import write_jsonl
 from legal.utils.models import Document, Question
+
+LOGGER = logging.getLogger(__name__)
 
 
 def _negative_chunk_candidates(
@@ -52,16 +55,29 @@ def mine_training_pairs(
     chunk_n: int | None = None,
     dedup_per_doc: int | None = None,
     neg_min_rank: int | None = None,
+    cap_pos: int | None = None,
+    cap_hard: int | None = None,
+    exclude_question_ids: set[str] | None = None,
+    use_dense_positive: bool = False,
 ) -> list[dict[str, Any]]:
     """Chunk-level mining: top-N chunk theo điểm sparse, nhãn theo doc.
 
-    Positive = MỌI chunk trong top-N thuộc doc trong answer (MaxP thuần —
-    phòng thủ chunk-selection của sparse ở inference, khi doc đúng chiếm
-    nhiều slot top-N). Negative = chunk sai doc còn lại, bỏ qua
-    `neg_min_rank` hạng đầu (tránh false negative), dedup `dedup_per_doc`
-    chunk/doc, random sample `negatives_per_query` từ window (FlagEmbedding/
-    DRILL — diversity thay vì top cứng). Câu không có chunk positive nào
-    trong top-N bị skip (không thể cứu bằng reranker).
+    Positive = chunk thuộc doc answer trong top-N sparse. Khi có nhiều
+    positive chunks: cap_pos=1 giữ chunk ĐẦU theo thứ tự sparse (default)
+    hoặc chunk có điểm dense cao nhất (use_dense_positive=True — ViDRILL
+    consensus). Negative = chunk sai doc còn lại, bỏ qua `neg_min_rank`
+    hạng đầu (tránh false negative), dedup `dedup_per_doc` chunk/doc,
+    random sample `negatives_per_query` từ window. Câu không có chunk
+    positive nào trong top-N bị skip.
+
+    `cap_pos`/`cap_hard` cắt số pair/câu TRÊN THỨ TỰ SAMPLE (pos đầu + hard
+    đầu, không sort) — champion protocol 17/08. `exclude_question_ids` loại
+    câu (dev) SAU khi mine — rng stream giữ nguyên, chống leak.
+
+    `use_dense_positive=True`: load dense embeddings (AITeamVN) 1 lần,
+    score mỗi positive chunk bằng cosine(query, chunk), giữ chunk điểm
+    cao nhất thay vì chunk đầu theo sparse. Yêu cầu `out-index` mounted
+    (artifacts/dense_cache/dense_*.npz).
     """
     retrieval_config = json.loads(json.dumps(config))
     retrieval_config["reranker"]["type"] = "none"
@@ -92,9 +108,41 @@ def mine_training_pairs(
     chunk_texts = [
         f"{chunk.title}\n{chunk.content}".strip() for chunk in lexical.chunks
     ]
+    # Dense positive selection: load embeddings + query encoder 1 lần.
+    dense_embeddings: np.ndarray | None = None
+    query_encoder = None
+    if use_dense_positive:
+        dense_cache_dir = project_path(config, "artifacts/dense_cache")
+        npz_files = list(dense_cache_dir.glob("dense_*.npz"))
+        if not npz_files:
+            raise FileNotFoundError(
+                f"Không tìm thấy dense npz trong {dense_cache_dir} — "
+                "cần mount out-index (artifacts/dense_cache/dense_*.npz)"
+            )
+        cached = np.load(npz_files[0])
+        dense_embeddings = cached["embeddings"]
+        if len(dense_embeddings) != len(lexical.chunks):
+            raise ValueError(
+                f"dense chunks ({len(dense_embeddings)}) != lexical chunks "
+                f"({len(lexical.chunks)}) — dense_consensus cần dense thừa kế chunking lexical"
+            )
+        # Renormalize để dot product = cosine
+        norms = np.linalg.norm(dense_embeddings, axis=1, keepdims=True)
+        dense_embeddings = dense_embeddings / np.maximum(norms, 1e-12)
+        from sentence_transformers import SentenceTransformer
+        dense_config = config.get("retrieval", {}).get("dense", {})
+        model_name = str(dense_config.get("model", "AITeamVN/Vietnamese_Embedding_v2"))
+        query_encoder = SentenceTransformer(model_name, trust_remote_code=True)
+        LOGGER.info(
+            "Dense positive selection: loaded %d chunk embeddings + %s query encoder",
+            len(dense_embeddings),
+            model_name,
+        )
     all_ids = list(by_id)
     records: list[dict[str, Any]] = []
-    for question in questions:
+    for processed, question in enumerate(questions, start=1):
+        if processed % 500 == 0 or processed == len(questions):
+            LOGGER.info("mine: %d/%d câu", processed, len(questions))
         positive_ids = set(question.positive_document_ids)
         if not positive_ids:
             raise ValueError(f"Question {question.question_id} không có nhãn")
@@ -111,6 +159,27 @@ def mine_training_pairs(
         ]
         if not positive_chunks:
             continue
+        # Dense consensus: giữ chunk positive có điểm dense cao nhất
+        # thay vì chunk đầu theo thứ tự sparse (ViDRILL protocol).
+        if use_dense_positive and dense_embeddings is not None and query_encoder is not None:
+            dense_config = config.get("retrieval", {}).get("dense", {})
+            query_instruction = dense_config.get("query_instruction", "")
+            encode_kwargs: dict[str, Any] = {
+                "batch_size": 1,
+                "normalize_embeddings": True,
+                "show_progress_bar": False,
+                "convert_to_numpy": True,
+            }
+            if query_instruction:
+                encode_kwargs["prompt"] = query_instruction + "\nQuery: "
+            qemb = np.asarray(
+                query_encoder.encode([question.text], **encode_kwargs),
+                dtype=np.float32,
+            )[0]
+            # Dot product trên normalized vectors = cosine similarity
+            pos_scores = dense_embeddings[positive_chunks] @ qemb
+            best_idx = int(np.argmax(pos_scores))
+            positive_chunks = [positive_chunks[best_idx]]
         candidates = _negative_chunk_candidates(
             top, chunk_doc_ids, positive_ids, dedup_per_doc, neg_min_rank
         )
@@ -120,6 +189,24 @@ def mine_training_pairs(
         selected = [(index, 1) for index in positive_chunks] + [
             (index, 0) for index in negative_chunks
         ]
+        if cap_pos is not None or cap_hard is not None:
+            # Champion protocol: cắt trên THỨ TỰ SAMPLE — pos đầu rồi hard
+            # đầu, không sort lại (file champion 17/08 giữ thứ tự window).
+            kept: list[tuple[int, int]] = []
+            pos_taken = 0
+            hard_taken = 0
+            for chunk_index, label in selected:
+                if label == 1:
+                    if cap_pos is not None and pos_taken >= cap_pos:
+                        continue
+                    pos_taken += 1
+                elif cap_hard is not None and hard_taken >= cap_hard:
+                    continue
+                else:
+                    hard_taken += 1
+                kept.append((chunk_index, label))
+            selected = kept
+        question_rows: list[dict[str, Any]] = []
         used_docs = {chunk_doc_ids[index] for index, _ in selected}
         if random_negatives:
             remaining = [
@@ -129,26 +216,29 @@ def mine_training_pairs(
             ]
             if remaining:
                 picked = rng.sample(remaining, min(random_negatives, len(remaining)))
-                groups = lexical.best_chunk_texts(
-                    question.text,
-                    [by_id[item] for item in picked],
-                    k=1,
-                    scores=scores,
-                )
-                for document_id, passages in zip(picked, groups):
-                    for passage in passages:
-                        records.append(
-                            {
-                                "question_id": question.question_id,
-                                "query": question.text,
-                                "document_id": document_id,
-                                "passage": passage,
-                                "label": 0,
-                                "retrieval_score": 0.0,
-                            }
-                        )
+                # Cap bật (champion protocol): vẫn sample để giữ rng stream
+                # nhất quán protocol gốc, nhưng không ghi random negatives.
+                if cap_pos is None and cap_hard is None:
+                    groups = lexical.best_chunk_texts(
+                        question.text,
+                        [by_id[item] for item in picked],
+                        k=1,
+                        scores=scores,
+                    )
+                    for document_id, passages in zip(picked, groups):
+                        for passage in passages:
+                            question_rows.append(
+                                {
+                                    "question_id": question.question_id,
+                                    "query": question.text,
+                                    "document_id": document_id,
+                                    "passage": passage,
+                                    "label": 0,
+                                    "retrieval_score": 0.0,
+                                }
+                            )
         for chunk_index, label in selected:
-            records.append(
+            question_rows.append(
                 {
                     "question_id": question.question_id,
                     "query": question.text,
@@ -158,6 +248,11 @@ def mine_training_pairs(
                     "retrieval_score": float(scores[chunk_index]),
                 }
             )
+        if exclude_question_ids is not None and question.question_id in exclude_question_ids:
+            # Dev: vẫn mine đủ (rng stream nhất quán với protocol gốc) nhưng
+            # không ghi pairs — chống leak.
+            continue
+        records.extend(question_rows)
     return records
 
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import logging
 import os
@@ -205,6 +206,19 @@ def command_ir_mine(args) -> None:
         _print(stats)
         return
     with stage(logger, "mine training pairs"):
+        cap_pos = args.cap_pos if args.cap_pos is not None else config.get("training", {}).get("cap_pos")
+        cap_hard = args.cap_hard if args.cap_hard is not None else config.get("training", {}).get("cap_hard")
+        exclude_ids: set[str] | None = None
+        if args.exclude_dev or config.get("training", {}).get("exclude_dev"):
+            dev_questions = config.get("data", {}).get("dev_questions")
+            if not dev_questions:
+                raise SystemExit(
+                    "exclude-dev cần data.dev_questions trong config — config hiện tại không có"
+                )
+            dev_path = project_path(config, dev_questions)
+            exclude_ids = {
+                str(key) for key in json.loads(dev_path.read_text(encoding="utf-8"))
+            }
         records = mine_training_pairs(
             config,
             documents,
@@ -214,11 +228,24 @@ def command_ir_mine(args) -> None:
             chunk_n=args.chunk_n,
             dedup_per_doc=args.dedup,
             neg_min_rank=args.neg_min_rank,
+            cap_pos=cap_pos,
+            cap_hard=cap_hard,
+            exclude_question_ids=exclude_ids,
+            use_dense_positive=getattr(args, "use_dense_positive", False),
         )
     output = project_path(config, args.output or config.get("training", {}).get("pairs_path", "artifacts/training_pairs.jsonl"))
     save_training_pairs(output, records)
     logger.info("Đã ghi %d pairs vào %s", len(records), output)
-    _print({"saved_to": str(output), "pairs": len(records)})
+    digest = hashlib.sha256(output.read_bytes()).hexdigest()
+    logger.info("SHA256: %s", digest)
+    _print(
+        {
+            "saved_to": str(output),
+            "pairs": len(records),
+            "questions": len({record["question_id"] for record in records}),
+            "sha256": digest,
+        }
+    )
 
 
 def command_ir_train_transformer(args) -> None:
@@ -1014,6 +1041,21 @@ def build_parser() -> argparse.ArgumentParser:
     mine.add_argument("--negatives", type=int, default=12)
     mine.add_argument("--random", type=int, default=2)
     mine.add_argument(
+        "--cap-pos",
+        type=int,
+        help="Giữ tối đa N positive/câu theo thứ tự sample (mặc định training.cap_pos)",
+    )
+    mine.add_argument(
+        "--cap-hard",
+        type=int,
+        help="Giữ tối đa N hard negative/câu theo thứ tự sample (mặc định training.cap_hard)",
+    )
+    mine.add_argument(
+        "--exclude-dev",
+        action="store_true",
+        help="Loại câu dev (data.dev_questions) khỏi pairs — mine đủ để giữ rng stream (mặc định training.exclude_dev)",
+    )
+    mine.add_argument(
         "--chunk-n",
         type=int,
         help="Số chunk candidate/query (mặc định reranker.chunk_n=100)",
@@ -1037,6 +1079,11 @@ def build_parser() -> argparse.ArgumentParser:
     mine.add_argument("--sweep-output", default="artifacts/sweep_chunk_n.json")
     mine.add_argument("--sweep-dedup", type=int, default=2)
     mine.add_argument("--max-questions", type=int, default=0, help="Giới hạn số câu khảo sát (0 = hết)")
+    mine.add_argument(
+        "--use-dense-positive",
+        action="store_true",
+        help="Dense consensus positive selection: giữ chunk positive điểm dense cao nhất thay vì chunk đầu sparse",
+    )
     mine.set_defaults(func=command_ir_mine, task="ir")
 
     transformer = subparsers.add_parser("train-transformer", help="(IR) Fine-tune LoRA reranker")
