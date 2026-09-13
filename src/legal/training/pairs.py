@@ -46,38 +46,15 @@ def _negative_chunk_candidates(
     return candidates
 
 
-def _sparse_combined_doc_scores(
-    retrieval_config: dict[str, Any], lexical: Any, query: str
+def _doc_maxpool_minmax(
+    values: np.ndarray, chunk_doc_idx: np.ndarray, num_docs: int
 ) -> np.ndarray:
-    """Điểm sparse doc-level — cùng weights với `_retrieval_scores`."""
-    word, char, references = lexical.score_all(query)
-    metadata_scores = lexical.metadata_scores_all(query)
-    return (
-        float(retrieval_config.get("word_weight", 0.55)) * word
-        + float(retrieval_config.get("char_weight", 0.35)) * char
-        + float(retrieval_config.get("reference_weight", 0.10)) * references
-        + float(retrieval_config.get("metadata_weight", 0.10)) * metadata_scores
-    )
-
-
-def _dense_doc_scores_maxpool(
-    doc_embeddings: np.ndarray,
-    chunk_doc_idx: np.ndarray,
-    num_docs: int,
-    query_embedding: np.ndarray,
-) -> np.ndarray:
-    """Điểm dense doc-level = max cosine chunk (exact, vector hóa).
-
-    Mạnh hơn `DenseRetriever.score_all` (bản đó max-pool trên top
-    `candidate_k*8` chunks của faiss); exact chỉ khác ở đuôi hạng thấp,
-    không đổi top-K RRF. Output minmax như bản gốc (RRF chỉ dùng hạng).
-    """
+    """Max-pool chunk→doc + minmax — cùng công thức `_pool_chunks` + `_minmax`."""
     from legal.indexing.sparse import _minmax
 
-    chunk_scores = doc_embeddings @ query_embedding
-    doc_scores = np.zeros(num_docs, dtype=np.float32)
-    np.maximum.at(doc_scores, chunk_doc_idx, chunk_scores.astype(np.float32))
-    return _minmax(doc_scores)
+    pooled = np.zeros(num_docs, dtype=np.float32)
+    np.maximum.at(pooled, chunk_doc_idx, np.asarray(values, dtype=np.float32))
+    return _minmax(pooled)
 
 
 def _hybrid_candidate_doc_ids(
@@ -174,26 +151,48 @@ def mine_training_pairs(
             config.get("reranker", {}).get("candidate_k", 40)
         )
         hybrid_k = max(1, hybrid_k)
-        # Batch-encode TẤT CẢ queries 1 lần (batch 32) thay vì
-        # score_all từng câu (batch_size=1) — nhanh gấp chục lần.
+        import hashlib
+
         from sentence_transformers import SentenceTransformer
 
         dense_cfg = config.get("retrieval", {}).get("dense", {})
+        dense_cache_dir = project_path(config, "artifacts/dense_cache")
+        dense_cache_dir.mkdir(parents=True, exist_ok=True)
         model_name = str(dense_cfg.get("model", "AITeamVN/Vietnamese_Embedding_v2"))
-        query_encoder = SentenceTransformer(model_name, trust_remote_code=True)
-        encode_kwargs: dict[str, Any] = {
-            "batch_size": 32,
-            "normalize_embeddings": True,
-            "show_progress_bar": False,
-            "convert_to_numpy": True,
-        }
-        query_instruction = dense_cfg.get("query_instruction", "")
-        if query_instruction:
-            encode_kwargs["prompt"] = query_instruction + "\nQuery: "
-        hybrid_qembs = np.asarray(
-            query_encoder.encode([q.text for q in questions], **encode_kwargs),
-            dtype=np.float32,
-        )
+        qtexts = [q.text for q in questions]
+        # Disk cache query embeddings (29MB/7000 câu): mine lại bỏ qua
+        # encode hoàn toàn — chìa khóa tốc độ iterative mining.
+        qkey = hashlib.sha256(
+            (model_name + "\n" + "\n".join(qtexts)).encode("utf-8")
+        ).hexdigest()[:12]
+        qcache = dense_cache_dir / f"qembs_{qkey}.npz"
+        if qcache.exists():
+            hybrid_qembs = np.asarray(
+                np.load(qcache)["embeddings"], dtype=np.float32
+            )
+            LOGGER.info(
+                "Query embeddings cache hit: %s (%d queries)",
+                qcache.name, len(hybrid_qembs),
+            )
+        else:
+            query_encoder = SentenceTransformer(model_name, trust_remote_code=True)
+            encode_kwargs: dict[str, Any] = {
+                "batch_size": 32,
+                "normalize_embeddings": True,
+                "show_progress_bar": False,
+                "convert_to_numpy": True,
+            }
+            query_instruction = dense_cfg.get("query_instruction", "")
+            if query_instruction:
+                encode_kwargs["prompt"] = query_instruction + "\nQuery: "
+            hybrid_qembs = np.asarray(
+                query_encoder.encode(qtexts, **encode_kwargs), dtype=np.float32
+            )
+            np.savez(qcache, embeddings=hybrid_qembs)
+            LOGGER.info(
+                "Query embeddings cache miss — encoded %d queries → %s",
+                len(hybrid_qembs), qcache.name,
+            )
         # MRL truncate như DenseRetriever.score_all.
         embed_dim = int(dense_cfg.get("embed_dim", 0))
         if embed_dim and embed_dim < hybrid_qembs.shape[1]:
@@ -216,9 +215,9 @@ def mine_training_pairs(
                 f"dense docs ({hybrid_num_docs}) != documents ({len(documents)})"
             )
         LOGGER.info(
-            "Hybrid candidates: batch-encoded %d queries + %d doc embeddings",
-            len(questions),
-            len(hybrid_doc_emb),
+            "Hybrid candidates: %d queries, K=%d, qembs %s, doc_emb %s",
+            len(questions), hybrid_k,
+            hybrid_qembs.shape, hybrid_doc_emb.shape,
         )
     chunk_n = chunk_n or int(config.get("reranker", {}).get("chunk_n", 100) or 100)
     dedup_per_doc = dedup_per_doc or int(
@@ -283,23 +282,22 @@ def mine_training_pairs(
         scores = lexical.score_chunks(question.text)
         order = np.argsort(-scores)
         if use_hybrid_candidates and hybrid_k is not None:
-            # Stage-aware mining: cửa sổ candidate = chunks thuộc top-K
-            # docs RRF (đúng tập reranker thấy lúc inference). Dense doc
-            # scores = max-pool trên qemb batch-encode sẵn (không encode
-            # lại từng câu). Window trống → skip như case không positive.
-            assert (
-                hybrid_qembs is not None
-                and hybrid_doc_emb is not None
-                and hybrid_chunk_doc is not None
+            # Stage-aware mining: sparse per-question (nhanh ~0.2s),
+            # dense vectorized 1 matmul (~5ms). Window trống → skip.
+            qi = processed - 1
+            word, char, references = lexical.score_all(question.text)
+            metadata_scores = lexical.metadata_scores_all(question.text)
+            rcfg = config["retrieval"]
+            sparse_combined = (
+                float(rcfg.get("word_weight", 0.55)) * word
+                + float(rcfg.get("char_weight", 0.35)) * char
+                + float(rcfg.get("reference_weight", 0.10)) * references
+                + float(rcfg.get("metadata_weight", 0.10)) * metadata_scores
             )
-            sparse_combined = _sparse_combined_doc_scores(
-                config["retrieval"], lexical, question.text
-            )
-            dense_doc = _dense_doc_scores_maxpool(
-                hybrid_doc_emb,
+            dense_doc = _doc_maxpool_minmax(
+                hybrid_doc_emb @ hybrid_qembs[qi],
                 hybrid_chunk_doc,
                 hybrid_num_docs,
-                hybrid_qembs[processed - 1],
             )
             allowed_ids = _hybrid_candidate_doc_ids(
                 sparse_combined, dense_doc, documents, hybrid_k

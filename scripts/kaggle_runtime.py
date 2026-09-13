@@ -471,7 +471,8 @@ def push_dataset(name: str) -> None:
     elif name == "out-pairs-hybrid":
         sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v3.jsonl"]
         sources = [s for s in sources if s.is_file()]
-        title = "LegalIR reranker training pairs (stage-aware hybrid candidates)"
+        # Kaggle giới hạn title 6-50 ký tự (vụ fail 13/09: 63 ký tự).
+        title = "LegalIR pairs (hybrid candidates)"
     elif name == "out-reranker" or name == "out-reranker-micro" or name == "out-reranker-micro-vn" or name == "out-reranker-micro-hybrid":
         # Keep the dataset layout `models/reranker-lora/...`; mounting it into
         # PROJECT_DIR/artifacts restores the CLI path
@@ -503,6 +504,10 @@ def push_dataset(name: str) -> None:
             shutil.copytree(source, destination, dirs_exist_ok=True)
         else:
             shutil.copy2(source, destination)
+    # Guard vụ 13/09: Kaggle bắt title 6-50 ký tự — fail sớm ở local
+    # thay vì cháy kernel 45' rồi mới rớt lúc push.
+    if not 6 <= len(title) <= 50:
+        raise ValueError(f"Dataset title dài {len(title)} ký tự (giới hạn 6-50): {title!r}")
     (staging / ".keep").write_text("keep", encoding="utf-8")
     (staging / "dataset-metadata.json").write_text(
         json_mod.dumps({"id": dataset_full, "title": title, "licenses": [{"name": "unknown"}]}),

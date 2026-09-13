@@ -58,6 +58,9 @@ Trình tự experiments từ 08/08 đến 02/09. Mỗi entry: date → thử gì
 | 13/09 | micro-dense eval (gate +0.5 vs 0.8727) | **0.8693** | — | **FAIL (-0.34). Kill lever** — positive-selection không phải bottleneck; chain ở lại out-pairs-v3 sparse |
 | 13/09 | full-v3 2 epochs (4704 steps) | baseline 0.9453 | **0.9310** | **FAIL overfit** — train loss vẫn giảm đẹp, dev rớt 0.9518→0.9453. Revert `epochs: 1.0`. Checkpoint biên epoch-1 mất (save_total_limit=2) |
 | 13/09 | eval-vn-reranker-zero-shot (AITeamVN/Vietnamese_Reranker, base bge finetune 1.1M triplets VN) | **0.8153** | — | **FAIL gate 0.8453 → kill**. Base VN thua bge zero-shot outright (-3.0) — khỏi micro-LoRA. Steps `-vn` giữ làm tham khảo |
+| 13/09 | llm-score-probe (pointwise, 880 calls: 24 MISS + 20 CONTROL) | — | — | **FAIL → dòng LLM đóng sổ toàn tập**. MISS gold-top3 4/24 vs CONTROL 16/20; scorer bão hòa 1.00 — chỉ đồng ý chỗ model đã thắng |
+| 13/09 | mine-pairs-v3-hybrid (stage-aware, top-40 docs RRF) | đang chạy | — | Fix mismatch sparse-train vs hybrid-inference. Gate micro: ≥ 0.9067 (+0.5 vs baseline cùng-config 0.9017) |
+| 13/09 | NHIỄM ARTIFACTS: `out-reranker` + `out-rankings` latest = bản 2-epoch | — | — | Code đã revert 1.0 nhưng weights còn 2-epoch. Chưa xử lý (việc trước mắt không đụng 2 datasets này). Restore khi tới v7: retrain 1 epoch 1 lần (~2.1h GPU) |
 
 ## Lessons xuyên suốt
 

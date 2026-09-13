@@ -450,7 +450,8 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     "eval-micro-hybrid": (
         # Eval A/B data (fix mismatch 13/09): micro-LoRA train trên pairs
         # stage-aware (từ train-reranker-micro-hybrid), CÙNG config eval
-        # micro. Gate full-train: ≥ 0.8777 (+0.5 vs micro sparse 0.8727).
+        # micro. Gate full-train: ≥ 0.9067 (+0.5 vs baseline cùng-config
+        # 0.9017 = micro + MaxP chunk_k=3, KHÔNG phải 0.8727 pre-MaxP).
         "ir",
         (
             "evaluate --config configs/legacy_hybrid.yaml "
