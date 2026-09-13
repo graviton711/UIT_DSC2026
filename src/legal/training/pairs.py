@@ -46,6 +46,59 @@ def _negative_chunk_candidates(
     return candidates
 
 
+def _sparse_combined_doc_scores(
+    retrieval_config: dict[str, Any], lexical: Any, query: str
+) -> np.ndarray:
+    """Điểm sparse doc-level — cùng weights với `_retrieval_scores`."""
+    word, char, references = lexical.score_all(query)
+    metadata_scores = lexical.metadata_scores_all(query)
+    return (
+        float(retrieval_config.get("word_weight", 0.55)) * word
+        + float(retrieval_config.get("char_weight", 0.35)) * char
+        + float(retrieval_config.get("reference_weight", 0.10)) * references
+        + float(retrieval_config.get("metadata_weight", 0.10)) * metadata_scores
+    )
+
+
+def _dense_doc_scores_maxpool(
+    doc_embeddings: np.ndarray,
+    chunk_doc_idx: np.ndarray,
+    num_docs: int,
+    query_embedding: np.ndarray,
+) -> np.ndarray:
+    """Điểm dense doc-level = max cosine chunk (exact, vector hóa).
+
+    Mạnh hơn `DenseRetriever.score_all` (bản đó max-pool trên top
+    `candidate_k*8` chunks của faiss); exact chỉ khác ở đuôi hạng thấp,
+    không đổi top-K RRF. Output minmax như bản gốc (RRF chỉ dùng hạng).
+    """
+    from legal.indexing.sparse import _minmax
+
+    chunk_scores = doc_embeddings @ query_embedding
+    doc_scores = np.zeros(num_docs, dtype=np.float32)
+    np.maximum.at(doc_scores, chunk_doc_idx, chunk_scores.astype(np.float32))
+    return _minmax(doc_scores)
+
+
+def _hybrid_candidate_doc_ids(
+    sparse_combined: np.ndarray,
+    dense_doc_scores: np.ndarray,
+    documents: list[Document],
+    top_k: int,
+) -> set[str]:
+    """Top-K doc ids theo RRF hybrid — sao chép `_retrieval_scores`
+    (retrieval/ranking.py) để mining thấy đúng candidate inference.
+    """
+    rrf = np.zeros(len(documents), dtype=np.float32)
+    for stream in (sparse_combined, dense_doc_scores):
+        stream_order = np.argsort(-stream, kind="stable")
+        ranks = np.empty(len(stream), dtype=np.float32)
+        ranks[stream_order] = np.arange(1, len(stream) + 1, dtype=np.float32)
+        rrf += 1.0 / (60.0 + ranks)
+    top_docs = np.argsort(-rrf, kind="stable")[: min(top_k, len(documents))]
+    return {documents[int(index)].document_id for index in top_docs}
+
+
 def mine_training_pairs(
     config: dict[str, Any],
     documents: list[Document],
@@ -59,6 +112,8 @@ def mine_training_pairs(
     cap_hard: int | None = None,
     exclude_question_ids: set[str] | None = None,
     use_dense_positive: bool = False,
+    use_hybrid_candidates: bool = False,
+    hybrid_candidate_k: int | None = None,
 ) -> list[dict[str, Any]]:
     """Chunk-level mining: top-N chunk theo điểm sparse, nhãn theo doc.
 
@@ -78,6 +133,15 @@ def mine_training_pairs(
     score mỗi positive chunk bằng cosine(query, chunk), giữ chunk điểm
     cao nhất thay vì chunk đầu theo sparse. Yêu cầu `out-index` mounted
     (artifacts/dense_cache/dense_*.npz).
+
+    `use_hybrid_candidates=True`: cửa sổ candidate KHÔNG còn là top-N
+    chunk toàn corpus mà là chunks thuộc top-K DOCS theo RRF hybrid
+    (sparse_combined + dense, k=60 — y hệt `_retrieval_scores` lúc
+    inference). K = `hybrid_candidate_k` hoặc `reranker.candidate_k`
+    (40). Mục tiêu: pairs cùng phân phối candidate mà reranker thấy lúc
+    rerank (stage-aware mining — LCE/MeVer/FPT-DRiLL). Chunk ordering
+    bên trong window vẫn sparse (khớp `chunk_selection=sparse`).
+    Cũng yêu cầu dense enabled + `out-index` mounted.
     """
     retrieval_config = json.loads(json.dumps(config))
     retrieval_config["reranker"]["type"] = "none"
@@ -89,6 +153,73 @@ def mine_training_pairs(
     lexical = pipeline.lexical
     by_id = {document.document_id: document for document in documents}
     rng = random.Random(int(config.get("seed", 2026)))
+    hybrid_k: int | None = None
+    hybrid_qembs: np.ndarray | None = None
+    hybrid_doc_emb: np.ndarray | None = None
+    hybrid_chunk_doc: np.ndarray | None = None
+    hybrid_num_docs = 0
+    if use_hybrid_candidates:
+        if not config.get("retrieval", {}).get("dense", {}).get("enabled"):
+            raise ValueError(
+                "use_hybrid_candidates cần retrieval.dense.enabled=true — "
+                "CLI mine-negatives phải truyền --use-hybrid-candidates "
+                "(đừng force-tắt dense)"
+            )
+        if pipeline.dense is None:
+            raise ValueError(
+                "use_hybrid_candidates cần DenseRetriever — mount out-index "
+                "(artifacts/dense_cache/dense_*.npz)"
+            )
+        hybrid_k = hybrid_candidate_k or int(
+            config.get("reranker", {}).get("candidate_k", 40)
+        )
+        hybrid_k = max(1, hybrid_k)
+        # Batch-encode TẤT CẢ queries 1 lần (batch 32) thay vì
+        # score_all từng câu (batch_size=1) — nhanh gấp chục lần.
+        from sentence_transformers import SentenceTransformer
+
+        dense_cfg = config.get("retrieval", {}).get("dense", {})
+        model_name = str(dense_cfg.get("model", "AITeamVN/Vietnamese_Embedding_v2"))
+        query_encoder = SentenceTransformer(model_name, trust_remote_code=True)
+        encode_kwargs: dict[str, Any] = {
+            "batch_size": 32,
+            "normalize_embeddings": True,
+            "show_progress_bar": False,
+            "convert_to_numpy": True,
+        }
+        query_instruction = dense_cfg.get("query_instruction", "")
+        if query_instruction:
+            encode_kwargs["prompt"] = query_instruction + "\nQuery: "
+        hybrid_qembs = np.asarray(
+            query_encoder.encode([q.text for q in questions], **encode_kwargs),
+            dtype=np.float32,
+        )
+        # MRL truncate như DenseRetriever.score_all.
+        embed_dim = int(dense_cfg.get("embed_dim", 0))
+        if embed_dim and embed_dim < hybrid_qembs.shape[1]:
+            hybrid_qembs = hybrid_qembs[:, :embed_dim]
+            norms = np.linalg.norm(hybrid_qembs, axis=1, keepdims=True)
+            hybrid_qembs = hybrid_qembs / np.maximum(norms, 1e-12)
+        # Doc embeddings đã cache-load bởi pipeline.dense.fit — renormalize
+        # 1 lần để dot = cosine (như nhánh dense-positive).
+        hybrid_doc_emb = np.asarray(pipeline.dense.embeddings, dtype=np.float32)
+        if embed_dim and embed_dim < hybrid_doc_emb.shape[1]:
+            hybrid_doc_emb = hybrid_doc_emb[:, :embed_dim]
+        norms = np.linalg.norm(hybrid_doc_emb, axis=1, keepdims=True)
+        hybrid_doc_emb = hybrid_doc_emb / np.maximum(norms, 1e-12)
+        hybrid_chunk_doc = np.asarray(
+            pipeline.dense.chunk_document_indices, dtype=np.int64
+        )
+        hybrid_num_docs = int(pipeline.dense.num_documents)
+        if hybrid_num_docs != len(documents):
+            raise ValueError(
+                f"dense docs ({hybrid_num_docs}) != documents ({len(documents)})"
+            )
+        LOGGER.info(
+            "Hybrid candidates: batch-encoded %d queries + %d doc embeddings",
+            len(questions),
+            len(hybrid_doc_emb),
+        )
     chunk_n = chunk_n or int(config.get("reranker", {}).get("chunk_n", 100) or 100)
     dedup_per_doc = dedup_per_doc or int(
         config.get("reranker", {}).get("chunk_neg_dedup", 2) or 2
@@ -151,6 +282,34 @@ def mine_training_pairs(
             raise ValueError(f"Nhãn {sorted(invalid)} không tồn tại trong corpus")
         scores = lexical.score_chunks(question.text)
         order = np.argsort(-scores)
+        if use_hybrid_candidates and hybrid_k is not None:
+            # Stage-aware mining: cửa sổ candidate = chunks thuộc top-K
+            # docs RRF (đúng tập reranker thấy lúc inference). Dense doc
+            # scores = max-pool trên qemb batch-encode sẵn (không encode
+            # lại từng câu). Window trống → skip như case không positive.
+            assert (
+                hybrid_qembs is not None
+                and hybrid_doc_emb is not None
+                and hybrid_chunk_doc is not None
+            )
+            sparse_combined = _sparse_combined_doc_scores(
+                config["retrieval"], lexical, question.text
+            )
+            dense_doc = _dense_doc_scores_maxpool(
+                hybrid_doc_emb,
+                hybrid_chunk_doc,
+                hybrid_num_docs,
+                hybrid_qembs[processed - 1],
+            )
+            allowed_ids = _hybrid_candidate_doc_ids(
+                sparse_combined, dense_doc, documents, hybrid_k
+            )
+            mask = np.fromiter(
+                (chunk_doc_ids[int(index)] in allowed_ids for index in order),
+                dtype=bool,
+                count=len(order),
+            )
+            order = order[mask]
         top = order[: min(chunk_n, len(order))]
         positive_chunks = [
             int(chunk_index)

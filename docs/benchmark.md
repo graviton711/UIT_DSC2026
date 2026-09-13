@@ -119,7 +119,7 @@ Submission tốt nhất **public 0.9343 / 0.2010**. Cách top-1 leaderboard (0.9
 | 5 | **Union chunk-selection** | Rerank ×2 | Bucket C — risk cao |
 | 6 | **Query rewriting LLM** | — | outside 9/500 — thấp |
 
-**Đã loại (kèm bằng chứng):** chunk_selection=dense + LTR-v2, rank-features LTR, hard-negative v4/v5, **full 2 epochs (13/09, overfit)**, **dense-consensus positives (13/09, micro -0.34)**, FP16+FlashAttention-2, dynamic top-k, query expansion, LLM judge zero-shot, swap-reranker zero-shot, candidate_k 40→80, model ≥ 4B.
+**Đã loại (kèm bằng chứng):** chunk_selection=dense + LTR-v2, rank-features LTR, hard-negative v4/v5, **full 2 epochs (13/09, overfit)**, **dense-consensus positives (13/09, micro -0.34)**, **AITeamVN/Vietnamese_Reranker zero-shot (13/09, 0.8153 < bge 0.8453)**, FP16+FlashAttention-2, dynamic top-k, query expansion, LLM judge zero-shot, swap-reranker zero-shot, candidate_k 40→80, model ≥ 4B.
 
 **Park (thiếu bằng chứng on-task):** Qwen3-Reranker-0.6B fine-tune — MTEB hơn BGE nhưng 0 số đo VN-legal, DRiLL top-teams 100% BGE, code chưa hỗ trợ (cần scoring head causal-LM + path inference). Pyvi word-seg — gain không tái lập.
 

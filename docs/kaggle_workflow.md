@@ -108,6 +108,8 @@ python scripts/kaggle_cli.py clear-state          # xóa state cũ
 | `legalir-out-reranker` | `models/reranker-lora/` (LoRA adapter full-v3) | kernel (train-reranker) | predict chain |
 | `legalir-out-reranker-micro` | `models/reranker-lora-micro/` (LoRA adapter micro) | kernel (train-reranker-micro) | benchmark steps |
 | `legalir-out-reranker-micro-vn` | `models/reranker-lora-micro-vn/` (LoRA micro, base AITeamVN/Vietnamese_Reranker) | kernel (train-reranker-micro-vn) | eval `-vn` — A/B base vs bge (gate full-train ≥ 0.8827) |
+| `legalir-out-pairs-hybrid` | `training_pairs_v3.jsonl` (stage-aware — window top-40 docs RRF) | kernel (mine-pairs-v3-hybrid) | train-reranker-micro-hybrid |
+| `legalir-out-reranker-micro-hybrid` | `models/reranker-lora-micro-hybrid/` (LoRA micro, pairs stage-aware) | kernel (train-reranker-micro-hybrid) | eval-micro-hybrid (gate ≥ 0.8777 vs 0.8727) |
 | `legalir-out-rankings` | `rankings_dev_full.json` + `ltr_rerank_cross_fullv3.txt` | kernel (gate-1 + train-ltr) | train-ltr, predict |
 
 ⚠️ **Bài học:** local `push-dataset` ghi ĐÈ version hiện tại. Chỉ push khi file local chắc chắn mới hơn kernel.

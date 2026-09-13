@@ -57,6 +57,7 @@ Trình tự experiments từ 08/08 đến 02/09. Mỗi entry: date → thử gì
 | 13/09 | mine-pairs-v3-dense (ViDRILL consensus) | — | — | 11.1% câu positive < top-negative → động cơ thực. Mine xong 37.619 pairs / 6.272 câu |
 | 13/09 | micro-dense eval (gate +0.5 vs 0.8727) | **0.8693** | — | **FAIL (-0.34). Kill lever** — positive-selection không phải bottleneck; chain ở lại out-pairs-v3 sparse |
 | 13/09 | full-v3 2 epochs (4704 steps) | baseline 0.9453 | **0.9310** | **FAIL overfit** — train loss vẫn giảm đẹp, dev rớt 0.9518→0.9453. Revert `epochs: 1.0`. Checkpoint biên epoch-1 mất (save_total_limit=2) |
+| 13/09 | eval-vn-reranker-zero-shot (AITeamVN/Vietnamese_Reranker, base bge finetune 1.1M triplets VN) | **0.8153** | — | **FAIL gate 0.8453 → kill**. Base VN thua bge zero-shot outright (-3.0) — khỏi micro-LoRA. Steps `-vn` giữ làm tham khảo |
 
 ## Lessons xuyên suốt
 

@@ -300,8 +300,22 @@ def main() -> None:
     logger.info("recall@5 baseline = %.4f", base)
     logger.info("recall@5 LTR-OOF  = %.4f", ltr_recall)
     logger.info("GAIN ròng = %+.4f (rescued %d / lost %d)", gain, len(rescued), len(lost))
-    verdict = "ĐẠT — tích hợp inference" if gain >= 0.003 else "KHÔNG ĐẠT — ghi nhận, sang lever kế"
-    logger.info("Gate +0.3: %s", verdict)
+    # OOF-honest (fix 13/09): means trên chỉ tính subset bỏ câu skipped
+    # (gold ngoài candidates) → phồng tuyệt đối. Skipped = recall 0 cho cả
+    # baseline lẫn LTR (gold ngoài top-40, top-5 không thể trúng).
+    n_full = len(questions)
+    n_eval = len(group_questions)
+    n_skipped = n_full - n_eval
+    assert n_skipped == skipped, f"skipped={skipped} != full-eval={n_full}-{n_eval}"
+    honest_base = (float(sum(baseline_recalls)) + 0.0 * n_skipped) / n_full
+    honest_ltr = (float(sum(ltr_recalls)) + 0.0 * n_skipped) / n_full
+    honest_gain = honest_ltr - honest_base
+    logger.info("recall@5 baseline (honest full-%d) = %.4f", n_full, honest_base)
+    logger.info("recall@5 LTR-OOF  (honest full-%d) = %.4f", n_full, honest_ltr)
+    logger.info("GAIN honest = %+.4f (subset %d câu, bỏ %d câu outside)",
+                honest_gain, n_eval, n_skipped)
+    verdict = "ĐẠT — tích hợp inference" if honest_gain >= 0.003 else "KHÔNG ĐẠT — ghi nhận, sang lever kế"
+    logger.info("Gate +0.3 (honest): %s", verdict)
     logger.info("rescued: %s", rescued)
     logger.info("lost: %s", lost)
 
@@ -310,6 +324,16 @@ def main() -> None:
     total_miss = sum(buckets.values())
     logger.info("Miss map OOF (honest): %d/%d câu miss → %s",
                 total_miss, len(questions), buckets)
+    # Câu skipped (gold ngoài candidates) cũng vào map để fixer/audit thấy
+    # đủ 500 câu — schema tương thích llm_fixer_smoke (.get/or-fallback).
+    for qid in outside_questions:
+        if qid not in oof_records:
+            oof_records[qid] = {
+                "oof_order_top20": [],
+                "gold_oof_ranks": [],
+                "gold_dump_ranks": [],
+                "bucket": "outside_candidates",
+            }
     out_orders = ROOT / args.oof_out
     out_orders.parent.mkdir(parents=True, exist_ok=True)
     out_orders.write_text(
@@ -317,6 +341,10 @@ def main() -> None:
             {
                 "oof_recall_at_5": round(ltr_recall, 4),
                 "baseline_recall_at_5": round(base, 4),
+                "oof_recall_at_5_honest": round(honest_ltr, 4),
+                "baseline_recall_at_5_honest": round(honest_base, 4),
+                "n_eval_questions": n_eval,
+                "n_skipped_questions": n_skipped,
                 "miss_buckets": buckets,
                 "questions": oof_records,
             },

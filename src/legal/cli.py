@@ -158,11 +158,16 @@ def command_ir_train_feature(args) -> None:
 def command_ir_mine(args) -> None:
     config = load_config(args.config, args.override)
     logger = _setup_logging(config)
-    # Mining protocol sparse-only: hard-negatives phải cùng phân phối retrieval
-    # thô (trước rerank/dense) như lúc dump/predict chọn candidate. Vào code
-    # thay vì tin config — config gộp production.yaml bật dense cho eval/predict.
+    use_hybrid = bool(getattr(args, "use_hybrid_candidates", False))
+    # Mining protocol sparse-only (default): hard-negatives phải cùng phân
+    # phối retrieval thô (trước rerank/dense) như lúc dump/predict chọn
+    # candidate. Vào code thay vì tin config — config gộp production.yaml
+    # bật dense cho eval/predict.
+    # Ngoại lệ: --use-hybrid-candidates GIỮ dense bật để mine từ đúng
+    # candidate inference (stage-aware, RRF top-K docs) — fix mismatch
+    # sparse-train vs hybrid-inference (benchmark 13/09).
     dense = config.setdefault("retrieval", {}).setdefault("dense", {})
-    if dense.get("enabled"):
+    if dense.get("enabled") and not use_hybrid:
         dense["enabled"] = False
         logger.info("Mining protocol sparse-only — tắt retrieval.dense.enabled (bị bật trong config)")
     documents = _load_documents(config)
@@ -232,6 +237,8 @@ def command_ir_mine(args) -> None:
             cap_hard=cap_hard,
             exclude_question_ids=exclude_ids,
             use_dense_positive=getattr(args, "use_dense_positive", False),
+            use_hybrid_candidates=use_hybrid,
+            hybrid_candidate_k=getattr(args, "hybrid_candidate_k", None),
         )
     output = project_path(config, args.output or config.get("training", {}).get("pairs_path", "artifacts/training_pairs.jsonl"))
     save_training_pairs(output, records)
@@ -1083,6 +1090,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--use-dense-positive",
         action="store_true",
         help="Dense consensus positive selection: giữ chunk positive điểm dense cao nhất thay vì chunk đầu sparse",
+    )
+    mine.add_argument(
+        "--use-hybrid-candidates",
+        action="store_true",
+        help="Stage-aware mining: cửa sổ candidate = chunks trong top-K docs RRF hybrid (đúng phân phối inference), thay vì top-N chunks sparse toàn corpus",
+    )
+    mine.add_argument(
+        "--hybrid-candidate-k",
+        type=int,
+        default=None,
+        help="Số docs RRF top-K cho stage-aware mining (mặc định reranker.candidate_k=40)",
     )
     mine.set_defaults(func=command_ir_mine, task="ir")
 

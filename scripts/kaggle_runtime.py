@@ -204,6 +204,13 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-pairs-dense → artifacts/training_pairs_v3.jsonl")
         else:
             LOGGER.warning("Không mount được legalir-out-pairs-dense — thiếu dense consensus pairs")
+    if "out-pairs-hybrid" in MOUNTS:
+        source = find_input("legalir-out-pairs-hybrid")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-pairs-hybrid → artifacts/training_pairs_v3.jsonl")
+        else:
+            LOGGER.warning("Không mount được legalir-out-pairs-hybrid — thiếu stage-aware pairs")
     if "out-rankings" in MOUNTS:
         source = find_input("legalir-out-rankings")
         if source is not None:
@@ -232,6 +239,13 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-reranker-micro-vn → artifacts/models/")
         else:
             LOGGER.warning("Không mount được legalir-out-reranker-micro-vn — bắt đầu không có model micro-vn")
+    if "out-reranker-micro-hybrid" in MOUNTS:
+        source = find_input("legalir-out-reranker-micro-hybrid")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-reranker-micro-hybrid → artifacts/models/")
+        else:
+            LOGGER.warning("Không mount được legalir-out-reranker-micro-hybrid — bắt đầu không có model micro-hybrid")
     if "out-qa-generator" in MOUNTS:
         source = find_input("legalir-out-qa-generator")
         if source is not None:
@@ -331,10 +345,12 @@ _MOUNT_SKIP: dict[str, tuple[str, ...]] = {
     "out-pairs": ("training_pairs.jsonl",),
     "out-pairs-v3": ("training_pairs_v3.jsonl",),
     "out-pairs-dense": ("training_pairs_v3.jsonl",),
+    "out-pairs-hybrid": ("training_pairs_v3.jsonl",),
     "out-rankings": ("rankings_dev_full.json", "ltr_oof_orders.json"),
     "out-reranker": ("models/reranker-lora",),
     "out-reranker-micro": ("models/reranker-lora-micro",),
     "out-reranker-micro-vn": ("models/reranker-lora-micro-vn",),
+    "out-reranker-micro-hybrid": ("models/reranker-lora-micro-hybrid",),
     "out-qa-generator": ("models/qa-lora",),
 }
 
@@ -402,10 +418,12 @@ def push_dataset(name: str) -> None:
         "out-pairs": "legalir-out-pairs",
         "out-pairs-v3": "legalir-out-pairs-v3",
         "out-pairs-dense": "legalir-out-pairs-dense",
+        "out-pairs-hybrid": "legalir-out-pairs-hybrid",
         "out-rankings": "legalir-out-rankings",
         "out-reranker": "legalir-out-reranker",
         "out-reranker-micro": "legalir-out-reranker-micro",
         "out-reranker-micro-vn": "legalir-out-reranker-micro-vn",
+        "out-reranker-micro-hybrid": "legalir-out-reranker-micro-hybrid",
         "out-qa-generator": "legalir-out-qa-generator",
     }[name]
     owner = _resolve_username()
@@ -450,7 +468,11 @@ def push_dataset(name: str) -> None:
         sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v3.jsonl"]
         sources = [s for s in sources if s.is_file()]
         title = "LegalIR reranker training pairs (dense consensus)"
-    elif name == "out-reranker" or name == "out-reranker-micro" or name == "out-reranker-micro-vn":
+    elif name == "out-pairs-hybrid":
+        sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v3.jsonl"]
+        sources = [s for s in sources if s.is_file()]
+        title = "LegalIR reranker training pairs (stage-aware hybrid candidates)"
+    elif name == "out-reranker" or name == "out-reranker-micro" or name == "out-reranker-micro-vn" or name == "out-reranker-micro-hybrid":
         # Keep the dataset layout `models/reranker-lora/...`; mounting it into
         # PROJECT_DIR/artifacts restores the CLI path
         # `artifacts/models/reranker-lora` used by predict-ir-rerank.
