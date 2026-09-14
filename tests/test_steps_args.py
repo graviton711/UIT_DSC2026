@@ -24,6 +24,7 @@ STEPS = _load_steps()
 PSEUDO_COMMANDS = {
     "migrate-datasets",
     "train-ltr",
+    "tune-ltr",
     "eval-candidates-dev",
     "llm-fixer-smoke",
     "llm-score-probe",
@@ -32,9 +33,9 @@ PSEUDO_COMMANDS = {
 
 @pytest.mark.parametrize("step", sorted(STEPS))
 def test_step_args_parse(step):
-    if step in PSEUDO_COMMANDS:
-        pytest.skip("pseudo-command — runtime intercept, không qua legal.cli parser")
     module, args, *_ = STEPS[step]
+    if args.split()[0] in PSEUDO_COMMANDS:
+        pytest.skip("pseudo-command — runtime intercept, không qua legal.cli parser")
     parser = build_parser()
     try:
         parser.parse_args(["--task", module, *args.split()])

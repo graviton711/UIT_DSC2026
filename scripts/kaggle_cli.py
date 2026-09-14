@@ -781,6 +781,18 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-rankings"],
         "out-rankings",
     ),
+    "train-ltr-tune": (
+        # One-shot tune + final (CPU): random search 60 trials hyperparams
+        # (objective/rounds/lr/leaves/min_data/fractions/reg) trên OOF-honest,
+        # adopt gate +0.3 & lost<=6. Fail → giữ booster cũ, chỉ ghi tune report.
+        # Đậu → drop-in booster + fold models ensemble (dormant) + params json.
+        "ir",
+        "tune-ltr --config configs/production.yaml --trials 60",
+        3,
+        False,
+        ["data", "out-rankings"],
+        "out-rankings",
+    ),
     "eval-ir-reranker-dev-maxp-chunkk5-ltr-smoke": (
         # Smoke LTR: 8 câu, không push — kiểm chứng nạp booster + rescore
         # head-40 chạy trơn trước khi chi 3h kernel eval full.
@@ -1014,6 +1026,9 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
         [
             ROOT / "artifacts" / "rankings_dev_full.json",
             ROOT / "artifacts" / "ltr_rerank_cross_fullv3.txt",
+            ROOT / "artifacts" / "ltr_tune_report.json",
+            ROOT / "artifacts" / "ltr_tune_best.json",
+            ROOT / "artifacts" / "ltr_ensemble_fullv3",
         ],
     ),
 }
@@ -1031,6 +1046,7 @@ REQUIRED_OUTPUTS: dict[str, tuple[str, ...]] = {
     "dump-rankings-dev-smoke": ("artifacts/rankings_dev_full.json",),
     # production.yaml ltr.save_model — booster champion fullv3 (không phải ltr_rerank.txt cũ)
     "train-ltr": ("artifacts/ltr_rerank_cross_fullv3.txt",),
+    "train-ltr-tune": ("artifacts/ltr_tune_report.json",),
     "eval-candidates-dev": ("artifacts/candidates_dev.json",),
     "audit-ir-dev-ltr": ("artifacts/audit_ltr/report.json",),
 }

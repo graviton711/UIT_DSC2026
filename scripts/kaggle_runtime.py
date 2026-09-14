@@ -294,6 +294,7 @@ def run_job() -> int:
     # audit) vẫn single-process — chạy DDP sẽ nhân đôi công việc vô ích.
     is_migrate = bool(ARGS) and ARGS[0] == "migrate-datasets"
     is_ltr = bool(ARGS) and ARGS[0] == "train-ltr"
+    is_ltr_tune = bool(ARGS) and ARGS[0] == "tune-ltr"
     is_eval_candidates = bool(ARGS) and ARGS[0] == "eval-candidates-dev"
     is_llm_smoke = bool(ARGS) and ARGS[0] in ("llm-fixer-smoke", "llm-score-probe")
     is_training = bool(ARGS) and ARGS[0] == "train-transformer"
@@ -304,6 +305,14 @@ def run_job() -> int:
     elif is_ltr:
         # LTR combiner — train LightGBM OOF trên rankings dump (CPU).
         command = [sys.executable, str(PROJECT_DIR / "scripts" / "train_ltr.py")]
+    elif is_ltr_tune:
+        # Tune LTR one-shot — args sau tên step truyền thẳng cho script
+        # (khác train-ltr nuốt args; giữ nguyên train-ltr, không đụng).
+        command = [
+            sys.executable,
+            str(PROJECT_DIR / "scripts" / "tune_ltr.py"),
+            *ARGS[1:],
+        ]
     elif is_eval_candidates:
         # Đo candidate recall dev 500 (sparse + hybrid cùng process) — script
         # độc lập; args sau tên step truyền thẳng cho script.
@@ -449,6 +458,7 @@ def push_dataset(name: str) -> None:
         # rankings_dev_full.json (dump champion) + booster LTR — push những
         # file nào đang tồn tại. Gate-1 eval push dump (booster chưa có);
         # train-ltr push booster fullv3 (production.yaml ltr.save_model).
+        # train-ltr-tune push thêm tune report/params + fold models ensemble.
         # Backup booster/dump cũ chỉ sống trong version history Kaggle.
         sources = [
             OUTPUT_DIR / "artifacts" / f
@@ -456,9 +466,12 @@ def push_dataset(name: str) -> None:
                 "rankings_dev_full.json",
                 "ltr_rerank_cross_fullv3.txt",
                 "ltr_oof_orders.json",
+                "ltr_tune_report.json",
+                "ltr_tune_best.json",
+                "ltr_ensemble_fullv3",
             )
         ]
-        sources = [s for s in sources if s.is_file()]
+        sources = [s for s in sources if s.is_file() or s.is_dir()]
         title = "LegalIR out-rankings"
     elif name == "out-pairs-v3":
         sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v3.jsonl"]

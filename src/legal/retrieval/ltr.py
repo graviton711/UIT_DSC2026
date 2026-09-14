@@ -298,9 +298,13 @@ def ltr_feature_matrix(
 
 
 class LTRRescorer:
-    """Booster LightGBM xếp lại head candidates theo query-document features."""
+    """Booster LightGBM xếp lại head candidates theo query-document features.
 
-    def __init__(self, model_path: str | Path):
+    `model_path`: 1 file booster (behavior cũ) | list files | directory chứa
+    `*.txt` (fold-ensemble từ tune-ltr-tune — predict = mean các boosters).
+    """
+
+    def __init__(self, model_path: str | Path | list[str | Path]):
         self.logger = get_logger("retrieval")
         try:
             import lightgbm as lgb
@@ -308,8 +312,16 @@ class LTRRescorer:
             raise RuntimeError(
                 "reranker.ltr_model cần lightgbm — đã có trong install_deps runtime"
             ) from error
-        self.booster = lgb.Booster(model_file=str(model_path))
-        self.logger.info("LTR rescorer nạp: %s", model_path)
+        if isinstance(model_path, (list, tuple)):
+            paths = [Path(p) for p in model_path]
+        elif Path(model_path).is_dir():
+            paths = sorted(Path(model_path).glob("*.txt"))
+        else:
+            paths = [Path(model_path)]
+        if not paths or any(not p.is_file() for p in paths):
+            raise FileNotFoundError(f"reranker.ltr_model không có booster: {model_path}")
+        self.boosters = [lgb.Booster(model_file=str(p)) for p in paths]
+        self.logger.info("LTR rescorer nạp: %d booster(s) từ %s", len(self.boosters), model_path)
 
     def rescore(
         self,
@@ -319,4 +331,5 @@ class LTRRescorer:
     ) -> np.ndarray:
         """Điểm LTR cho từng row (thứ tự giữ nguyên so với input)."""
         features = ltr_feature_matrix(query, rows, documents_by_id)
-        return np.asarray(self.booster.predict(features), dtype=np.float32)
+        preds = [np.asarray(b.predict(features), dtype=np.float32) for b in self.boosters]
+        return preds[0] if len(preds) == 1 else sum(preds) / len(preds)

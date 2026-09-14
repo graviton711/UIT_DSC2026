@@ -90,6 +90,7 @@ Dev 500 câu tách khỏi train (seed 2026). Tương quan dev→public giữ t�
 | Full-v3 2 epochs (13/09) | dev 0.9453 / public 0.9310 | FAIL overfit — train loss vẫn giảm, dev rớt. Revert 1.0 |
 | Dense-consensus micro (13/09) | 0.8693 vs sparse 0.8727 | FAIL gate +0.5 → kill. Positive-selection không phải bottleneck |
 | LLM judge Qwen3-1.7B zero-shot | val -29.4, recall 0.64 | KHÔNG ĐẠT — lever đóng sổ |
+| Stage-aware hybrid mining micro (14/09) | 0.9033 vs sparse-k3 0.9017 (+0.16) | FAIL gate +0.5 (cần ≥0.9062) nhưng direction dương — chưa kết luận, thiếu ô full+hybrid-train |
 
 ## 6. Sweep N chunk candidate
 
@@ -112,19 +113,20 @@ Submission tốt nhất **public 0.9343 / 0.2010**. Cách top-1 leaderboard (0.9
 
 | # | Lever | Chi phí | Target |
 |---|---|---|---|
-| 1 | **v7 iterative mining** (champion reranker re-mine hards → retrain) | ~10h | 22 miss rank_6_20 — công thức DRiLL-winner |
+| 1 | **v7 iterative mining** (champion reranker re-mine hards → retrain) | ~10h | 22 miss rank_6_20 — FPT top-2 (top-30 self-mine) + Gao-2021 LCE + HYRR backing |
 | 2 | **Embedder legal-specific** (CATI-AI-vietnamese-legal-v3, đo recall@40 trước) | re-index ~30' + retrain | Trần first-stage 0.9723 |
 | 3 | **BM25 backbone** | Rẻ | 9 outside — chunk 350-3500 chars |
 | 4 | **Re-encode dense @1024** | ~2.5h | Kiểm truncation |
 | 5 | **Union chunk-selection** | Rerank ×2 | Bucket C — risk cao |
 | 6 | **Query rewriting LLM** | — | outside 9/500 — thấp |
 
-**Đã loại (kèm bằng chứng):** chunk_selection=dense + LTR-v2, rank-features LTR, hard-negative v4/v5, **full 2 epochs (13/09, overfit)**, **dense-consensus positives (13/09, micro -0.34)**, **AITeamVN/Vietnamese_Reranker zero-shot (13/09, 0.8153 < bge 0.8453)**, **LLM pointwise probe (13/09, rescue MISS 4/24, scorer bão hòa 1.00 → dòng LLM đóng sổ toàn tập)**, FP16+FlashAttention-2, dynamic top-k, query expansion, LLM judge zero-shot, swap-reranker zero-shot, candidate_k 40→80, model ≥ 4B.
+**Đã loại (kèm bằng chứng):** chunk_selection=dense + LTR-v2, rank-features LTR, hard-negative v4/v5, **full 2 epochs (13/09, overfit)**, **dense-consensus positives (13/09, micro -0.34)**, **AITeamVN/Vietnamese_Reranker zero-shot (13/09, 0.8153 < bge 0.8453)**, **LLM pointwise probe (13/09, rescue MISS 4/24, scorer bão hòa 1.00 → dòng LLM đóng sổ toàn tập)**, **stage-aware hybrid micro-LoRA (14/09, 0.9033 vs 0.9017 sparse-k3: +0.16, dưới gate +0.5 — LoRA 844 steps chưa đủ bằng chứng, chờ full+hybrid-train quyết định)**, FP16+FlashAttention-2, dynamic top-k, query expansion, LLM judge zero-shot, swap-reranker zero-shot, candidate_k 40→80, model ≥ 4B.
 
 **Park (thiếu bằng chứng on-task):** Qwen3-Reranker-0.6B fine-tune — MTEB hơn BGE nhưng 0 số đo VN-legal, DRiLL top-teams 100% BGE, code chưa hỗ trợ (cần scoring head causal-LM + path inference). Pyvi word-seg — gain không tái lập.
 
 **Queued (viết spec trước, chạy khi slot trống):**
-- `train-ltr-tune` — random search ~40 trials hyperparams LightGBM (rounds 50-400, lr 0.01-0.2 log, leaves 15-63, min_data 10-100, fractions 0.7-1.0, objective {lambdarank, rank_xendcg}), objective = OOF-honest, seed 2026, 0 dep mới. 1 kernel CPU ~25' (features 1 lần ~11', mỗi trial vài giây nhờ cache). Cuối: retrain best trên full → push booster + params. Confirm bằng public sau (best-trên-OOF hơi lạc quan).
+- `train-reranker-full-hybrid` — ô quyết định còn thiếu (full+hybrid-train+hybrid-eval): cùng config `train-reranker` nhưng mount `out-pairs-hybrid`, output dir + dataset riêng (`reranker-lora-full-hybrid`), max-steps = 1 epoch hybrid pairs, ~2.1h GPU. Eval cùng-config chunkk5-full, gate ≥ 0.9243 (+0.5 vs 0.9197). Pass → thay champion chain; fail → kill hybrid toàn tập. Backing: Gao-2021 LCE (train retriever yếu hơn inference → drop nặng) + HYRR (hybrid-train thắng trên mọi retriever).
+- `train-ltr-tune` — **ĐÃ IMPLEMENT (14/09, chờ chạy)**: one-shot random search 60 trials (objective {lambdarank, rank_xendcg} 50/50, rounds {100,200,400,800}, lr log 0.01-0.2, leaves {15,31,63,127}, min_data {10,20,50,100}, feat_frac {0.6,0.8,1.0}, l2 {0,1,10}, bagging 50%) trên OOF-honest, fold-split giữ nguyên train_ltr, trial-0 = incumbent anchor + self-check. Adopt gate best ≥ 0.9317 (+0.3) & lost ≤ 6 → drop-in booster + fold models ensemble (dormant, kích hoạt sau) + params json. Fail → giữ booster cũ. ~35-55' CPU. Không cascade (head đã 40, 0 bằng chứng), không thêm features (bài học overfit 01/09).
 
 ## 8. Xem thêm
 
