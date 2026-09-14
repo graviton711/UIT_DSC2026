@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 
 from legal.retrieval.ranking import HybridRanker
-from legal.utils.config import project_path
+from legal.utils.config import project_path, require_seed
 from legal.utils.io import write_jsonl
 from legal.utils.models import Document, Question
 
@@ -63,15 +63,12 @@ def _hybrid_candidate_doc_ids(
     documents: list[Document],
     top_k: int,
 ) -> set[str]:
-    """Top-K doc ids theo RRF hybrid — sao chép `_retrieval_scores`
-    (retrieval/ranking.py) để mining thấy đúng candidate inference.
+    """Top-K doc ids theo RRF hybrid — dùng chung `rrf_fuse` với inference
+    (fix 14/09: trước đây sao chép tay công thức, drift class).
     """
-    rrf = np.zeros(len(documents), dtype=np.float32)
-    for stream in (sparse_combined, dense_doc_scores):
-        stream_order = np.argsort(-stream, kind="stable")
-        ranks = np.empty(len(stream), dtype=np.float32)
-        ranks[stream_order] = np.arange(1, len(stream) + 1, dtype=np.float32)
-        rrf += 1.0 / (60.0 + ranks)
+    from legal.retrieval.ranking import rrf_fuse
+
+    rrf = rrf_fuse(sparse_combined, dense_doc_scores)
     top_docs = np.argsort(-rrf, kind="stable")[: min(top_k, len(documents))]
     return {documents[int(index)].document_id for index in top_docs}
 
@@ -88,16 +85,14 @@ def mine_training_pairs(
     cap_pos: int | None = None,
     cap_hard: int | None = None,
     exclude_question_ids: set[str] | None = None,
-    use_dense_positive: bool = False,
     use_hybrid_candidates: bool = False,
     hybrid_candidate_k: int | None = None,
 ) -> list[dict[str, Any]]:
     """Chunk-level mining: top-N chunk theo điểm sparse, nhãn theo doc.
 
     Positive = chunk thuộc doc answer trong top-N sparse. Khi có nhiều
-    positive chunks: cap_pos=1 giữ chunk ĐẦU theo thứ tự sparse (default)
-    hoặc chunk có điểm dense cao nhất (use_dense_positive=True — ViDRILL
-    consensus). Negative = chunk sai doc còn lại, bỏ qua `neg_min_rank`
+    positive chunks: cap_pos=1 giữ chunk ĐẦU theo thứ tự sparse.
+    Negative = chunk sai doc còn lại, bỏ qua `neg_min_rank`
     hạng đầu (tránh false negative), dedup `dedup_per_doc` chunk/doc,
     random sample `negatives_per_query` từ window. Câu không có chunk
     positive nào trong top-N bị skip.
@@ -105,11 +100,6 @@ def mine_training_pairs(
     `cap_pos`/`cap_hard` cắt số pair/câu TRÊN THỨ TỰ SAMPLE (pos đầu + hard
     đầu, không sort) — champion protocol 17/08. `exclude_question_ids` loại
     câu (dev) SAU khi mine — rng stream giữ nguyên, chống leak.
-
-    `use_dense_positive=True`: load dense embeddings (AITeamVN) 1 lần,
-    score mỗi positive chunk bằng cosine(query, chunk), giữ chunk điểm
-    cao nhất thay vì chunk đầu theo sparse. Yêu cầu `out-index` mounted
-    (artifacts/dense_cache/dense_*.npz).
 
     `use_hybrid_candidates=True`: cửa sổ candidate KHÔNG còn là top-N
     chunk toàn corpus mà là chunks thuộc top-K DOCS theo RRF hybrid
@@ -129,7 +119,7 @@ def mine_training_pairs(
     )
     lexical = pipeline.lexical
     by_id = {document.document_id: document for document in documents}
-    rng = random.Random(int(config.get("seed", 2026)))
+    rng = random.Random(require_seed(config))
     hybrid_k: int | None = None
     hybrid_qembs: np.ndarray | None = None
     hybrid_doc_emb: np.ndarray | None = None
@@ -200,7 +190,7 @@ def mine_training_pairs(
             norms = np.linalg.norm(hybrid_qembs, axis=1, keepdims=True)
             hybrid_qembs = hybrid_qembs / np.maximum(norms, 1e-12)
         # Doc embeddings đã cache-load bởi pipeline.dense.fit — renormalize
-        # 1 lần để dot = cosine (như nhánh dense-positive).
+        # 1 lần để dot = cosine.
         hybrid_doc_emb = np.asarray(pipeline.dense.embeddings, dtype=np.float32)
         if embed_dim and embed_dim < hybrid_doc_emb.shape[1]:
             hybrid_doc_emb = hybrid_doc_emb[:, :embed_dim]
@@ -238,36 +228,6 @@ def mine_training_pairs(
     chunk_texts = [
         f"{chunk.title}\n{chunk.content}".strip() for chunk in lexical.chunks
     ]
-    # Dense positive selection: load embeddings + query encoder 1 lần.
-    dense_embeddings: np.ndarray | None = None
-    query_encoder = None
-    if use_dense_positive:
-        dense_cache_dir = project_path(config, "artifacts/dense_cache")
-        npz_files = list(dense_cache_dir.glob("dense_*.npz"))
-        if not npz_files:
-            raise FileNotFoundError(
-                f"Không tìm thấy dense npz trong {dense_cache_dir} — "
-                "cần mount out-index (artifacts/dense_cache/dense_*.npz)"
-            )
-        cached = np.load(npz_files[0])
-        dense_embeddings = cached["embeddings"]
-        if len(dense_embeddings) != len(lexical.chunks):
-            raise ValueError(
-                f"dense chunks ({len(dense_embeddings)}) != lexical chunks "
-                f"({len(lexical.chunks)}) — dense_consensus cần dense thừa kế chunking lexical"
-            )
-        # Renormalize để dot product = cosine
-        norms = np.linalg.norm(dense_embeddings, axis=1, keepdims=True)
-        dense_embeddings = dense_embeddings / np.maximum(norms, 1e-12)
-        from sentence_transformers import SentenceTransformer
-        dense_config = config.get("retrieval", {}).get("dense", {})
-        model_name = str(dense_config.get("model", "AITeamVN/Vietnamese_Embedding_v2"))
-        query_encoder = SentenceTransformer(model_name, trust_remote_code=True)
-        LOGGER.info(
-            "Dense positive selection: loaded %d chunk embeddings + %s query encoder",
-            len(dense_embeddings),
-            model_name,
-        )
     all_ids = list(by_id)
     records: list[dict[str, Any]] = []
     for processed, question in enumerate(questions, start=1):
@@ -316,27 +276,6 @@ def mine_training_pairs(
         ]
         if not positive_chunks:
             continue
-        # Dense consensus: giữ chunk positive có điểm dense cao nhất
-        # thay vì chunk đầu theo thứ tự sparse (ViDRILL protocol).
-        if use_dense_positive and dense_embeddings is not None and query_encoder is not None:
-            dense_config = config.get("retrieval", {}).get("dense", {})
-            query_instruction = dense_config.get("query_instruction", "")
-            encode_kwargs: dict[str, Any] = {
-                "batch_size": 1,
-                "normalize_embeddings": True,
-                "show_progress_bar": False,
-                "convert_to_numpy": True,
-            }
-            if query_instruction:
-                encode_kwargs["prompt"] = query_instruction + "\nQuery: "
-            qemb = np.asarray(
-                query_encoder.encode([question.text], **encode_kwargs),
-                dtype=np.float32,
-            )[0]
-            # Dot product trên normalized vectors = cosine similarity
-            pos_scores = dense_embeddings[positive_chunks] @ qemb
-            best_idx = int(np.argmax(pos_scores))
-            positive_chunks = [positive_chunks[best_idx]]
         candidates = _negative_chunk_candidates(
             top, chunk_doc_ids, positive_ids, dedup_per_doc, neg_min_rank
         )
@@ -449,7 +388,7 @@ def sweep_chunk_n(
             config.get("reranker", {}).get("chunk_neg_min_rank", 5) or 5
         )
     neg_min_rank = max(1, neg_min_rank)
-    rng = random.Random(int(config.get("seed", 2026)))
+    rng = random.Random(require_seed(config))
     chunk_doc_ids = np.fromiter(
         (documents[index].document_id for index in lexical.chunk_document_indices),
         dtype=object,

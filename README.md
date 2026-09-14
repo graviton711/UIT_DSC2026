@@ -5,7 +5,7 @@ Pipeline dùng chung ~8.500 văn bản pháp luật:
 - **Task 1 — LegalIR:** truy xuất tối đa 5 `document_id`/câu hỏi; chấm **Recall** (chính) + Precision (phụ).
 - **Task 2 — LegalQA:** sinh câu trả lời tiếng Việt; chấm METEOR + ROUGE-L.
 
-Submission tốt nhất: **Task 1 public Recall 0.9343** (chain reproduce đầy đủ bên dưới).
+Submission tốt nhất: **Task 1 public Recall 0.9343** (02/09, chain champion — KHÔNG còn reproduce được từ data hiện tại: corpus drift 17–26/08, xem timeline 14/09). Baseline reproduce được hiện tại: **public ≈0.930** (chain bên dưới).
 
 ## 1. Chuẩn bị dữ liệu
 
@@ -60,7 +60,7 @@ semantic với production, chỉ đổi data + max_steps + rerank batch/length (
 
 ## 3. Reproduce Task 1 — từ data đến submission.zip
 
-Chain đầy đủ **chỉ từ data BTC**, khớp submission 0.9343. Tổng ~8-9h trên T4×2.
+Chain đầy đủ **chỉ từ data BTC**, khớp submission baseline hiện tại (public ≈0.930). Tổng ~8-9h trên T4×2.
 
 ### Bước 0 — Tách dev set (CPU, vài giây)
 
@@ -81,9 +81,10 @@ Kỳ vọng: **37.619 pairs / 6.272 câu** ghi vào `artifacts/training_pairs_v3
 — champion protocol 17/08 (đọc từ `production.yaml`): mine trên **train.json
 7.000 câu thứ tự gốc**, cap **1 positive + 5 hard negative** mỗi câu theo thứ tự
 sample, **loại 500 câu dev** (`training.exclude_dev` — chống leak). Mine in
-SHA256 — tham chiếu champion
-`1666c3b1...41ba5d6f` (protocol-equivalent: hard negatives có thể lệch vài
-hàng ở biên do perturbation score ~1e-3, không ảnh hưởng chất lượng train).
+SHA256 — tham chiếu bản reproduce được hiện tại
+`79e7912f...19e972266` (deterministic: mine lại ra SHA hệt).
+File champion `1666c3b1...41ba5d6f` (17/08) KHÔNG tái tạo được từ data hiện tại
+(corpus drift) — giữ làm reference, không dùng train.
 
 ### Bước 2 — Dense index (GPU, ~2-2.5h trên T4×2)
 
@@ -107,7 +108,7 @@ uv run legal --task ir train-transformer --config configs/production.yaml
 uv run legal --task ir evaluate --config configs/production.yaml
 ```
 
-Kỳ vọng: **dev pre-LTR Recall@5 ≈ 0.9177** (lệch ±0.5 điểm là nhiễu; lệch hơn so sánh [docs/benchmark.md](docs/benchmark.md)); dump `rankings_dev_full.json` tự ghi theo config — đầu vào LTR.
+Kỳ vọng: **dev pre-LTR Recall@5 ≈ 0.9197** (chain champion cũ 0.9177 — xem timeline 14/09); dump `rankings_dev_full.json` tự ghi theo config — đầu vào LTR.
 
 ### Bước 5 — Train LTR combiner (CPU, ~15')
 
@@ -115,7 +116,7 @@ Kỳ vọng: **dev pre-LTR Recall@5 ≈ 0.9177** (lệch ±0.5 điểm là nhi�
 uv run python scripts/train_ltr.py --config configs/production.yaml
 ```
 
-Kỳ vọng: **OOF Recall@5 ≈ 0.9518** (in ra cuối log; booster ghi `ltr_rerank_cross_fullv3.txt` theo config; lần đầu có feature cache ~11').
+Kỳ vọng: **OOF subset ≈ 0.9457 (honest ≈ 0.9287)** (in ra cuối log; booster ghi `ltr_rerank_cross_fullv3.txt` theo config; lần đầu có feature cache ~11'). Số champion cũ OOF 0.9518 không còn đạt được từ data hiện tại.
 
 ### Bước 6 — Predict + validate (GPU, ~1.5-2h)
 
@@ -124,7 +125,7 @@ uv run legal --task ir predict --config configs/production.yaml
 uv run legal --task ir validate --config configs/production.yaml
 ```
 
-Kỳ vọng: `submissions/ir/submission.zip` khớp **public Recall 0.9343** (seed cố định 2026 — pipeline deterministic). Schema + cảnh báo chấm 0: [docs/submission_guide.md](docs/submission_guide.md).
+Kỳ vọng: `submissions/ir/submission.zip` khớp **public Recall ≈ 0.930** (đo 0.9307 bản tune 14/09; chain incumbent tương đương ± noise — xem [docs/benchmark.md](docs/benchmark.md)). Schema + cảnh báo chấm 0: [docs/submission_guide.md](docs/submission_guide.md).
 
 ## 4. Reproduce Task 2 — LegalQA
 

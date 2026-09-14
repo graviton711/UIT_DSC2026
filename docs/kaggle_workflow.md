@@ -16,7 +16,7 @@ Pipeline IR có 2 loại index:
 ## Bước chuẩn bị (1 lần)
 
 ```bash
-# 1. Tạo .env — CHỈ cần token; username tự suy ra từ token (JWT decode
+# 1. Tạo .env — username tự suy ra từ token (JWT decode
 #    hoặc datasets/kernels list --mine, xem username() trong kaggle_cli.py)
 echo KAGGLE_API_TOKEN=<token> > .env
 
@@ -31,21 +31,16 @@ Submission tốt nhất hiện tại: `predict-ir-chunk-sparse-ltr-cross-full` =
 ### Chain chính thức data → submission (self-contained, T4×2)
 
 ```bash
-# 1 lần: .env + sinh dev set LOCAL trước khi push (dev_500/train_rest theo data)
 echo KAGGLE_API_TOKEN=<token> > .env
 uv run python scripts/split_dev.py
 python scripts/kaggle_cli.py push-dataset data
 
-# Chain — mỗi step tự push sản phẩm của mình thành dataset
-python scripts/kaggle_cli.py run mine-pairs-v3           # CPU — pairs v3 (0 dev leak) → out-pairs-v3
-python scripts/kaggle_cli.py run index-dense             # T4×2 — dense index + DuckDB → out-index
-python scripts/kaggle_cli.py run train-reranker          # T4×2 — LoRA full-v3 1 epoch → out-reranker
+python scripts/kaggle_cli.py run mine-pairs-v3           # CPU — pairs v3 
+python scripts/kaggle_cli.py run index-dense             # T4×2 — dense 
+python scripts/kaggle_cli.py run train-reranker          # T4×2 — LoRA 
 python scripts/kaggle_cli.py run eval-ir-reranker-dev-maxp-hybrid-chunkk5-full
-                                                         # gate 1 (dev pre-LTR) + dump champion
-                                                         # rankings_dev_full.json → out-rankings
-python scripts/kaggle_cli.py run train-ltr               # CPU — booster fullv3 → push out-rankings
-python scripts/kaggle_cli.py run predict-ir-chunk-sparse-ltr-cross-full  # T4×2 — submission.zip
-python scripts/kaggle_cli.py pull-output                 # đồng bộ artifacts + submissions về local
+python scripts/kaggle_cli.py run train-ltr               
+python scripts/kaggle_cli.py run predict-ir-chunk-sparse-ltr-cross-full  
 ```
 
 **Notes:**
@@ -68,10 +63,9 @@ Mỗi lần `run <step>`:
 | Step | GPU | Mounts | Output |
 |---|---|---|---|
 | `mine-pairs-v3` | CPU | data, out-lexical | Champion protocol 17/08 — mine trên train.json 7.000 câu, cap 1 pos + 5 hard, loại 500 dev → push `out-pairs-v3` + `out-lexical` |
-| `mine-pairs-v3-dense` | CPU | data, out-lexical, out-index | Dense consensus positive selection (ViDRILL) — giữ chunk positive điểm dense cao nhất thay vì chunk đầu sparse → push `out-pairs-dense` + `out-lexical` |
 | `index-dense` | T4×2 | data, out-lexical | Encode full corpus Vietnamese_Embedding_v2 fp16 2 GPU + DuckDB store → push `out-index` |
-| `train-reranker` | T4×2 | data, out-pairs-v3 | LoRA bge-reranker-v2-m3, 1 epoch (2-epoch overfit 13/09), batch 16, gradient checkpointing, group-by-length → push `out-reranker` |
-| `eval-ir-reranker-dev-maxp-hybrid-chunkk5-full` | T4×2 | data, out-index, out-reranker | Gate 1 + dump champion (config production.yaml, chunk_k=5, dense rrf) → push `out-rankings` |
+| `train-reranker` | T4×2 | data, out-pairs-v3 | LoRA bge-reranker-v2-m3, 1 epoch (2-epoch overfit 13/09), batch 8, gradient checkpointing, group-by-length → push `out-reranker` |
+| `eval-ir-reranker-dev-maxp-hybrid-chunkk5-full` | T4×2 | data, out-index, out-reranker, out-lexical, out-rankings | Gate 1 + dump champion (config production.yaml, chunk_k=5, dense rrf) → push `out-rankings` (pass-through booster/oof — fix 14/09) |
 | `train-ltr` | CPU | data, out-rankings | LightGBM lambdarank OOF 5-fold, 23 features → push `out-rankings` (booster + dump) |
 | `predict-ir-chunk-sparse-ltr-cross-full` | T4×2 | data, out-index, out-lexical, out-reranker, out-rankings | Submission full-v3-sạch (adapter full-v3 + booster cross_fullv3) |
 
@@ -104,13 +98,11 @@ python scripts/kaggle_cli.py clear-state          # xóa state cũ
 | `legalir-out-lexical` | lexical cache (`dense_cache/lexical_<fingerprint>.joblib`) | kernel (mine-pairs-v3) | **Tối ưu tốc độ** — mount được thì bỏ fit TF-IDF (~10-12'/shard) |
 | `legalir-out-index` | vector db (dense_cache + index) | kernel (index-dense) | eval/predict hybrid |
 | `legalir-out-pairs-v3` | `training_pairs_v3.jsonl` (37.619 pairs / 6.272 câu, 0 dev leak) | kernel (mine-pairs-v3) | train-reranker |
-| `legalir-out-pairs-dense` | `training_pairs_v3.jsonl` (dense consensus — chunk pos cao nhất, 0 dev leak) | kernel (mine-pairs-v3-dense) | train-reranker micro test |
 | `legalir-out-reranker` | `models/reranker-lora/` (LoRA adapter full-v3) | kernel (train-reranker) | predict chain |
 | `legalir-out-reranker-micro` | `models/reranker-lora-micro/` (LoRA adapter micro) | kernel (train-reranker-micro) | benchmark steps |
-| `legalir-out-reranker-micro-vn` | `models/reranker-lora-micro-vn/` (LoRA micro, base AITeamVN/Vietnamese_Reranker) | kernel (train-reranker-micro-vn) | eval `-vn` — A/B base vs bge (gate full-train ≥ 0.8827) |
 | `legalir-out-pairs-hybrid` | `training_pairs_v3.jsonl` (stage-aware — window top-40 docs RRF) | kernel (mine-pairs-v3-hybrid) | train-reranker-micro-hybrid |
-| `legalir-out-reranker-micro-hybrid` | `models/reranker-lora-micro-hybrid/` (LoRA micro, pairs stage-aware) | kernel (train-reranker-micro-hybrid) | eval-micro-hybrid (gate ≥ 0.8777 vs 0.8727) |
-| `legalir-out-rankings` | `rankings_dev_full.json` + `ltr_rerank_cross_fullv3.txt` | kernel (gate-1 + train-ltr) | train-ltr, predict |
+| `legalir-out-reranker-micro-hybrid` | `models/reranker-lora-micro-hybrid/` (LoRA micro, pairs stage-aware) | kernel (train-reranker-micro-hybrid) | eval-micro-hybrid (k3, +0.16 vs sparse-k3 0.9017, dưới gate +0.5 — xem timeline 14/09) |
+| `legalir-out-rankings` | `rankings_dev_full.json` + `ltr_rerank_cross_fullv3.txt` (+ tune report/params/fold-models khi chạy train-ltr-tune) | kernel (gate-1 + train-ltr) | train-ltr, predict |
 
 ⚠️ **Bài học:** local `push-dataset` ghi ĐÈ version hiện tại. Chỉ push khi file local chắc chắn mới hơn kernel.
 
@@ -123,12 +115,6 @@ negative; dedup 2 chunk/doc). Cap `cap_pos=1` + `cap_hard=5` theo thứ
 tự sample (champion protocol 17/08). Loại 500 dev ở tầng ghi
 (`exclude_dev: true`). Output 37.619 pairs / 6.272 câu, 8 câu không
 có positive bị skip.
-
-`mine-pairs-v3-dense` dùng cùng protocol nhưng **dense consensus positive
-selection**: thay vì chunk đầu theo thứ tự sparse, giữ chunk positive
-có cosine(query, chunk) cao nhất (AITeamVN embeddings). Yêu cầu mount
-`out-index` (dense npz). File output cùng tên `training_pairs_v3.jsonl`
-nhưng nội dung khác — push dataset riêng `out-pairs-dense`.
 
 ## Contract artifact reranker
 

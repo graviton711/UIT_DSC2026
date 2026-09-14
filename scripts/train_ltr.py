@@ -41,7 +41,7 @@ from legal.retrieval.ltr import (
     feature_names,
     unique_feature_names,
 )
-from legal.utils.config import load_config, project_path
+from legal.utils.config import load_config, project_path, require_seed
 from legal.utils.data import load_documents, load_questions
 from legal.utils.logging import get_logger, setup_logging
 
@@ -227,7 +227,7 @@ def main() -> None:
         "num_leaves": 31,
         "min_data_in_leaf": 20,
         "verbosity": -1,
-        "seed": 2026,
+        "seed": require_seed(config),
     }
 
     def train_ranker(x: np.ndarray, y: np.ndarray, group: np.ndarray) -> lgb.Booster:
@@ -324,8 +324,8 @@ def main() -> None:
     total_miss = sum(buckets.values())
     logger.info("Miss map OOF (honest): %d/%d câu miss → %s",
                 total_miss, len(questions), buckets)
-    # Câu skipped (gold ngoài candidates) cũng vào map để fixer/audit thấy
-    # đủ 500 câu — schema tương thích llm_fixer_smoke (.get/or-fallback).
+    # Câu skipped (gold ngoài candidates) cũng vào map để downstream thấy
+    # đủ 500 câu — schema giữ nguyên, đọc defensively (.get/or-fallback).
     for qid in outside_questions:
         if qid not in oof_records:
             oof_records[qid] = {

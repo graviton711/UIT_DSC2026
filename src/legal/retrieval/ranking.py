@@ -12,6 +12,23 @@ from legal.utils.logging import get_logger
 from legal.utils.models import Document, Question, RankedDocument
 
 
+def rrf_fuse(*streams: np.ndarray, k: float = 60.0) -> np.ndarray:
+    """Reciprocal Rank Fusion dùng chung inference + mining (fix 14/09).
+
+    Cùng công thức từng nằm rời ở `_retrieval_scores` và
+    `_hybrid_candidate_doc_ids` (bản sao tay — drift class). k=60 chuẩn:
+    gold mà MỘT retriever tin (hạng cao) vẫn được giữ dù retriever kia
+    chấm thấp.
+    """
+    fused = np.zeros(len(streams[0]), dtype=np.float32)
+    for scores in streams:
+        order = np.argsort(-scores, kind="stable")
+        ranks = np.empty(len(scores), dtype=np.float32)
+        ranks[order] = np.arange(1, len(scores) + 1, dtype=np.float32)
+        fused += 1.0 / (k + ranks)
+    return fused
+
+
 class HybridRanker:
     """Shared ranking engine: combine lexical, dense and legal-reference scores.
 
@@ -82,13 +99,7 @@ class HybridRanker:
                 # retriever — gold mà MỘT retriever tin (hạng cao) vẫn được giữ
                 # dù retriever kia chấm thấp, khắc phục weighted-sum trừ lẫn
                 # (debug 200 câu: weighted-sum 30/70 ròng -2 câu).
-                rrf = np.zeros(len(self.documents), dtype=np.float32)
-                for scores in (sparse_combined, dense):
-                    order = np.argsort(-scores, kind="stable")
-                    ranks = np.empty(len(scores), dtype=np.float32)
-                    ranks[order] = np.arange(1, len(scores) + 1, dtype=np.float32)
-                    rrf += 1.0 / (60.0 + ranks)
-                combined = rrf
+                combined = rrf_fuse(sparse_combined, dense)
             else:
                 # Weighted fusion: minmax từng luồng rồi blend theo dense.weight
                 # (debug 200 câu: hybrid 189 vs sparse 191 matches — hơi âm).

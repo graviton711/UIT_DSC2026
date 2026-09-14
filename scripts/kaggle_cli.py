@@ -99,18 +99,6 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-lexical"],
         ("out-pairs-v3", "out-lexical"),
     ),
-    "mine-pairs-v3-dense": (
-        # Dense consensus positive selection (ViDRILL): giữ chunk positive
-        # có điểm dense cao nhất thay vì chunk đầu theo thứ tự sparse.
-        # Yêu cầu out-index (dense embeddings npz) + out-lexical (TF-IDF cache).
-        # Output: out-pairs-dense + out-lexical (cache tái sử dụng).
-        "ir",
-        "mine-negatives --config configs/production.yaml --use-dense-positive",
-        4,
-        False,
-        ["data", "out-lexical", "out-index"],
-        ("out-pairs-dense", "out-lexical"),
-    ),
     "mine-pairs-v3-hybrid": (
         # Stage-aware mining (fix mismatch sparse-train vs hybrid-inference
         # 13/09): cửa sổ candidate = chunks trong top-40 docs RRF hybrid
@@ -124,72 +112,12 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-lexical", "out-index"],
         ("out-pairs-hybrid", "out-lexical"),
     ),
-    "mine-reranker-pairs": (
-        "ir",
-        "mine-negatives --config configs/legacy_sparse.yaml --output artifacts/training_pairs.jsonl",
-        4,
-        False,
-        ["data"],
-        "out-pairs",
-    ),
     "sweep-chunk-n": (
         "ir",
         "mine-negatives --config configs/legacy_sparse.yaml --sweep --max-questions 1000",
         1,
         False,
         ["data"],
-        None,
-    ),
-    "benchmark-reranker": (
-        "ir",
-        (
-            "train-transformer --pairs artifacts/training_pairs.jsonl "
-            "--output artifacts/benchmarks/reranker-2048-b8 "
-            "--epochs 1 --max-length 2048 --batch-size 8 "
-            "--gradient-accumulation 2 --max-train-samples 1024 "
-            "--gradient-checkpointing --max-steps 30 --save-total-limit 1"
-        ),
-        1,
-        True,
-        ["out-pairs"],
-        None,
-    ),
-    "benchmark-reranker-b16": (
-        "ir",
-        (
-            "train-transformer --pairs artifacts/training_pairs.jsonl "
-            "--output artifacts/benchmarks/reranker-2048-b16 "
-            "--epochs 1 --max-length 2048 --batch-size 16 "
-            "--gradient-accumulation 1 --max-train-samples 1024 "
-            "--gradient-checkpointing --max-steps 30 --save-total-limit 1"
-        ),
-        1,
-        True,
-        ["out-pairs"],
-        None,
-    ),
-    "llm-fixer-smoke": (
-        # Smoke LLM fixer: 3 câu miss (157372 vintage / 50608 sibling /
-        # 115494 khung-con) + 2 control, Qwen3-1.7B thinking, 2 lượt đảo
-        # thứ tự — quyết định sống/chết lever trước khi chi tier-1 (~1h).
-        # out-rankings cung cấp dump + oof orders (champion 0.9343).
-        "ir",
-        "llm-fixer-smoke --k 20",
-        2,
-        True,
-        ["data", "out-rankings"],
-        None,
-    ),
-    "llm-score-probe": (
-        # Bước 0 lever LLM v2 — pointwise score probe: Qwen3-1.7B chấm từng
-        # (query, doc) độc lập trên top-20 (34 miss + 20 control, ~900 calls,
-        # ~25'), gate pre-registered trong docs/benchmark.md §8. MCQ fixer
-        # (llm-fixer-smoke) đã KILL — step giữ lại làm negative result.
-        "ir",
-        "llm-score-probe --k 20 --controls 20",
-        2,
-        True,
-        ["data", "out-rankings"],
         None,
     ),
     "index-dense": (
@@ -218,21 +146,6 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data"],
         None,
     ),
-    "benchmark-reranker-b16-prod": (
-        "ir",
-        (
-            "train-transformer --pairs artifacts/training_pairs_v3.jsonl "
-            "--output artifacts/benchmarks/reranker-b16-prod "
-            "--epochs 1 --max-length 2048 --batch-size 16 "
-            "--gradient-accumulation 1 --max-train-samples 1024 "
-            "--gradient-checkpointing --group-by-length --max-steps 30 "
-            "--save-total-limit 1"
-        ),
-        1,
-        True,
-        ["data", "out-pairs-v3"],
-        None,
-    ),
     "train-reranker": (
         # Hyperparams sống trong configs/production.yaml (dùng chung local) —
         # 2,351 steps = 1 epoch pairs v3 không dev; runtime 2.13h đo được.
@@ -249,63 +162,25 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
             "train-transformer --pairs artifacts/training_pairs_v3.jsonl "
             "--output artifacts/models/reranker-lora-micro --max-length 2048 "
             "--gradient-checkpointing --max-steps 844 --batch-size 16 "
-            "--gradient-accumulation 1 --save-steps 400 "
+            "--gradient-accumulation 1 --save-steps 400 --seed 2026 "
             "--pos-per-question 1 --neg-hard-per-question 5 --neg-random-per-question 0"
         ),
         8,
         True,
         ["data", "out-pairs-v3"],
         "out-reranker-micro",
-    ),
-    "train-reranker-micro-dense": (
-        # Dense consensus micro test: cùng config train-reranker-micro
-        # nhưng mount out-pairs-dense (pairs từ mine-pairs-v3-dense).
-        # batch_size=8 (match production — 16 OOM trên T4 14.5GB).
-        "ir",
-        (
-            "train-transformer --pairs artifacts/training_pairs_v3.jsonl "
-            "--output artifacts/models/reranker-lora-micro --max-length 2048 "
-            "--gradient-checkpointing --max-steps 844 --batch-size 8 "
-            "--gradient-accumulation 1 --save-steps 400 "
-            "--pos-per-question 1 --neg-hard-per-question 5 --neg-random-per-question 0"
-        ),
-        8,
-        True,
-        ["data", "out-pairs-dense"],
-        "out-reranker-micro",
-    ),
-    "train-reranker-micro-vn": (
-        # A/B base model: cùng config train-reranker-micro nhưng base
-        # BAAI/bge-reranker-v2-m3 → AITeamVN/Vietnamese_Reranker (finetune
-        # 1.1M triplets VN, cùng kiến trúc XLM-R cross-encoder → drop-in
-        # qua --base-model, 0 code mới). Output dir RIÊNG để không đè
-        # out-reranker-micro (bài học micro-dense). Gate full-train: eval
-        # -vn ≥ micro sparse 0.8727 + 1.0.
-        "ir",
-        (
-            "train-transformer --pairs artifacts/training_pairs_v3.jsonl "
-            "--base-model AITeamVN/Vietnamese_Reranker "
-            "--output artifacts/models/reranker-lora-micro-vn --max-length 2048 "
-            "--gradient-checkpointing --max-steps 844 --batch-size 8 "
-            "--gradient-accumulation 1 --save-steps 400 "
-            "--pos-per-question 1 --neg-hard-per-question 5 --neg-random-per-question 0"
-        ),
-        8,
-        True,
-        ["data", "out-pairs-v3"],
-        "out-reranker-micro-vn",
     ),
     "train-reranker-micro-hybrid": (
         # A/B data (fix mismatch 13/09): cùng config micro, base BGE,
-        # pairs từ mine-pairs-v3-hybrid (stage-aware window). So trực
-        # tiếp vs micro sparse 0.8727 qua eval-micro-hybrid.
-        # Gate full-train: ≥ 0.8777 (+0.5).
+        # pairs từ mine-pairs-v3-hybrid (stage-aware window).
+        # eval-micro-hybrid k3: 0.9033 vs sparse-k3 0.9017 (+0.16, dưới gate
+        # +0.5 — xem timeline 14/09).
         "ir",
         (
             "train-transformer --pairs artifacts/training_pairs_v3.jsonl "
             "--output artifacts/models/reranker-lora-micro-hybrid --max-length 2048 "
             "--gradient-checkpointing --max-steps 844 --batch-size 8 "
-            "--gradient-accumulation 1 --save-steps 400 "
+            "--gradient-accumulation 1 --save-steps 400 --seed 2026 "
             "--pos-per-question 1 --neg-hard-per-question 5 --neg-random-per-question 0"
         ),
         8,
@@ -394,64 +269,11 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-index", "out-lexical", "out-reranker-micro"],
         None,
     ),
-    "eval-vn-reranker-zero-shot": (
-        # Smoke A/B base (bước 1/2): AITeamVN/Vietnamese_Reranker zero-shot,
-        # CÙNG config eval micro (hybrid RRF + chunk_k=3) để so công bằng.
-        # Model tải từ HF lúc chạy — không mount local. Gate đi tiếp micro-
-        # LoRA: > bge zero-shot 0.8453. Fail load → kill ngay, rẻ.
-        "ir",
-        (
-            "evaluate --config configs/legacy_hybrid.yaml "
-            "--override reranker.type=transformer "
-            "--override reranker.model_path=AITeamVN/Vietnamese_Reranker "
-            "--override reranker.candidate_k=40 "
-            "--override reranker.batch_size=16 "
-            "--override reranker.max_length=2048 "
-            "--override reranker.retrieval_blend=0.25 "
-            "--override reranker.chunk_k=3 "
-            "--override retrieval.dense.enabled=true "
-            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
-            "--override retrieval.dense.fusion=rrf "
-            "--override retrieval.dense.max_length=512 "
-            "--parallel 2 "
-            "--questions data/legalir/dev_500.json"
-        ),
-        3,
-        True,
-        ["data", "out-index", "out-lexical"],
-        None,
-    ),
-    "eval-ir-reranker-dev-maxp-hybrid-vn": (
-        # Eval A/B base (bước 2/2): micro-LoRA trên base VN (từ
-        # train-reranker-micro-vn). So trực tiếp vs micro sparse 0.8727 —
-        # gate full-train ≥ 0.8827 (+1.0).
-        "ir",
-        (
-            "evaluate --config configs/legacy_hybrid.yaml "
-            "--override reranker.type=transformer "
-            "--override reranker.model_path=artifacts/models/reranker-lora-micro-vn "
-            "--override reranker.candidate_k=40 "
-            "--override reranker.batch_size=16 "
-            "--override reranker.max_length=2048 "
-            "--override reranker.retrieval_blend=0.25 "
-            "--override reranker.chunk_k=3 "
-            "--override retrieval.dense.enabled=true "
-            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
-            "--override retrieval.dense.fusion=rrf "
-            "--override retrieval.dense.max_length=512 "
-            "--parallel 2 "
-            "--questions data/legalir/dev_500.json"
-        ),
-        3,
-        True,
-        ["data", "out-index", "out-lexical", "out-reranker-micro-vn"],
-        None,
-    ),
     "eval-micro-hybrid": (
         # Eval A/B data (fix mismatch 13/09): micro-LoRA train trên pairs
         # stage-aware (từ train-reranker-micro-hybrid), CÙNG config eval
-        # micro. Gate full-train: ≥ 0.9067 (+0.5 vs baseline cùng-config
-        # 0.9017 = micro + MaxP chunk_k=3, KHÔNG phải 0.8727 pre-MaxP).
+        # micro. Gate: +0.5 vs sparse-k3 0.9017 (cần ≥0.9062) — thực tế
+        # 0.9033 (+0.16, dưới gate — xem timeline 14/09).
         "ir",
         (
             "evaluate --config configs/legacy_hybrid.yaml "
@@ -706,16 +528,19 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         3,
         True,
         # out-lexical: cache TF-IDF — skip fit ~10-12'/shard.
-        ["data", "out-index", "out-reranker", "out-lexical"],
+        # out-rankings: mount để push pass-through full content (fix 14/09 —
+        # không mount thì push version mới LÀM RƠI booster/oof của train-ltr).
+        ["data", "out-index", "out-reranker", "out-lexical", "out-rankings"],
         "out-rankings",
     ),
     "dump-rankings-dev": (
         # Dump rankings ĐẦY ĐỦ 6 scores/doc cho 500 câu dev (config tốt nhất
-        # chunk_k=5) → push out-rankings — đầu vào cho step train-ltr.
+        # chunk_k=5). push=None — KHÔNG push (fix comment 14/09: trước đây ghi
+        # "push out-rankings" nhưng code là None).
         # ⚠️ LEGACY (biên bản booster micro): dump phân phối ADAPTER MICRO —
         # KHÔNG dùng làm dump cho chain fullv3 (dump hiện hành do gate-1
-        # eval-...-full sinh với adapter full-v3). Auto-push out-rankings đè
-        # version dataset — chỉ chạy khi chắc chắn muốn dump micro.
+        # eval-...-full sinh với adapter full-v3). Chạy local sẽ ĐÈ
+        # artifacts/rankings_dev_full.json — backup trước khi chạy.
         "ir",
         (
             "evaluate --config configs/legacy_hybrid.yaml "
@@ -792,6 +617,17 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         False,
         ["data", "out-rankings"],
         "out-rankings",
+    ),
+    "check-ensemble-oof": (
+        # Kiểm chứng ensemble (CPU, push None — chỉ đọc): repeated-CV seeds
+        # mới với best params + fold-agreement trên folds đã ship. Chạy sau
+        # clear-state để không tranh tracking (predict manual pull).
+        "ir",
+        "check-ensemble-oof --config configs/production.yaml",
+        3,
+        False,
+        ["data", "out-rankings"],
+        None,
     ),
     "eval-ir-reranker-dev-maxp-chunkk5-ltr-smoke": (
         # Smoke LTR: 8 câu, không push — kiểm chứng nạp booster + rescore
@@ -1002,13 +838,8 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
         "legalir-out-index",
         [ROOT / "artifacts" / "dense_cache", ROOT / "artifacts" / "index"],
     ),
-    "out-pairs": ("legalir-out-pairs", [ROOT / "artifacts" / "training_pairs.jsonl"]),
     "out-pairs-v3": (
         "legalir-out-pairs-v3",
-        [ROOT / "artifacts" / "training_pairs_v3.jsonl"],
-    ),
-    "out-pairs-dense": (
-        "legalir-out-pairs-dense",
         [ROOT / "artifacts" / "training_pairs_v3.jsonl"],
     ),
     "out-pairs-hybrid": (
@@ -1017,7 +848,6 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
     ),
     "out-reranker": ("legalir-out-reranker", [ROOT / "artifacts" / "models"]),
     "out-reranker-micro": ("legalir-out-reranker-micro", [ROOT / "artifacts" / "models"]),
-    "out-reranker-micro-vn": ("legalir-out-reranker-micro-vn", [ROOT / "artifacts" / "models"]),
     "out-reranker-micro-hybrid": ("legalir-out-reranker-micro-hybrid", [ROOT / "artifacts" / "models"]),
     "out-qa-generator": ("legalir-out-qa-generator", [ROOT / "artifacts" / "models"]),
     "out-lexical": ("legalir-out-lexical", _lexical_caches()),
@@ -1034,11 +864,25 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
 }
 
 
+# Title chuẩn theo dataset — mirror kaggle_runtime.push_dataset (fix 14/09:
+# local push trước đây title generic `LegalIR {name}`, lệch titles kernel).
+# Guard 6-50 ký tự fail-sớm ở local thay vì server reject.
+DATASET_TITLES: dict[str, str] = {
+    "out-index": "LegalIR out-index (vector db)",
+    "out-rankings": "LegalIR out-rankings",
+    "out-pairs-v3": "LegalIR reranker training pairs v3",
+    "out-pairs-hybrid": "LegalIR pairs (hybrid candidates)",
+    "out-reranker": "LegalIR reranker full-v3 (LoRA)",
+    "out-reranker-micro": "LegalIR reranker micro sparse (LoRA)",
+    "out-reranker-micro-hybrid": "LegalIR reranker micro hybrid (LoRA)",
+    "out-qa-generator": "LegalIR QA generator (LoRA Qwen3-1.7B)",
+}
+
+
 # File sản phẩm bắt buộc theo step — finish_run assert sau pull để lỗi kiểu
 # v14 (kernel exit 0 nhưng thiếu model do _MOUNT_SKIP) không lọt qua âm thầm.
 REQUIRED_OUTPUTS: dict[str, tuple[str, ...]] = {
     "mine-pairs-v3": ("artifacts/training_pairs_v3.jsonl",),
-    "mine-pairs-v3-dense": ("artifacts/training_pairs_v3.jsonl",),
     "mine-pairs-v3-hybrid": ("artifacts/training_pairs_v3.jsonl",),
     "eval-ir-reranker-dev-maxp-hybrid-chunkk5-full": ("artifacts/rankings_dev_full.json",),
     "dump-rankings-dev": ("artifacts/rankings_dev_full.json",),
@@ -1047,6 +891,7 @@ REQUIRED_OUTPUTS: dict[str, tuple[str, ...]] = {
     # production.yaml ltr.save_model — booster champion fullv3 (không phải ltr_rerank.txt cũ)
     "train-ltr": ("artifacts/ltr_rerank_cross_fullv3.txt",),
     "train-ltr-tune": ("artifacts/ltr_tune_report.json",),
+    "check-ensemble-oof": ("artifacts/ensemble_check_report.json",),
     "eval-candidates-dev": ("artifacts/candidates_dev.json",),
     "audit-ir-dev-ltr": ("artifacts/audit_ltr/report.json",),
 }
@@ -1319,12 +1164,15 @@ def cmd_push_dataset(name: str) -> None:
         staged += 1
     if staged == 0:
         die(f"Không có nguồn nào tồn tại cho dataset {name}: {sources}")
+    title = DATASET_TITLES.get(name, f"LegalIR {name}")
+    if not 6 <= len(title) <= 50:
+        die(f"Dataset title dài {len(title)} ký tự (giới hạn 6-50): {title!r}")
     (staging / ".keep").write_text("keep", encoding="utf-8")
     (staging / "dataset-metadata.json").write_text(
         json.dumps(
             {
                 "id": f"{username()}/{slug}",
-                "title": f"LegalIR {name}",
+                "title": title,
                 "licenses": [{"name": "unknown"}],
             }
         ),

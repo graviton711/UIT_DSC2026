@@ -46,7 +46,7 @@ from legal.training import (
     train_generator,
     train_transformer_reranker,
 )
-from legal.utils.config import load_config, project_path
+from legal.utils.config import load_config, project_path, require_seed
 from legal.utils.data import load_documents, load_questions
 from legal.utils.graceful import force_utf8_stdio, run_cli
 from legal.utils.logging import get_logger, setup_logging, stage
@@ -236,7 +236,6 @@ def command_ir_mine(args) -> None:
             cap_pos=cap_pos,
             cap_hard=cap_hard,
             exclude_question_ids=exclude_ids,
-            use_dense_positive=getattr(args, "use_dense_positive", False),
             use_hybrid_candidates=use_hybrid,
             hybrid_candidate_k=getattr(args, "hybrid_candidate_k", None),
         )
@@ -285,9 +284,19 @@ def command_ir_train_transformer(args) -> None:
         )
 
     with stage(logger, "train transformer reranker"):
+        if args.seed is not None:
+            seed = args.seed
+        elif config:
+            seed = require_seed(config)
+        else:
+            raise ValueError(
+                "train-transformer cần --seed hoặc config có seed — "
+                "không default câm (fix 14/09)"
+            )
         train_transformer_reranker(
             pairs,
             output,
+            seed=seed,
             base_model=resolve(args.base_model, "training.base_model", "BAAI/bge-reranker-v2-m3"),
             epochs=resolve(args.epochs, "training.epochs", 2.0),
             max_length=resolve(args.max_length, "training.max_length", 768),
@@ -1087,11 +1096,6 @@ def build_parser() -> argparse.ArgumentParser:
     mine.add_argument("--sweep-dedup", type=int, default=2)
     mine.add_argument("--max-questions", type=int, default=0, help="Giới hạn số câu khảo sát (0 = hết)")
     mine.add_argument(
-        "--use-dense-positive",
-        action="store_true",
-        help="Dense consensus positive selection: giữ chunk positive điểm dense cao nhất thay vì chunk đầu sparse",
-    )
-    mine.add_argument(
         "--use-hybrid-candidates",
         action="store_true",
         help="Stage-aware mining: cửa sổ candidate = chunks trong top-K docs RRF hybrid (đúng phân phối inference), thay vì top-N chunks sparse toàn corpus",
@@ -1107,7 +1111,9 @@ def build_parser() -> argparse.ArgumentParser:
     transformer = subparsers.add_parser("train-transformer", help="(IR) Fine-tune LoRA reranker")
     # --config optional: chain production truyền (params trong ir_train.yaml);
     # benchmark steps không truyền (flags trực tiếp) vẫn chạy như cũ.
+    # seed KHÔNG default câm (fix 14/09): flag > config seed (bắt buộc) > lỗi.
     _add_common_args(transformer, required_config=False)
+    transformer.add_argument("--seed", type=int, default=None)
     transformer.add_argument("--pairs")
     transformer.add_argument("--output")
     transformer.add_argument("--base-model")

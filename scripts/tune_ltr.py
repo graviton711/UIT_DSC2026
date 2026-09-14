@@ -62,7 +62,7 @@ from legal.retrieval.ltr import (
     feature_names,
     unique_feature_names,
 )
-from legal.utils.config import load_config, project_path
+from legal.utils.config import load_config, project_path, require_seed
 from legal.utils.data import load_documents, load_questions
 from legal.utils.logging import get_logger, setup_logging
 
@@ -81,7 +81,6 @@ INCUMBENT = {
 BASE_PARAMS = {
     "metric": "ndcg",
     "verbosity": -1,
-    "seed": 2026,
 }
 
 
@@ -103,8 +102,9 @@ def sample_trial(rng: np.random.Generator, index: int) -> dict:
     }
 
 
-def to_lgb_params(trial: dict) -> dict:
+def to_lgb_params(trial: dict, seed: int) -> dict:
     params = dict(BASE_PARAMS)
+    params["seed"] = seed
     params.update(
         {
             "objective": trial["objective"],
@@ -297,6 +297,9 @@ def main() -> None:
         honest = float(sum(oof_recalls)) / n_full  # skipped = 0 cho cả 2 phía
         return honest, lost, rescued, oof_recalls, orders, models
 
+    # Seed duy nhất từ config (fix 14/09 — không default câm ở 3 nơi).
+    lgb_seed = require_seed(config)
+
     # ---- Search ----
     trial_rng = np.random.default_rng(2026)
     table: list[dict] = []
@@ -309,7 +312,7 @@ def main() -> None:
     for t in range(args.trials):
         trial = sample_trial(trial_rng, t)
         honest, lost, rescued, _, orders, models = eval_trial(
-            to_lgb_params(trial), trial["num_boost_round"], keep_models=True)
+            to_lgb_params(trial, lgb_seed), trial["num_boost_round"], keep_models=True)
         row = {"t": t, "objective": trial["objective"],
                "rounds": trial["num_boost_round"],
                "lr": round(trial["learning_rate"], 4),
@@ -349,7 +352,7 @@ def main() -> None:
         save_path.parent.mkdir(parents=True, exist_ok=True)
         full_dataset = lgb.Dataset(flat_x, label=flat_y, group=group_sizes,
                                    feature_name=feat_names)
-        final_ranker = lgb.train(to_lgb_params(best["trial"]), full_dataset,
+        final_ranker = lgb.train(to_lgb_params(best["trial"], lgb_seed), full_dataset,
                                  num_boost_round=best["trial"]["num_boost_round"],
                                  callbacks=[lgb.log_evaluation(0)])
         final_ranker.save_model(str(save_path))
@@ -360,43 +363,45 @@ def main() -> None:
             shutil.move(str(tmp_dir / f"fold{i}.txt"), str(folds_dir / f"fold{i}.txt"))
         params_path.parent.mkdir(parents=True, exist_ok=True)
         params_path.write_text(json.dumps(best["trial"], indent=1), encoding="utf-8")
-        # OOF orders cùng schema train_ltr (downstream tương thích)
-        buckets = {"outside_candidates": 0, "rank_6_20": 0, "rank_21_40": 0}
-        oof_records: dict[str, dict] = {}
-        for qid, info in best["orders"].items():
-            question = next(q for q in group_questions if q.question_id == qid)
-            relevant = set(question.positive_document_ids)
-            docs = [r["document_id"] for r in rankings[qid]]
-            gold_oof = [p + 1 for p, d in enumerate(info["order"]) if d in relevant]
-            gold_dump = [p + 1 for p, d in enumerate(docs) if d in relevant]
-            max_gold = max(gold_oof) if gold_oof else 0
-            bucket = ("rank_6_20" if max_gold <= 20 else "rank_21_40") if max_gold > 5 else None
-            if bucket:
-                buckets[bucket] += 1
-            oof_records[qid] = {"oof_order_top20": info["order"][:20],
-                                "gold_oof_ranks": gold_oof,
-                                "gold_dump_ranks": gold_dump, "bucket": bucket}
-        buckets["outside_candidates"] = len(outside_questions)
-        for qid in outside_questions:
-            if qid not in oof_records:
-                oof_records[qid] = {"oof_order_top20": [], "gold_oof_ranks": [],
-                                    "gold_dump_ranks": [], "bucket": "outside_candidates"}
-        (ROOT / args.oof_out).write_text(json.dumps({
-            "oof_recall_at_5": round(float(np.mean([v for v in
-                [info["rec"] for info in best["orders"].values()]])), 4),
-            "baseline_recall_at_5": round(float(np.mean(
-                [info["base"] for info in best["orders"].values()])), 4),
-            "oof_recall_at_5_honest": round(best["honest"], 4),
-            "baseline_recall_at_5_honest": round(
-                float(sum(info["base"] for info in best["orders"].values())) / len(questions), 4),
-            "n_eval_questions": len(group_questions),
-            "n_skipped_questions": len(questions) - len(group_questions),
-            "miss_buckets": buckets, "questions": oof_records,
-        }, ensure_ascii=False, indent=1), encoding="utf-8")
-        logger.info("Đã adopt — booster %s + %d fold models + oof orders",
-                    save_path.name, args.folds)
+        logger.info("Đã adopt — booster %s + %d fold models", save_path.name, args.folds)
     else:
-        logger.info("Không adopt — booster/oof cũ giữ nguyên")
+        logger.info("Không adopt — booster/folds cũ giữ nguyên")
+    # OOF orders của best trial LUÔN ghi (kể cả fail gate) — cùng schema
+    # train_ltr để downstream tương thích, và để dataset không bao giờ khuyết
+    # oof (bài học 14/09: file chỉ tồn tại khi step ghi lại sẽ bị push làm rơi).
+    buckets = {"outside_candidates": 0, "rank_6_20": 0, "rank_21_40": 0}
+    oof_records: dict[str, dict] = {}
+    for qid, info in best["orders"].items():
+        question = next(q for q in group_questions if q.question_id == qid)
+        relevant = set(question.positive_document_ids)
+        docs = [r["document_id"] for r in rankings[qid]]
+        gold_oof = [p + 1 for p, d in enumerate(info["order"]) if d in relevant]
+        gold_dump = [p + 1 for p, d in enumerate(docs) if d in relevant]
+        max_gold = max(gold_oof) if gold_oof else 0
+        bucket = ("rank_6_20" if max_gold <= 20 else "rank_21_40") if max_gold > 5 else None
+        if bucket:
+            buckets[bucket] += 1
+        oof_records[qid] = {"oof_order_top20": info["order"][:20],
+                            "gold_oof_ranks": gold_oof,
+                            "gold_dump_ranks": gold_dump, "bucket": bucket}
+    buckets["outside_candidates"] = len(outside_questions)
+    for qid in outside_questions:
+        if qid not in oof_records:
+            oof_records[qid] = {"oof_order_top20": [], "gold_oof_ranks": [],
+                                "gold_dump_ranks": [], "bucket": "outside_candidates"}
+    (ROOT / args.oof_out).write_text(json.dumps({
+        "oof_recall_at_5": round(float(np.mean(
+            [info["rec"] for info in best["orders"].values()])), 4),
+        "baseline_recall_at_5": round(float(np.mean(
+            [info["base"] for info in best["orders"].values()])), 4),
+        "oof_recall_at_5_honest": round(best["honest"], 4),
+        "baseline_recall_at_5_honest": round(
+            float(sum(info["base"] for info in best["orders"].values())) / len(questions), 4),
+        "n_eval_questions": len(group_questions),
+        "n_skipped_questions": len(questions) - len(group_questions),
+        "miss_buckets": buckets, "questions": oof_records,
+    }, ensure_ascii=False, indent=1), encoding="utf-8")
+    logger.info("Đã ghi oof orders (best trial, adopted=%s)", adopted)
     shutil.rmtree(tmp_dir, ignore_errors=True)
 
     report_path.write_text(json.dumps({

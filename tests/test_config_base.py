@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from legal.utils.config import load_config
+from legal.utils.config import load_config, require_seed
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -91,3 +91,18 @@ def test_qa_configs_preserved() -> None:
     extractive = load_config(ROOT / "configs/qa_extractive.yaml")
     assert extractive["generation"]["type"] == "extractive"
     assert extractive["retrieval"]["dense"]["enabled"] is False
+
+
+def test_require_seed_fails_loud(tmp_path: Path) -> None:
+    """Fix 14/09: seed là load-bearing — thiếu/sai type phải raise, không
+    default câm 2026 (từng che mất config thiếu seed)."""
+    assert require_seed(load_config(ROOT / "configs/production.yaml")) == 2026
+    (tmp_path / "noseed.yaml").write_text("retrieval: {}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="seed"):
+        require_seed(load_config(tmp_path / "noseed.yaml"))
+    with pytest.raises(ValueError, match="seed"):
+        require_seed({})
+    with pytest.raises(ValueError, match="seed"):
+        require_seed({"seed": "2026"})
+    with pytest.raises(ValueError, match="seed"):
+        require_seed({"seed": True})

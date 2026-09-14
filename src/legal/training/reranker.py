@@ -12,6 +12,7 @@ import numpy as np
 from sklearn.linear_model import LogisticRegression
 
 from legal.retrieval.rerank import FEATURE_NAMES, pair_features
+from legal.utils.config import require_seed
 from legal.utils.models import Document, Question
 
 from .pairs import mine_training_pairs
@@ -81,7 +82,7 @@ def train_feature_reranker(
         C=1.0,
         class_weight="balanced",
         max_iter=2000,
-        random_state=int(config.get("seed", 2026)),
+        random_state=require_seed(config),
     )
     model.fit(features, labels)
     destination = Path(output_path)
@@ -99,6 +100,7 @@ def train_feature_reranker(
 def train_transformer_reranker(
     pairs_path: str | Path,
     output_dir: str | Path,
+    seed: int,
     base_model: str = "BAAI/bge-reranker-v2-m3",
     epochs: float = 2.0,
     max_length: int = 768,
@@ -214,7 +216,7 @@ def train_transformer_reranker(
         save_total_limit=save_total_limit,
         report_to="none",
         remove_unused_columns=True,
-        seed=2026,
+        seed=seed,
         group_by_length=group_by_length,
         length_column_name=length_column or "length",
         **save_args,

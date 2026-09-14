@@ -25,9 +25,8 @@ PSEUDO_COMMANDS = {
     "migrate-datasets",
     "train-ltr",
     "tune-ltr",
+    "check-ensemble-oof",
     "eval-candidates-dev",
-    "llm-fixer-smoke",
-    "llm-score-probe",
 }
 
 
