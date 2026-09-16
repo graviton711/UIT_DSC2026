@@ -99,6 +99,10 @@ def main() -> None:
     records: list[dict[str, Any]] = []
     mining_recall_hits = 0
     skipped_no_positive = 0
+    # benchmark mine
+    percpos_filtered = 0
+    percpos_total = 0
+    hard_ranks: list[int] = []
     started = time.perf_counter()
 
     for qi, question in enumerate(questions, start=1):
@@ -144,14 +148,17 @@ def main() -> None:
                 continue
             if doc_rank_of.get(doc_id, 999) <= neg_min_rank:
                 continue
+            percpos_total += 1
             doc_best = _best_sparse(doc_id)
             if s_pos_max > 1e-6 and doc_best > perc_pos * s_pos_max:
+                percpos_filtered += 1
                 continue
             # dedup/doc đã 1 best chunk/doc
             neg_docs.append(doc_id)
 
         # Semi-hard random (DRiLL/4Huiter): random sample, không lấy top reranker hard
         hard_docs = rng.sample(neg_docs, min(12, len(neg_docs)))
+        hard_ranks.extend([doc_rank_of[d] for d in hard_docs])
 
         pos_final_docs = [best_gold_doc]
         if cap_pos is not None:
@@ -199,6 +206,14 @@ def main() -> None:
     mining_recall_pct = 100.0 * mining_recall_hits / n_total if n_total else 0.0
     logger.info("Mining recall: %d/%d = %.1f%%", mining_recall_hits, n_total, mining_recall_pct)
     logger.info("Skipped (no positive): %d, Total pairs: %d", skipped_no_positive, len(records))
+    if percpos_total:
+        logger.info("PercPos filtered: %d/%d = %.1f%%", percpos_filtered, percpos_total, 100.0 * percpos_filtered / percpos_total)
+    if hard_ranks:
+        hard_ranks_sorted = sorted(hard_ranks)
+        median_rank = hard_ranks_sorted[len(hard_ranks_sorted) // 2]
+        logger.info("Hard doc_rank median: %d (p25=%d p75=%d)", median_rank, hard_ranks_sorted[len(hard_ranks_sorted)//4], hard_ranks_sorted[3*len(hard_ranks_sorted)//4])
+    if mining_recall_hits:
+        logger.info("Pairs/câu (trên câu có pos): %.2f", len(records) / mining_recall_hits)
 
     out_path = ROOT / args.out
     out_path.parent.mkdir(parents=True, exist_ok=True)
