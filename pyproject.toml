@@ -9,7 +9,6 @@ description = "LegalIR and LegalQA pipelines for UIT Data Science Challenge 2026
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-  "duckdb>=1.2",
   "joblib>=1.4",
   "numpy>=1.26",
   "PyYAML>=6.0",
@@ -22,7 +21,6 @@ dependencies = [
 # Exact pins — nguồn duy nhất cho VM remote (Kaggle kernel): `pip install -e ".[core]"`
 # đảm bảo core versions khớp local để phần lexical deterministic.
 core = [
-  "duckdb==1.5.5",
   "joblib==1.5.3",
   "numpy==2.5.1",
   "PyYAML==6.0.3",

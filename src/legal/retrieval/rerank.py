@@ -125,9 +125,13 @@ class TransformerReranker:
         return self._score_passages(query, passages)
 
     def _score_passages(self, query: str, passages: list[str]) -> np.ndarray:
-        scores: list[float] = []
-        for start in range(0, len(passages), self.batch_size):
-            batch_passages = passages[start : start + self.batch_size]
+        if not passages:
+            return np.zeros(0, dtype=np.float32)
+        order = sorted(range(len(passages)), key=lambda index: len(passages[index]))
+        scores = np.zeros(len(passages), dtype=np.float32)
+        for start in range(0, len(order), self.batch_size):
+            batch_indices = order[start : start + self.batch_size]
+            batch_passages = [passages[index] for index in batch_indices]
             queries = [query] * len(batch_passages)
             encoded = self.tokenizer(
                 queries,
@@ -139,8 +143,8 @@ class TransformerReranker:
             ).to(self.device)
             with self.torch.inference_mode():
                 logits = self.model(**encoded).logits.reshape(-1).float().cpu().numpy()
-            scores.extend(_sigmoid(logits).tolist())
-        return np.asarray(scores, dtype=np.float32)
+            scores[batch_indices] = _sigmoid(logits)
+        return scores
 
 
 def _resolve_path(value: str | Path, project_root: str | Path | None) -> Path:

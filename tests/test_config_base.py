@@ -51,7 +51,7 @@ def test_production_bit_identical_to_champion_chain() -> None:
     assert reranker["type"] == "transformer"
     assert reranker["model_path"] == "artifacts/models/reranker-lora"
     assert reranker["candidate_k"] == 40
-    assert reranker["batch_size"] == 16
+    assert reranker["batch_size"] == 64
     assert reranker["max_length"] == 2048
     assert reranker["retrieval_blend"] == 0.25
     assert reranker["chunk_k"] == 5

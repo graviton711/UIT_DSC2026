@@ -1,6 +1,6 @@
 # Experiment Logs
 
-Lịch sử phát triển,periments, và lessons learned. Đây là **Layer 3**
+Lịch sử phát triển, experiments, và lessons learned. Đây là **Layer 3**
 (deep dive) — không cần thiết để chạy pipeline, chỉ dùng khi cần
 hiểu bối cảnh ra quyết định.
 

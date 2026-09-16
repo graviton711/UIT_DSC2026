@@ -6,8 +6,8 @@
 | `smoke.yaml` | **Smoke end-to-end** trên fixture nhỏ (104 docs/60 train/20 test) — cùng chain, ~5-15' | `scripts/smoke_reproduce.py` |
 | `qa.yaml` | Task 2 competitive (generator LoRA) — **STALE**, QA on hold | QA steps |
 | `qa_extractive.yaml` | Task 2 baseline extractive — tham chiếu | `inspect`, mining QA |
-| `legacy_sparse.yaml` | **[Biên bản phép thử]** sparse-only 0.8153 — không thuộc chain hiện tại, không còn kaggle step nào dùng | `tests/test_config_base.py`, `scripts/eval_candidates_dev.py`, `scripts/archive/llm_fixer_smoke.py` |
-| `legacy_hybrid.yaml` | **[Biên bản phép thử]** hybrid+rerank micro 0.9277 — không còn kaggle step nào dùng (audit-ir-dev-ltr đã chuyển sang production.yaml) | `tests/test_config_base.py`, `scripts/eval_candidates_dev.py` |
+| `legacy_sparse.yaml` | **[Biên bản phép thử]** sparse-only 0.8153 — không thuộc chain hiện tại, không còn kaggle step nào dùng | `tests/test_config_base.py`, `scripts/archive/eval_candidates_dev.py`, `scripts/archive/llm_fixer_smoke.py` |
+| `legacy_hybrid.yaml` | **[Biên bản phép thử]** hybrid+rerank micro 0.9277 — không còn kaggle step nào dùng (audit-ir-dev-ltr đã chuyển sang production.yaml) | `tests/test_config_base.py`, `scripts/archive/eval_candidates_dev.py` |
 
 Không có kế thừa giữa file (`base:` đã bỏ 05/09) — mỗi file tự chứa, một lệnh
 = một file. Giá trị trùng giữa các file là **cố ý**: giống nhau vì cùng protocol

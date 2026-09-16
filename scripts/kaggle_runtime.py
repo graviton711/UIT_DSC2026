@@ -243,9 +243,16 @@ def setup_layout() -> None:
         source = find_input("legalir-out-rankings")
         if source is not None:
             extract_dataset_dir(source, PROJECT_DIR / "artifacts")
-            LOGGER.info("Copy out-rankings → artifacts/ (rankings_dev_full.json + booster LTR)")
+            LOGGER.info("Copy out-rankings → artifacts/ (rankings_dev_full.json)")
         else:
             LOGGER.warning("Không mount được legalir-out-rankings — thiếu rankings dump")
+    if "out-ltr" in MOUNTS:
+        source = find_input("legalir-out-ltr")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-ltr → artifacts/ (booster + oof + tune)")
+        else:
+            LOGGER.warning("Không mount được legalir-out-ltr — thiếu booster LTR")
     if "out-reranker" in MOUNTS:
         source = find_input("legalir-out-reranker")
         if source is not None:
@@ -306,6 +313,7 @@ def run_job() -> int:
     is_retrieve_candidates = bool(ARGS) and ARGS[0] == "retrieve-candidates"
     is_score_zeroshot = bool(ARGS) and ARGS[0] == "score-zeroshot"
     is_mine_pairs = bool(ARGS) and ARGS[0] == "mine-pairs"
+    is_eval_rerank = bool(ARGS) and ARGS[0] == "eval-rerank"
     is_training = bool(ARGS) and ARGS[0] == "train-transformer"
     if is_migrate:
         # Migration datasets giữa accounts — script độc lập đọc env
@@ -343,6 +351,14 @@ def run_job() -> int:
             str(PROJECT_DIR / "scripts" / "score_zeroshot.py"),
             *ARGS[1:],
         ]
+    elif is_eval_rerank:
+        # Chấm lại reranker production trên candidate window có sẵn — GPU script
+        # độc lập, KHÔNG retrieve lại (đọc candidates_top40.jsonl).
+        command = [
+            sys.executable,
+            str(PROJECT_DIR / "scripts" / "eval_candidates.py"),
+            *ARGS[1:],
+        ]
     elif is_mine_pairs:
         # Mine pairs từ candidates + scores — CPU script độc lập.
         command = [
@@ -371,10 +387,9 @@ _MOUNT_SKIP: dict[str, tuple[str, ...]] = {
     "out-candidates": ("candidates_top40.jsonl",),
     # out-scores không có consumer trong chain (diagnostic chạy tay) nên không
     # skip — step nào mount nó trong tương lai thì thêm lại.
-    # out-rankings KHÔNG skip (fix 14/09): dump + oof + booster chỉ ~6MB mà là
-    # content thiết yếu — skip khiến step nào mount nó (train-ltr/tune) push
-    # version mới LÀM RƠI dump/oof (version replace, không merge). Mọi step
-    # mount out-rankings đều pass-through full content + products của mình.
+    # out-rankings/out-ltr KHÔNG skip (tách 16/09): dump là input thật của
+    # train-ltr, booster/oof là input thật của tune/predict — skip sẽ làm rơi
+    # input. Chỉ mount mà không đọc (dead mount kiểu eval cũ) mới là rác.
     "out-reranker": ("models/reranker-lora",),
     "out-qa-generator": ("models/qa-lora",),
 }
@@ -467,6 +482,7 @@ def push_dataset(name: str) -> None:
         "out-lexical": "legalir-out-lexical",
         "out-pairs-v3": "legalir-out-pairs-v3",
         "out-rankings": "legalir-out-rankings",
+        "out-ltr": "legalir-out-ltr",
         "out-reranker": "legalir-out-reranker",
         "out-qa-generator": "legalir-out-qa-generator",
         "out-candidates": "legalir-out-candidates",
@@ -488,15 +504,18 @@ def push_dataset(name: str) -> None:
         sources = [s for s in sources if s.is_dir()]
         title = "LegalIR out-index (dense)"
     elif name == "out-rankings":
-        # rankings_dev_full.json (dump champion) + booster LTR — push những
-        # file nào đang tồn tại. Gate-1 eval push dump (booster chưa có);
-        # train-ltr push booster fullv3 (production.yaml ltr.save_model).
-        # train-ltr-tune push thêm tune report/params + fold models ensemble.
-        # Backup booster/dump cũ chỉ sống trong version history Kaggle.
+        # rankings_dev_full.json (dump champion) — producer duy nhất là dump.
+        # Tách 16/09: booster/oof/tune sang out-ltr, dump không self-mount nữa.
+        sources = [OUTPUT_DIR / "artifacts" / "rankings_dev_full.json"]
+        sources = [s for s in sources if s.is_file()]
+        title = "LegalIR out-rankings"
+    elif name == "out-ltr":
+        # Booster + oof + tune — producer train-ltr (booster/oof) và
+        # train-ltr-tune (tune report/params + fold ensemble, pass-through
+        # booster cũ). Push những file nào đang tồn tại.
         sources = [
             OUTPUT_DIR / "artifacts" / f
             for f in (
-                "rankings_dev_full.json",
                 "ltr_rerank_cross_fullv3.txt",
                 "ltr_oof_orders.json",
                 "ltr_tune_report.json",
@@ -505,7 +524,7 @@ def push_dataset(name: str) -> None:
             )
         ]
         sources = [s for s in sources if s.is_file() or s.is_dir()]
-        title = "LegalIR out-rankings"
+        title = "LegalIR out-ltr (LTR booster)"
     elif name == "out-pairs-v3":
         sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v3.jsonl"]
         sources = [s for s in sources if s.is_file()]

@@ -29,6 +29,7 @@ PSEUDO_COMMANDS = {
     "retrieve-candidates",
     "score-zeroshot",
     "mine-pairs",
+    "eval-rerank",
 }
 
 

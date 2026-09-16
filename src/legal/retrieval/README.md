@@ -5,7 +5,7 @@ Retrieve + rerank — engine rank chung cho cả hai task.
 | File | Trách nhiệm |
 |---|---|
 | `ranking.py` | `HybridRanker` — blend lexical + dense + reference + metadata; reranker qua DI; offset bảo toàn thứ tự candidate; `chunk_k>0` → chọn top-k chunk bằng sparse (`best_chunk_texts`) rồi max-pool điểm chunk về doc |
-| `rerank.py` | `pair_features` (11 đặc trưng) + `FEATURE_NAMES`, `TransformerReranker` (LoRA classifier), `build_reranker`; `score_chunks(query, passages)` cho luồng chunk-level |
+| `rerank.py` | `pair_features` (11 đặc trưng) + `FEATURE_NAMES`, `TransformerReranker` (LoRA classifier), `build_reranker`; `score_chunks(query, passages)` cho luồng chunk-level; batch gom passage theo độ dài để giảm padding |
 | `pipeline.py` | `RetrievalPipeline` — facade IR: HybridRanker + cache_dir/reranker từ config |
 | `evaluation.py` | `evaluate_rankings` — Recall/Precision top_k 1-5 (metric IR); `evaluate_candidate_recall` — Recall@K diagnostic candidate (K tùy biến qua `--cutoffs`, mặc định 5..250); `rankings_to_submission`, `create_submission_files`, `validate_submission` (3-5 doc/câu, nguồn duy nhất) |
 | `submission.py` | Shim tương thích — re-export từ `evaluation.py` (không duplicate logic) |

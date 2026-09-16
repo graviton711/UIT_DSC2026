@@ -16,9 +16,11 @@ chấm từng chunk rồi MaxP về doc. Đúng phân phối serve để mine bi
     reranker.chunk_k       — số chunk/doc (mặc định 5, = chunk_k serve)
 
 Output:
-    artifacts/candidates_top40.jsonl — per question: doc-window candidates
-      (40 doc × chunk_k chunk) với chunk_index, chunk_text, sparse_score,
-      document_id, doc_rank, chunk_rank_in_doc
+    artifacts/candidates_top40.jsonl — per question:
+      - docs: doc-window scores doc-level (combined/lexical/dense/reference/
+        metadata) — đủ để tầng sau (eval/LTR) xếp lại mà không fit lại pipeline
+      - candidates: 40 doc × chunk_k chunk với chunk_index, chunk_text,
+        sparse_score, document_id, doc_rank, chunk_rank_in_doc
     + Recall@K doc-window logged (đúng candidate set, không phải pool toàn corpus)
 """
 
@@ -105,6 +107,21 @@ def main() -> None:
         ordered_docs = [by_id[row.document_id] for row in window_docs]
         groups = lexical.best_chunk_indices(question.text, ordered_docs, k=chunk_k, scores=chunk_scores)
 
+        # Doc-level scores cho tầng sau (eval/dump/LTR): cùng RankedDocument mà
+        # pipeline.predict xuất ra, nên downstream không cần fit lại pipeline.
+        docs = [
+            {
+                "document_id": row.document_id,
+                "doc_rank": position,
+                "combined": float(row.score),
+                "lexical_score": float(row.lexical_score),
+                "dense_score": float(row.dense_score),
+                "reference_score": float(row.reference_score),
+                "metadata_score": float(row.metadata_score),
+            }
+            for position, row in enumerate(window_docs, start=1)
+        ]
+
         candidates: list[dict] = []
         doc_rank = 0
         for row, indices in zip(window_docs, groups):
@@ -125,6 +142,7 @@ def main() -> None:
         records.append({
             "question_id": question.question_id,
             "query": question.text,
+            "docs": docs,
             "candidates": candidates,
         })
 

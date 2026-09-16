@@ -309,6 +309,8 @@ def command_ir_train_transformer(args) -> None:
             neg_random_per_question=resolve(
                 args.neg_random_per_question, "training.neg_random_per_question", None
             ),
+            learning_rate=resolve(args.learning_rate, "training.learning_rate", 2e-4),
+            eval_fraction=resolve(args.eval_fraction, "training.eval_fraction", 0.05),
         )
 
 
@@ -981,6 +983,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--neg-random-per-question",
         type=int,
         help="Giữ tối đa N random negative đầu tiên mỗi câu (retrieval_score == 0; coverage 100%%)",
+    )
+    transformer.add_argument(
+        "--learning-rate",
+        type=float,
+        help="Learning rate cho LoRA (mặc định 2e-4 — trước hardcode trong code)",
+    )
+    transformer.add_argument(
+        "--eval-fraction",
+        type=float,
+        help="Tỉ lệ câu tách làm eval held-out trong lúc train (mặc định 0.05; 0 = tắt)",
     )
     transformer.set_defaults(func=command_ir_train_transformer, task="ir")
 

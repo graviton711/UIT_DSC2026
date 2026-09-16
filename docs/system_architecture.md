@@ -12,7 +12,7 @@ cách **đóng submission**:
 ```text
 selected contexts
   → chunking + metadata
-  → indexing (sparse + dense + db)
+  → indexing (sparse + dense)
   → retrieve + rerank
   → top-5 document id kèm chunk với mỗi doc
   → LLM answer (chỉ QA)
@@ -31,7 +31,7 @@ src/legal/
   retrieval/    Retrieve + rerank, IR metrics, IR submission
   generation/   LLM answer, QA metrics, QA submission
   prompts/      Prompt dạng YAML (RAG answer, instruction, rewrite query)
-  training/     Train feature/transformer reranker, SFT generator
+  training/     Train transformer reranker, SFT generator
   utils/        Config, logging, graceful exit, models, data, io, text — dùng chung
 ```
 
@@ -103,7 +103,7 @@ legal.utils  <-  legal.chunking  <-  legal.indexing  <-  legal.retrieval
 | `metadata.py` | `parse_link_metadata` (doc_type/doc_number/year/category/title từ link bằng regex), `metadata_match_score` (bỏ dấu 2 phía), `strip_diacritics`, `normalize_title` |
 | `passage.py` | `best_passage` — chọn passage tốt nhất cho query (dùng bởi reranker + evidence); `max_content_chars` cap nội dung doc trước khi split (doc khổng lồ >1MB) |
 
-### `legal.indexing` — sparse + dense + db
+### `legal.indexing` — sparse + dense
 
 | File | Trách nhiệm |
 |---|---|
@@ -118,7 +118,7 @@ Chung fingerprint từ `chunking.load_chunks` → artifact build trên Kaggle co
 |---|---|
 | `ranking.py` | `HybridRanker` — blend lexical+dense+reference+metadata, offset bảo toàn thứ tự candidate; nhận reranker qua DI; `_ltr_rescore` reorder head qua `LTRRescorer` |
 | `ltr.py` | `LTRRescorer` — booster LightGBM xếp lại head-40 candidates theo 23 features (6 scores + 11 `pair_features` + 6 cross-candidate hierarchy từ title), model flat qua `reranker.ltr_model`: `artifacts/ltr_rerank_cross_fullv3.txt` (theo `production.yaml: ltr.save_model`; OOF champion cũ 0.9518) |
-| `rerank.py` | `pair_features` (11 đặc trưng) + `FEATURE_NAMES`, `FeatureReranker`, `TransformerReranker` (LoRA fine-tuned — production), `build_reranker` |
+| `rerank.py` | `pair_features` (11 đặc trưng) + `FEATURE_NAMES`, `TransformerReranker` (LoRA fine-tuned — production), `build_reranker` |
 | `evaluation.py` | `evaluate_rankings` — Recall/Precision top_k 1-5 (metric chính thức IR); `rankings_to_submission`, `create_submission_files`, `validate_submission` (nguồn duy nhất — `submission.py` chỉ là shim re-export) |
 | `submission.py` | `rankings_to_submission`, `create_submission_files`, `validate_submission` (3-5 doc/câu) |
 

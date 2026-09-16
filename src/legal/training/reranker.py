@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import random
 import time
 from pathlib import Path
 from typing import Any
@@ -65,6 +66,8 @@ def train_transformer_reranker(
     neg_hard_per_question: int | None = None,
     neg_random_per_question: int | None = None,
     group_by_length: bool = False,
+    learning_rate: float = 2e-4,
+    eval_fraction: float = 0.05,
 ) -> None:
     try:
         import torch
@@ -94,7 +97,23 @@ def train_transformer_reranker(
         rows = rows[:max_train_samples]
         if not rows:
             raise ValueError("max_train_samples phải lớn hơn 0")
-    logger.info("Nạp %d reranker training pairs", len(rows))
+
+    eval_rows: list[dict[str, Any]] = []
+    if eval_fraction and eval_fraction > 0:
+        unique_qids = sorted({str(row["question_id"]) for row in rows})
+        rng = random.Random(seed)
+        rng.shuffle(unique_qids)
+        n_eval = max(1, int(len(unique_qids) * eval_fraction))
+        eval_qids = set(unique_qids[:n_eval])
+        eval_rows = [row for row in rows if str(row["question_id"]) in eval_qids]
+        rows = [row for row in rows if str(row["question_id"]) not in eval_qids]
+        if not rows or not eval_rows:
+            rows, eval_rows = rows + eval_rows, []
+    logger.info(
+        "Nạp %d reranker training pairs (%d câu eval held-out)",
+        len(rows),
+        len({row["question_id"] for row in eval_rows}),
+    )
     tokenizer = AutoTokenizer.from_pretrained(base_model, trust_remote_code=True)
     model = AutoModelForSequenceClassification.from_pretrained(
         base_model, num_labels=1, trust_remote_code=True
@@ -125,6 +144,12 @@ def train_transformer_reranker(
 
     tokenization_started = time.perf_counter()
     tokenized = dataset.map(tokenize_batch, batched=True, remove_columns=dataset.column_names)
+    eval_tokenized = None
+    if eval_rows:
+        eval_dataset = Dataset.from_list(eval_rows)
+        eval_tokenized = eval_dataset.map(
+            tokenize_batch, batched=True, remove_columns=eval_dataset.column_names
+        )
     logger.info("Tokenize %d pairs sau %.1fs", len(tokenized), time.perf_counter() - tokenization_started)
 
     # group_by_length: ghép batch theo độ dài token hóa (LengthGroupedSampler) —
@@ -149,13 +174,23 @@ def train_transformer_reranker(
         save_args = {"save_strategy": "steps", "save_steps": int(save_steps)}
     else:
         save_args = {"save_strategy": "epoch"}
+    eval_args: dict[str, Any] = {}
+    if eval_tokenized is not None:
+        eval_args = {
+            "eval_strategy": save_args["save_strategy"],
+            "load_best_model_at_end": True,
+            "metric_for_best_model": "eval_loss",
+            "greater_is_better": False,
+        }
+        if "save_steps" in save_args:
+            eval_args["eval_steps"] = save_args["save_steps"]
     arguments = TrainingArguments(
         output_dir=str(output_dir),
         num_train_epochs=epochs,
         per_device_train_batch_size=batch_size,
         gradient_accumulation_steps=gradient_accumulation_steps,
         max_steps=max_steps,
-        learning_rate=2e-4,
+        learning_rate=learning_rate,
         warmup_ratio=0.1,
         weight_decay=0.01,
         lr_scheduler_type="cosine",
@@ -169,6 +204,7 @@ def train_transformer_reranker(
         group_by_length=group_by_length,
         length_column_name=length_column or "length",
         **save_args,
+        **eval_args,
     )
     positives = sum(int(row["label"]) for row in rows)
     negatives = len(rows) - positives
@@ -193,6 +229,7 @@ def train_transformer_reranker(
         model=model,
         args=arguments,
         train_dataset=tokenized,
+        eval_dataset=eval_tokenized,
         data_collator=DataCollatorWithPadding(tokenizer, pad_to_multiple_of=8),
         # processing_class để LengthGroupedSampler biết model_input_name khi cột
         # length đã bị remove_unused_columns strip trước khi tạo sampler.

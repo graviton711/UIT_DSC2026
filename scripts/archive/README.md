@@ -9,6 +9,7 @@
   (kết luận đã ghi `docs/benchmark.md` §1b; kill 16/09).
 
 Kết luận đầy đủ: `docs/benchmark.md` ("Đã loại") + `docs/experiments/llm-experiment.md`
-+ `docs/experiments/timeline.md`. Code chạy được độc lập (`ROOT = parents[2]`
-cho file cũ trong `scripts/`, `parents[1]` cho file chuyển từ `src/`) nhưng không
-còn wired vào pipeline (STEPS/runtime/tests đã gỡ).
++ `docs/experiments/timeline.md`. Không còn wired vào pipeline (STEPS/runtime/tests
+đã gỡ). `llm_*.py` + `eval_candidates_dev.py` là script có `__main__`, chạy tay
+được (`ROOT = parents[2]`); `bench_dense.py` chỉ là library (hàm `run_bench_dense`)
+— muốn chạy lại phải viết runner hoặc lấy từ git history.

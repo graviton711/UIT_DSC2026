@@ -8,6 +8,7 @@ Prompt dùng YAML — sửa prompt không cần sửa code.
 | `instruction.yaml` | Prompt SFT: câu hỏi đơn + câu trả lời |
 | `rewrite_query.yaml` | Prompt rewrite query (nâng retrieval) |
 | `llm_fixer.yaml` | Prompt LLM fixer (sibling resolver sau-LTR) |
+| `llm_score_pointwise.yaml` | Prompt pointwise score probe — LLM chấm điểm [0,1] từng (query, doc) độc lập, JSON `"score"` |
 
 API: `load_prompt(name)` + template string từ YAML (key `template`, cached);
 `render_prompt(name, **kwargs)` thay placeholder `{{key}}` — giá trị callable

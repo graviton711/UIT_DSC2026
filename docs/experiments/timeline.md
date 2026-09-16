@@ -6,7 +6,9 @@ Trình tự experiments từ 08/08 đến 02/09. Mỗi entry: date → thử gì
 > **Lưu ý đọc:** tên step trong entry lịch sử (`mine-pairs-v3-hybrid`,
 > `train-reranker-micro*`, `dump-rankings-dev`, `out-reranker-micro`...) là
 > tên tại thời điểm chạy. Phần lớn đã bị gỡ khỏi `scripts/kaggle_cli.py` ngày
-> 16/09 khi dọn chain (chỉ còn 17 step: 8 chain + 3 qa + 6 diagnostic). Muốn
+> 16/09 khi dọn chain. Step `eval-...-chunkk5-full` → `dump`,
+> `predict-...-cross-full` → `predict` (16/09, rút gọn tên). Chain hiện tại:
+> 8 chain + 3 qa + 6 diagnostic (`eval` mới). Muốn
 > chạy lại phép thử cũ, lấy code từ git history trước commit dọn chain.
 
 ## 08/08 — 17/08: Foundation
@@ -75,6 +77,7 @@ Trình tự experiments từ 08/08 đến 02/09. Mỗi entry: date → thử gì
 | 14/09 | Dọn workflow: micro-dense slug riêng + comment dump-legacy + titles reranker riêng | — | — | train-reranker-micro-dense không còn đè slug micro chung; dump-rankings-dev comment đúng push=None; 5 slugs reranker title riêng (≤50 chars). *(Các step/branch này đã gỡ 16/09 — xem ghi chú đầu file.)* |
 | 14/09 | Clean sweep: seed bắt buộc + RRF chung + archive LLM + xóa dense/VN/legacy + guard test | — | — | require_seed (rút default câm, --seed explicit ở micro), rrf_fuse chung + parity test, archive/ 2 scripts LLM + gỡ wiring + xóa test probe, xóa nhánh dense-positive/VN steps/bench-mine legacy + plumbing, titles local mirror, test_no_orphans vĩnh viễn. Net -196 dòng, pytest 123 xanh |
 | 13/09 | NHIỄM ARTIFACTS: `out-reranker` + `out-rankings` latest = bản 2-epoch | — | — | Code đã revert 1.0 nhưng weights còn 2-epoch. Chưa xử lý (việc trước mắt không đụng 2 datasets này). Restore khi tới v7: retrain 1 epoch 1 lần (~2.1h GPU). *(Ghi chú 16/09: `out-reranker`/`out-rankings` vẫn sống; các dataset micro đã retired.)* |
+| 16/09 | Tách out-rankings → out-rankings (dump độc quyền) + out-ltr (booster/oof/tune) | — | — | Gỡ self-mount dump + ngoại lệ _BOOTSTRAP_STEPS; train-ltr đọc dump (dep thật), tune pass-through booster cũ trong out-ltr; predict mount cả hai |
 
 ## Lessons xuyên suốt
 

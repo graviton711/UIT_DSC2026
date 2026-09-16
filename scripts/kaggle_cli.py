@@ -17,7 +17,7 @@ cmd: run <step> [--push-only] | run-chain [--from X --to Y] | push-dataset <name
 Step chia 3 nhóm theo `STEP_GROUPS` (chỉ chain chạy qua `run-chain`; qa/diagnostic
 chạy tay `run <step>`). Chain chính thức (data → submission, T4×2):
 index-lexical → index-dense → retrieve-candidates → mine-pairs-v3 → train-reranker →
-eval-...-full (gate 1 + dump) → train-ltr → predict-ir-chunk-sparse-ltr-cross-full.
+dump (gate 1) → train-ltr → predict.
 Chi tiết: docs/kaggle_workflow.md.
 """
 
@@ -106,7 +106,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-pairs-v3"],
         "out-reranker",
     ),
-    "eval-ir-reranker-dev-maxp-hybrid-chunkk5-full": (
+    "dump": (
         # Gate 1 + dump champion trong cùng kernel (config production = adapter
         # full-v3): eval dev 500 pre-LTR + dump 6 scores×40 candidates với TÊN
         # CHUẨN rankings_dev_full.json — dump luôn sinh bởi adapter full-v3,
@@ -122,32 +122,34 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         3,
         True,
         # out-lexical: cache TF-IDF — skip fit ~10-12'/shard.
-        # out-rankings: mount để push pass-through full content (fix 14/09 —
-        # không mount thì push version mới LÀM RƠI booster/oof của train-ltr).
-        ["data", "out-index", "out-reranker", "out-lexical", "out-rankings"],
+        # out-rankings KHÔNG mount (tách 16/09: dump là producer duy nhất,
+        # booster/oof sống ở out-ltr — không còn pass-through, không bootstrap).
+        ["data", "out-index", "out-reranker", "out-lexical"],
         "out-rankings",
     ),
     "train-ltr": (
         # LTR combiner - LightGBM OOF 5-fold trên rankings dump (CPU kernel,
-        # không tốn quota GPU). Push out-rankings (bao gồm booster mới)
-        # để predict-ir-chunk-sparse-ltr-cross-full mount.
+        # không tốn quota GPU). Push out-ltr (booster + oof mới) để predict
+        # mount. Đọc out-rankings là dep thật — thiếu dump thì chặn.
         "ir",
         "train-ltr --config configs/production.yaml",
         3,
         False,
         ["data", "out-rankings"],
-        "out-rankings",
+        "out-ltr",
     ),
-    "predict-ir-chunk-sparse-ltr-cross-full": (
+    "predict": (
         # Submission full-v3-sạch: adapter reranker-lora (1 epoch, dev pre-LTR
         # 0.9177 vs 0.9067) + booster LTR trên dump mới (OOF 0.9518 vs 0.9477).
-        # Gate 2 PASS 02/09. out-rankings mới phải chứa ltr_rerank_cross_fullv3.txt.
+        # Gate 2 PASS 02/09. out-ltr phải chứa ltr_rerank_cross_fullv3.txt.
         # Config production.yaml (reranker + ltr_model) — dùng chung local.
+        # KHÔNG mount out-rankings (tách 16/09): predict chỉ đọc booster từ
+        # out-ltr, không đọc dump — mount thừa là dep giả (pattern rác eval cũ).
         "ir",
         "predict --config configs/production.yaml --parallel 2",
         8,
         True,
-        ["data", "out-index", "out-lexical", "out-reranker", "out-rankings"],
+        ["data", "out-index", "out-lexical", "out-reranker", "out-ltr"],
         None,
     ),
     "prepare-sft": (
@@ -182,6 +184,17 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-qa-generator"],
         None,
     ),
+    "eval": (
+        # Chấm lại reranker production trên candidate window có sẵn (KHÔNG
+        # retrieve lại) + quét retrieval_blend. Diagnostic, không push dataset.
+        # --parallel 2: shard questions[i::2], mỗi shard 1 GPU (như dump).
+        "ir",
+        "eval-rerank --config configs/production.yaml --sweep-blend --parallel 2",
+        4,
+        True,
+        ["data", "out-candidates", "out-reranker"],
+        None,
+    ),
     "score-zeroshot": (
         # Zero-shot bge-reranker-v2-m3 score on candidates — GPU T4.
         # Dùng DataParallel khi 2×T4 (tăng ~1.7× throughput với 200/câu).
@@ -207,7 +220,9 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ),
         3,
         True,
-        ["data", "out-index", "out-lexical", "out-reranker", "out-rankings"],
+        # KHÔNG mount out-rankings: audit chạy pipeline production (adapter +
+        # booster), không đọc dump — mount thừa là dep giả.
+        ["data", "out-index", "out-lexical", "out-reranker", "out-ltr"],
         None,
     ),
     "train-ltr-tune": (
@@ -219,8 +234,10 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         "tune-ltr --config configs/production.yaml --trials 60",
         3,
         False,
-        ["data", "out-rankings"],
-        "out-rankings",
+        # out-ltr mount để pass-through booster/oof cũ (push replace-all;
+        # fail gate vẫn giữ booster cũ + ghi tune report).
+        ["data", "out-rankings", "out-ltr"],
+        "out-ltr",
     ),
     "check-ensemble-oof": (
         # Kiểm chứng ensemble (CPU, push None — chỉ đọc): repeated-CV seeds
@@ -230,7 +247,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         "check-ensemble-oof --config configs/production.yaml",
         3,
         False,
-        ["data", "out-rankings"],
+        ["data", "out-rankings", "out-ltr"],
         None,
     ),
     "migrate-datasets": (
@@ -252,12 +269,13 @@ STEP_GROUPS: dict[str, str] = {
     "retrieve-candidates": "chain",
     "mine-pairs-v3": "chain",
     "train-reranker": "chain",
-    "eval-ir-reranker-dev-maxp-hybrid-chunkk5-full": "chain",
+    "dump": "chain",
     "train-ltr": "chain",
-    "predict-ir-chunk-sparse-ltr-cross-full": "chain",
+    "predict": "chain",
     "prepare-sft": "qa",
     "train-generator": "qa",
     "predict-qa": "qa",
+    "eval": "diagnostic",
     "score-zeroshot": "diagnostic",
     
     "audit-ir-dev-ltr": "diagnostic",
@@ -303,11 +321,18 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
         "legalir-out-scores",
         [ROOT / "artifacts" / "reranker_scores.jsonl"],
     ),
+    # Tách 16/09: dump độc quyền (không self-mount, không bootstrap).
     "out-rankings": (
         "legalir-out-rankings",
+        [ROOT / "artifacts" / "rankings_dev_full.json"],
+    ),
+    # Booster/oof/tune — producer train-ltr + train-ltr-tune (tune pass-through
+    # booster cũ; mirror kaggle_runtime.push_dataset).
+    "out-ltr": (
+        "legalir-out-ltr",
         [
-            ROOT / "artifacts" / "rankings_dev_full.json",
             ROOT / "artifacts" / "ltr_rerank_cross_fullv3.txt",
+            ROOT / "artifacts" / "ltr_oof_orders.json",
             ROOT / "artifacts" / "ltr_tune_report.json",
             ROOT / "artifacts" / "ltr_tune_best.json",
             ROOT / "artifacts" / "ltr_ensemble_fullv3",
@@ -322,6 +347,7 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
 DATASET_TITLES: dict[str, str] = {
     "out-index": "LegalIR out-index (dense)",
     "out-rankings": "LegalIR out-rankings",
+    "out-ltr": "LegalIR out-ltr (LTR booster)",
     "out-pairs-v3": "LegalIR reranker training pairs v3",
     "out-reranker": "LegalIR reranker full-v3 (LoRA)",
     "out-qa-generator": "LegalIR QA generator (LoRA Qwen3-1.7B)",
@@ -336,7 +362,7 @@ DATASET_TITLES: dict[str, str] = {
 REQUIRED_OUTPUTS: dict[str, tuple[str, ...]] = {
     "mine-pairs-v3": ("artifacts/training_pairs_v3.jsonl",),
     "train-reranker": ("artifacts/models/reranker-lora/adapter_config.json",),
-    "eval-ir-reranker-dev-maxp-hybrid-chunkk5-full": ("artifacts/rankings_dev_full.json",),
+    "dump": ("artifacts/rankings_dev_full.json",),
     # production.yaml ltr.save_model — booster champion fullv3 (không phải ltr_rerank.txt cũ)
     "train-ltr": ("artifacts/ltr_rerank_cross_fullv3.txt",),
     "train-ltr-tune": ("artifacts/ltr_tune_report.json",),
@@ -633,25 +659,49 @@ def _chain_from_env() -> tuple[list[str] | None, int | None]:
     return steps, index
 
 
-def _check_mounts(mounts: list[str]) -> None:
-    """Check datasets tồn tại song song (tiết kiệm network latency)."""
+def _check_mounts(mounts: list[str], allow_missing: set[str] | None = None) -> set[str]:
+    """Check datasets tồn tại song song (tiết kiệm network latency).
+
+    allow_missing: dataset do chính step push mà mount chỉ để pass-through
+    content cũ — chưa có thì step tạo version 1, không chặn.
+
+    Trả về set tên mount KHÔNG mount được (để caller prune khỏi dataset_sources
+    — Kaggle reject kernel push nếu source trỏ dataset không tồn tại).
+    """
+    allow_missing = allow_missing or set()
+    missing: set[str] = set()
     from concurrent.futures import ThreadPoolExecutor, TimeoutError, as_completed
     with ThreadPoolExecutor(max_workers=min(len(mounts), 5)) as pool:
         futures = {
-            pool.submit(dataset_status, DATASETS[name][0]): name
+            pool.submit(dataset_status_detail, DATASETS[name][0]): name
             for name in mounts
         }
         for future in as_completed(futures):
             name = futures[future]
             slug = DATASETS[name][0]
             try:
-                status, _version = future.result(timeout=150)
+                status, _version, error = future.result(timeout=150)
             except TimeoutError:
                 die(f"Kaggle API treo khi check dataset {slug} — chạy lại lệnh")
             if status is None:
+                missing.add(name)
+                if name in allow_missing:
+                    logger.warning(
+                        "Dataset %s chưa mount được — step này tự tạo version đầu", slug
+                    )
+                    continue
+                if "403" in error or "Forbidden" in error:
+                    die(
+                        f"Dataset {slug} bị từ chối truy cập (403) — account hiện tại "
+                        f"không phải owner. Kiểm tra KAGGLE_USERNAME/KAGGLE_API_TOKEN "
+                        f"trong .env rồi chạy lại."
+                    )
                 die(
-                    f"Dataset {slug} chưa tồn tại — chạy: python scripts/kaggle_cli.py push-dataset {name}"
+                    f"Dataset {slug} chưa tồn tại"
+                    + (f" — {error}" if error else "")
+                    + f" — chạy: python scripts/kaggle_cli.py push-dataset {name}"
                 )
+    return missing
 
 
 def _push_step(
@@ -662,8 +712,11 @@ def _push_step(
     """Check mounts + push kernel cho 1 step (dùng chung cho run và run-chain)."""
     module, args, _, use_gpu, mounts, push_dataset = STEPS[step]
     push_datasets = [push_dataset] if isinstance(push_dataset, str) else list(push_dataset) if push_dataset else None
-    _check_mounts(mounts or [])
-    push_kernel(module, args, use_gpu, mounts or [], push_datasets, chain_steps, chain_index)
+    # Không ngoại lệ mount-missing (tách 16/09 gỡ _BOOTSTRAP_STEPS): producer
+    # đầu (dump) không mount gì nó push; thiếu mount là thiếu input thật.
+    missing = _check_mounts(mounts or [], set())
+    active_mounts = [m for m in (mounts or []) if m not in missing]
+    push_kernel(module, args, use_gpu, active_mounts, push_datasets, chain_steps, chain_index)
     return module, args, use_gpu
 
 
@@ -672,16 +725,31 @@ def _push_step(
 # ---------------------------------------------------------------------------
 
 
-def dataset_status(slug: str) -> tuple[str | None, int | None]:
-    """(status, current_version_number) — None khi dataset chưa tồn tại."""
+def dataset_status_detail(slug: str) -> tuple[str | None, int | None, str]:
+    """(status, version, error) — error = thông báo thật khi API fail.
+
+    Phân biệt 403 (credentials/owner) với 404 (chưa tồn tại) thay vì gộp
+    thành None rồi báo sai "dataset chưa tồn tại".
+    """
     result = kaggle("datasets", "status", f"{username()}/{slug}", "--format", "json", check=False)
     if result.returncode != 0:
-        return None, None
+        return None, None, (result.stderr or "").strip()
     try:
         data = json.loads(result.stdout)
-        return data.get("status"), data.get("current_version_number")
     except (json.JSONDecodeError, AttributeError):
-        return None, None
+        return None, None, f"JSON không parse được: {result.stdout[:200]!r}"
+    # Kaggle API doi casing theo dataset (currentVersionNumber vs
+    # current_version_number) — doc ca hai keo version luon None.
+    version = data.get("current_version_number")
+    if version is None:
+        version = data.get("currentVersionNumber")
+    return data.get("status"), version, ""
+
+
+def dataset_status(slug: str) -> tuple[str | None, int | None]:
+    """(status, current_version_number) — None khi dataset chưa tồn tại."""
+    status, version, _error = dataset_status_detail(slug)
+    return status, version
 
 
 def wait_dataset_ready(slug: str, old_version: int | None, timeout_min: int = 15) -> None:

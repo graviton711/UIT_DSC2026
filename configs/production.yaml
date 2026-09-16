@@ -47,7 +47,7 @@ reranker:
   type: transformer
   model_path: artifacts/models/reranker-lora
   candidate_k: 40
-  batch_size: 16
+  batch_size: 64
   max_length: 2048
   chunk_k: 5
   retrieval_blend: 0.25

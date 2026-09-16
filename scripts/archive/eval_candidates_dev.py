@@ -1,7 +1,7 @@
 """Đo candidate Recall@K dev 500 — sparse-only vs hybrid (RRF sparse+dense) trong 1 process.
 
-Chạy trên KERNEL (step `eval-candidates-dev`, T4, mounts data + out-index + out-lexical):
-    python scripts/eval_candidates_dev.py [--max-questions 8] [--out ...]
+Chạy tay (script archive, không còn là kaggle step):
+    python scripts/archive/eval_candidates_dev.py --config configs/legacy_hybrid.yaml [--max-questions 8] [--out ...]
 
 Input:
     data/legalir/dev_500.json          — labels (bắt buộc)

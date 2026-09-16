@@ -44,7 +44,7 @@ reranker:
   type: transformer
   model_path: artifacts/smoke/reranker-lora
   candidate_k: 40
-  batch_size: 4          # VRAM 4GB (production 16 trên T4)
+  batch_size: 4          # VRAM 4GB (production 64 trên T4)
   max_length: 512        # cắt đuôi chunk — smoke bắt plumbing, không đo điểm
   chunk_k: 5
   retrieval_blend: 0.25
@@ -59,7 +59,7 @@ training:
   batch_size: 4          # × gradient_accumulation 2 = effective 8 như production
   gradient_accumulation: 2
   max_steps: 20          # chỉ chạy qua plumbing
-  save_steps: 400
+  save_steps: 10         # < max_steps để eval/checkpoint chạy được (400 là dead config ở smoke)
   save_total_limit: 2
   gradient_checkpointing: true
   group_by_length: true
