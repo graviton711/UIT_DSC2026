@@ -75,20 +75,21 @@ Mỗi step đều log recall nếu có:
 - `train-reranker`: Training loss
 - `eval-full`: Recall@5 dev
 
-### Mining pipeline (3 steps tách biệt — paradigm mới)
+### Mining pipeline — retrieval-based doc-level, tối đa Recall@5
 
 ```
 retrieve-candidates (hybrid RRF 40 docs × 5 chunk/doc → 200/câu, MaxP window)
-  → score-zeroshot (GPU, bge-reranker zero-shot trên đúng window serve)
-    → mine-pairs-v3 (CPU, mine trên điểm yếu reranker, không phải retrieval)
+  → mine-pairs-v3 (CPU, mine hard DOC mà retriever đưa lên — retrieval-based semi-hard)
+  → train-reranker (doc-level MaxP: 1 pos doc +5 hard doc, mỗi doc max 5 chunk)
 ```
 
-Pipeline cũ mine trên retrieval order (sparse chunk rank) → reranker học bắt chước thứ tự retrieval — vô lý. Pipeline mới: retrieval chỉ cung cấp **cửa sổ recall** (`doc_window`), score mới phơi điểm yếu reranker (`chunk có gold nhưng reranker chấm thấp`, `non-gold nhưng reranker chấm cao`), mine bám vào reranker scores (PercPos + reranker rank) để chọn pos/neg.
+`score-zeroshot` giữ làm **diagnostic tùy chọn** (`run score-zeroshot` riêng, không chặn chain chính) — đo confusion/re-rerank, không bắt buộc cho mine.
+
+Mine doc-level: mỗi doc 5 chunk, `doc_score = max(5 chunk sparse)`, pos = gold doc có max sparse cao nhất, hard docs = non-gold trong window `doc_rank>neg_min_rank` và `sparse <= perc_pos*pos` (guard false-negative), `dedup 2/doc`, random semi-hard.
 
 Mỗi step produce intermediate artifact riêng, fault domain tách rõ:
 - Retrieve sai → rrf/index problem (sai window 40 doc).
-- Zero-shot scores xấu → model problem.
-- Mining sai → logic chọn điểm yếu (PercPos/dedup/order).
+- Mining sai → logic chọn hard doc (PercPos/dedup/rank).
 
 ## Datasets
 
@@ -98,8 +99,8 @@ Mỗi step produce intermediate artifact riêng, fault domain tách rõ:
 | `legalir-out-lexical` | lexical TF-IDF joblib production (local + kernel push cùng nội dung) | kernel `index-lexical` |
 | `legalir-out-index` | dense cache + DuckDB index | kernel `index-dense` |
 | `legalir-out-candidates` | `candidates_top40.jsonl` (40 docs × 5 chunk/doc → 200/câu, MaxP window) | kernel `retrieve-candidates` |
-| `legalir-out-scores` | `reranker_scores.jsonl` (zero-shot scores cho 200/câu, DataParallel) | kernel `score-zeroshot` |
-| `legalir-out-pairs-v3` | `training_pairs_v3.jsonl` (reranker-centric mined pairs) | kernel `mine-pairs-v3` |
+| `legalir-out-scores` | `reranker_scores.jsonl` (diagnostic 200/câu, DataParallel) — không chặn chain | `run score-zeroshot` riêng |
+| `legalir-out-pairs-v3` | `training_pairs_v3.jsonl` (doc-level 1 pos +5 hard) | kernel `mine-pairs-v3` |
 | `legalir-out-reranker` | `models/reranker-lora/` (LoRA adapter) | kernel `train-reranker` |
 | `legalir-out-rankings` | `rankings_dev_full.json` + boosters | kernel `eval-full` + `train-ltr` |
 

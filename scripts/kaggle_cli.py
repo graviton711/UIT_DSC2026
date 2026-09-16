@@ -872,11 +872,12 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
 }
 
 # Chain definitions — run-chain dùng
+# score-zeroshot là diagnostic (đo confusion/re-rerank) — không chặn train
+# khi mine retrieval-based. Giữ step để chạy tay `run score-zeroshot` khi cần.
 CHAIN = [
     "index-lexical",
     "index-dense",
     "retrieve-candidates",
-    "score-zeroshot",
     "mine-pairs-v3",
     "train-reranker",
     "eval-ir-reranker-dev-maxp-hybrid-chunkk5-full",
@@ -887,7 +888,6 @@ FAST_CHAIN = [
     "index-lexical",
     "index-dense",
     "retrieve-candidates",
-    "score-zeroshot",
     "mine-pairs-v3",
     "train-reranker-micro",
     "predict-ir-rerank-micro-maxp-chunkk5",
