@@ -268,6 +268,17 @@ def command_ir_train_transformer(args) -> None:
             "train-transformer cần --pairs/--output hoặc config training.pairs_path/training.output"
         )
 
+    forbidden_ids: set[str] | None = None
+    dev_rel = (config.get("data", {}) or {}).get("dev_questions")
+    if dev_rel:
+        dev_path = project_path(config, dev_rel)
+        if Path(dev_path).exists():
+            forbidden_ids = {
+                question.question_id
+                for question in load_questions(dev_path, require_labels=True)
+            }
+            logger.info("Guard ListNet: %d câu dev cấm lọt train", len(forbidden_ids))
+
     with stage(logger, "train transformer reranker"):
         if args.seed is not None:
             seed = args.seed
@@ -311,6 +322,8 @@ def command_ir_train_transformer(args) -> None:
             ),
             learning_rate=resolve(args.learning_rate, "training.learning_rate", 2e-4),
             eval_fraction=resolve(args.eval_fraction, "training.eval_fraction", 0.05),
+            loss=resolve(args.loss, "training.loss", "bce"),
+            forbidden_question_ids=forbidden_ids,
         )
 
 
@@ -987,6 +1000,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--eval-fraction",
         type=float,
         help="Tỉ lệ câu tách làm eval held-out trong lúc train (mặc định 0.05; 0 = tắt)",
+    )
+    transformer.add_argument(
+        "--loss",
+        choices=("bce", "listnet"),
+        help="Objective reranker: bce pointwise (mặc định champion) | listnet listwise theo group câu",
     )
     transformer.set_defaults(func=command_ir_train_transformer, task="ir")
 

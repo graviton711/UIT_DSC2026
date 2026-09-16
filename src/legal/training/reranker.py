@@ -47,6 +47,116 @@ def _cap_pairs_per_question(
     return kept
 
 
+def _row_groups(question_ids) -> list[list[int]]:
+    order: dict[str, int] = {}
+    groups: list[list[int]] = []
+    for index, qid in enumerate(question_ids):
+        key = str(qid)
+        if key not in order:
+            order[key] = len(groups)
+            groups.append([])
+        groups[order[key]].append(index)
+    return groups
+
+
+def _assert_no_leak(train_qids, eval_qids, forbidden: set[str] | None) -> None:
+    if not forbidden:
+        return
+    banned = {str(qid) for qid in forbidden}
+    leaked = ({str(qid) for qid in train_qids} | {str(qid) for qid in eval_qids}) & banned
+    if leaked:
+        sample = sorted(leaked)[:5]
+        raise ValueError(f"{len(leaked)} câu dev lọt train/eval (vd {sample})")
+
+
+class _GroupBatchSampler:
+    """Batch theo whole-groups cho ListNet (sampler thường xé group).
+
+    shuffle gieo seed+epoch (deterministic, khác thứ tự mỗi epoch).
+    """
+
+    def __init__(
+        self, groups: list[list[int]], batch_size: int, shuffle: bool = True, seed: int = 0
+    ):
+        if batch_size < 1:
+            raise ValueError("batch_size phải >= 1")
+        if not groups:
+            raise ValueError("groups rỗng")
+        self.groups = [list(group) for group in groups]
+        self.batch_size = batch_size
+        self.shuffle = shuffle
+        self.seed = seed
+        self.epoch = 0
+
+    def __iter__(self):
+        order = list(range(len(self.groups)))
+        if self.shuffle:
+            random.Random(self.seed + self.epoch).shuffle(order)
+        self.epoch += 1
+        for start in range(0, len(order), self.batch_size):
+            batch: list[int] = []
+            for group_index in order[start : start + self.batch_size]:
+                batch.extend(self.groups[group_index])
+            yield batch
+
+    def __len__(self) -> int:
+        return (len(self.groups) + self.batch_size - 1) // self.batch_size
+
+
+def _listnet_loss(logits, labels, group_sizes):
+    """InfoNCE/ListNet trên groups ragged (2603.03010 §4.3.1).
+
+    Một positive/group → tương đương ListNet one-hot (Cao 2007).
+    """
+    import torch
+    from torch.nn import functional as F
+
+    sizes = [int(size) for size in group_sizes]
+    if not sizes or sum(sizes) != logits.numel():
+        raise ValueError(f"group_sizes {sizes} không khớp số logits {logits.numel()}")
+    losses = []
+    start = 0
+    for size in sizes:
+        group_logits = logits[start : start + size].float()
+        group_labels = labels[start : start + size].float()
+        if int((group_labels > 0).sum()) != 1:
+            raise ValueError("Mỗi group ListNet phải có đúng 1 positive")
+        target = group_labels / group_labels.sum()
+        losses.append(-(target * F.log_softmax(group_logits, dim=0)).sum())
+        start += size
+    return torch.stack(losses).mean()
+
+
+class ListwiseCollator:
+    """Gom rows theo question_id (1 batch Trainer = N groups).
+
+    Sampler chỉ quyết định groups nào đi chung step — nội dung group luôn gom
+    lại ở đây, không tin thứ tự input.
+    """
+
+    def __init__(self, pad_fn):
+        self._pad_fn = pad_fn
+
+    def __call__(self, rows):
+        import torch
+
+        groups: dict[str, list] = {}
+        order: list[str] = []
+        for row in rows:
+            qid = str(row["question_id"])
+            if qid not in groups:
+                groups[qid] = []
+                order.append(qid)
+            groups[qid].append(row)
+        flat = [row for qid in order for row in groups[qid]]
+        padded = self._pad_fn(
+            [{k: v for k, v in row.items() if k not in ("question_id", "labels")} for row in flat]
+        )
+        padded["labels"] = torch.tensor([float(r["labels"]) for r in flat], dtype=torch.float32)
+        padded["group_sizes"] = torch.tensor([len(groups[q]) for q in order], dtype=torch.long)
+        return padded
+
+
 def train_transformer_reranker(
     pairs_path: str | Path,
     output_dir: str | Path,
@@ -68,7 +178,18 @@ def train_transformer_reranker(
     group_by_length: bool = False,
     learning_rate: float = 2e-4,
     eval_fraction: float = 0.05,
+    loss: str = "bce",
+    forbidden_question_ids: set[str] | None = None,
 ) -> None:
+    if loss not in ("bce", "listnet"):
+        raise ValueError(f"loss phải là 'bce' hoặc 'listnet', nhận {loss!r}")
+    if loss == "listnet" and max_train_samples is not None:
+        raise ValueError("listnet cấm --max-train-samples (xé group) — smoke bằng --max-steps")
+    use_listnet = loss == "listnet"
+    if use_listnet and group_by_length:
+        logger.warning("listnet ép group_by_length=False (LengthGroupedSampler xé group)")
+        group_by_length = False
+    logger.info("Objective=%s (bce champion | listnet theo group câu)", loss)
     try:
         import torch
         from datasets import Dataset
@@ -109,6 +230,11 @@ def train_transformer_reranker(
         rows = [row for row in rows if str(row["question_id"]) not in eval_qids]
         if not rows or not eval_rows:
             rows, eval_rows = rows + eval_rows, []
+    _assert_no_leak(
+        [row["question_id"] for row in rows],
+        [row["question_id"] for row in eval_rows],
+        forbidden_question_ids,
+    )
     logger.info(
         "Nạp %d reranker training pairs (%d câu eval held-out)",
         len(rows),
@@ -142,13 +268,24 @@ def train_transformer_reranker(
         encoded["labels"] = [float(value) for value in batch["label"]]
         return encoded
 
+    keep_qid = use_listnet
+    remove_columns = (
+        [column for column in dataset.column_names if column != "question_id"]
+        if keep_qid
+        else dataset.column_names
+    )
     tokenization_started = time.perf_counter()
-    tokenized = dataset.map(tokenize_batch, batched=True, remove_columns=dataset.column_names)
+    tokenized = dataset.map(tokenize_batch, batched=True, remove_columns=remove_columns)
     eval_tokenized = None
     if eval_rows:
         eval_dataset = Dataset.from_list(eval_rows)
+        eval_remove = (
+            [column for column in eval_dataset.column_names if column != "question_id"]
+            if keep_qid
+            else eval_dataset.column_names
+        )
         eval_tokenized = eval_dataset.map(
-            tokenize_batch, batched=True, remove_columns=eval_dataset.column_names
+            tokenize_batch, batched=True, remove_columns=eval_remove
         )
     logger.info("Tokenize %d pairs sau %.1fs", len(tokenized), time.perf_counter() - tokenization_started)
 
@@ -199,7 +336,7 @@ def train_transformer_reranker(
         logging_steps=10,
         save_total_limit=save_total_limit,
         report_to="none",
-        remove_unused_columns=True,
+        remove_unused_columns=not keep_qid,
         seed=seed,
         group_by_length=group_by_length,
         length_column_name=length_column or "length",
@@ -209,12 +346,39 @@ def train_transformer_reranker(
     positives = sum(int(row["label"]) for row in rows)
     negatives = len(rows) - positives
     positive_weight = max(1.0, negatives / max(1, positives))
+    base_collator = DataCollatorWithPadding(tokenizer, pad_to_multiple_of=8)
+    if use_listnet:
+        train_groups: list[list[int]] | None = _row_groups(tokenized["question_id"])
+        eval_groups: list[list[int]] | None = (
+            _row_groups(eval_tokenized["question_id"]) if eval_tokenized is not None else None
+        )
+        collator: Any = ListwiseCollator(base_collator)
+        logger.info(
+            "ListNet: %d groups train / %d groups eval", len(train_groups), len(eval_groups or [])
+        )
+    else:
+        train_groups = None
+        eval_groups = None
+        collator = base_collator
 
-    class BinaryRerankerTrainer(Trainer):
+    class RerankerTrainer(Trainer):
+        def __init__(self, *args, loss_name="bce", train_groups=None, eval_groups=None, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._loss_name = loss_name
+            self._train_groups = train_groups
+            self._eval_groups = eval_groups
+
         def compute_loss(
             self, model, inputs, return_outputs=False, num_items_in_batch=None
         ):
             del num_items_in_batch
+            if self._loss_name == "listnet":
+                group_sizes = inputs.pop("group_sizes")
+                labels = inputs.pop("labels").float()
+                outputs = model(**inputs)
+                logits = outputs.logits.float().reshape(-1)
+                loss = _listnet_loss(logits, labels, group_sizes)
+                return (loss, outputs) if return_outputs else loss
             labels = inputs.pop("labels").float().reshape(-1)
             outputs = model(**inputs)
             logits = outputs.logits.float().reshape(-1)
@@ -225,15 +389,49 @@ def train_transformer_reranker(
             )
             return (loss, outputs) if return_outputs else loss
 
-    trainer = BinaryRerankerTrainer(
+        def _group_dataloader(self, dataset, groups, shuffle):
+            from torch.utils.data import DataLoader
+
+            sampler = _GroupBatchSampler(
+                groups,
+                batch_size=self.args.train_batch_size,
+                shuffle=shuffle,
+                seed=self.args.seed,
+            )
+            return DataLoader(
+                dataset,
+                batch_sampler=sampler,
+                collate_fn=self.data_collator,
+                num_workers=self.args.dataloader_num_workers,
+                pin_memory=self.args.dataloader_pin_memory,
+            )
+
+        def get_train_dataloader(self):
+            if self._loss_name != "listnet" or not self._train_groups:
+                return super().get_train_dataloader()
+            return self._group_dataloader(self.train_dataset, self._train_groups, shuffle=True)
+
+        def get_eval_dataloader(self, eval_dataset=None):
+            if (
+                self._loss_name != "listnet"
+                or not self._eval_groups
+                or (eval_dataset is not None and eval_dataset is not self.eval_dataset)
+            ):
+                return super().get_eval_dataloader(eval_dataset)
+            return self._group_dataloader(self.eval_dataset, self._eval_groups, shuffle=False)
+
+    trainer = RerankerTrainer(
         model=model,
         args=arguments,
         train_dataset=tokenized,
         eval_dataset=eval_tokenized,
-        data_collator=DataCollatorWithPadding(tokenizer, pad_to_multiple_of=8),
+        data_collator=collator,
         # processing_class để LengthGroupedSampler biết model_input_name khi cột
         # length đã bị remove_unused_columns strip trước khi tạo sampler.
         processing_class=tokenizer,
+        loss_name=loss,
+        train_groups=train_groups,
+        eval_groups=eval_groups,
     )
     train_result = trainer.train(resume_from_checkpoint=True if resume else None)
     logger.info(
