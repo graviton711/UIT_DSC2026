@@ -2,7 +2,7 @@
 
 | File | Vai trò | Ai dùng |
 |---|---|---|
-| `production.yaml` | **Chain reproduce Task 1** (0.9343) — 8 bước `split_dev → mine → index → train → evaluate → train_ltr → predict → validate`, mỗi bước đọc đúng section của mình | README mục 3, kaggle steps production |
+| `production.yaml` | **Chain Task 1 hiện tại** — 8 bước `split_dev → mine → index → train → evaluate → train_ltr → predict → validate`; đang thử reranker 3 epochs. Mốc 0.9343 là kết quả lịch sử của cấu hình full-v3 1 epoch | README mục 3, kaggle steps production |
 | `smoke.yaml` | **Smoke end-to-end** trên fixture nhỏ (104 docs/60 train/20 test) — cùng chain, ~5-15' | `scripts/smoke_reproduce.py` |
 | `qa.yaml` | Task 2 competitive (generator LoRA) — **STALE**, QA on hold | QA steps |
 | `qa_extractive.yaml` | Task 2 baseline extractive — tham chiếu | `inspect`, mining QA |

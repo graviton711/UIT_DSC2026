@@ -34,17 +34,17 @@ def test_readme_chain_has_no_overrides_or_training_flags() -> None:
 
 
 def test_production_training_config_resolution() -> None:
-    """production.yaml training.*: khớp bộ hyperparams production cũ."""
+    """production.yaml training.*: khớp hyperparams production hiện tại."""
     config = load_config(ROOT / "configs/production.yaml")
     training = config["training"]
     assert training["pairs_path"] == "artifacts/training_pairs_v3.jsonl"
     assert training["output"] == "artifacts/models/reranker-lora"
     assert training["base_model"] == "BAAI/bge-reranker-v2-m3"
-    assert training["epochs"] == 1.0
+    assert training["epochs"] == 3.0
     assert training["max_length"] == 2048
     assert training["batch_size"] == 8
     assert training["gradient_accumulation"] == 1
-    assert training["max_steps"] == 2351
+    assert training["max_steps"] == -1
     assert training["save_steps"] == 400
     assert training["gradient_checkpointing"] is True
     assert training["group_by_length"] is True

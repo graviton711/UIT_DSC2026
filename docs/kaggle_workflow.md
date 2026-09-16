@@ -58,7 +58,71 @@ trước push và sau `ready` (file index Kaggle cập nhật CHẬM hơn status
 3. ⚠️ Credentials acc nguồn nằm plaintext trong kernel private (.env nhúng qua
    ENV_VARS) — đừng public kernel. Multi-account là vùng xám ToS của Kaggle.
 
+<<<<<<< Updated upstream
 ## Luồng chạy (hiện tại — LTR-v3 cross integrated, OOF 0.9477; submission tốt nhất public 0.9277; judge + sparse/rerankers bench đã đóng sổ & dọn)
+=======
+## Luồng chạy hiện tại
+
+Submission tốt nhất hiện tại: `predict-ir-chunk-sparse-ltr-cross-full` = **public 0.9343 / 0.2010** (2026-09-02). Kaggle là **hạ tầng dev nội bộ** — pipeline chạy y hệt local, chỉ GPU host khác; README chính chỉ chứa luồng local.
+
+### Chain chính thức data → submission (self-contained, T4×2)
+
+```bash
+# 1 lần: .env + sinh dev set LOCAL trước khi push (dev_500/train_rest theo data)
+echo KAGGLE_API_TOKEN=<token> > .env
+uv run python scripts/split_dev.py
+python scripts/kaggle_cli.py push-dataset data
+
+# Chain — mỗi step tự push sản phẩm của mình thành dataset
+python scripts/kaggle_cli.py run mine-pairs-v3           # CPU — pairs v3 (0 dev leak) → out-pairs-v3
+python scripts/kaggle_cli.py run index-dense             # T4×2 — dense index + DuckDB → out-index
+python scripts/kaggle_cli.py run train-reranker          # T4×2 — LoRA full-v3 3 epochs → out-reranker
+python scripts/kaggle_cli.py run eval-ir-reranker-dev-maxp-hybrid-chunkk5-full
+                                                         # gate 1 (dev pre-LTR 0.9177) + dump champion
+                                                         # SINH BỞI ADAPTER FULL-V3, tên chuẩn
+                                                         # rankings_dev_full.json → out-rankings
+python scripts/kaggle_cli.py run train-ltr               # CPU — booster fullv3 (OOF 0.9518) → pull về local
+python scripts/kaggle_cli.py push-dataset out-rankings   # booster + dump local → dataset (đè version)
+python scripts/kaggle_cli.py run predict-ir-chunk-sparse-ltr-cross-full  # T4×2 — submission.zip
+python scripts/kaggle_cli.py pull-output                 # đồng bộ artifacts + submissions về local
+```
+
+### Chain tự động từ bước train reranker
+
+Các lệnh `run <step>` cũ vẫn giữ nguyên. Nếu muốn chạy liên tục từ reranker,
+controller sẽ gọi tuần tự đúng các step production và chỉ chuyển bước sau khi
+output đã được pull, kiểm tra tại local và dataset đầu ra đã ở trạng thái ready:
+
+```bash
+python scripts/kaggle_cli.py run-chain train-reranker --delay-seconds 30
+```
+
+Dùng `--delay-seconds 60` để chờ 1 phút. Mỗi lần chạy tự sinh `run-id` theo
+timestamp và ghi marker vào `kaggle/chain-runs/<run-id>/`; có thể truyền lại
+`--run-id` để resume một chain đã bị ngắt. Chain tự push `out-rankings` sau
+`train-ltr`, vì vậy không cần gọi `push-dataset` thủ công.
+
+- **Dump champion luôn sinh bởi adapter full-v3** trong kernel gate-1 — không có
+  đường dump micro nào còn nằm trong chain (bài học: dump phân phối khác adapter
+  predict = lệch phân phối booster).
+- `push-dataset out-rankings` **đè version dataset** — chỉ push khi dump +
+  booster local chắc chắn mới hơn dataset (bài học 30/08: v2 đè dump tốt của v1).
+- `out-lexical` không thuộc chain: kernel tự fit TF-IDF (~10-12'/shard); push nó
+  chỉ để tốc độ.
+- Mỗi `run <step>` tự pull output về local khi complete (state machine).
+
+### Benchmark steps (biên bản — KHÔNG thuộc chain reproduce)
+
+Các step còn sống nhưng chỉ dùng cho phép thử/audit: `dump-rankings-dev`
+(⚠️ dump phân phối **adapter micro** — chỉ phục vụ booster cũ 0.9295; auto-push
+out-rankings đè version dataset), `audit-ir-dev-ltr`, `eval-candidates-dev`,
+`mine-reranker-pairs`, `sweep-chunk-n`, `eval-ir-chunk-dense`,
+`dump-rankings-dev-chunk-dense`, `bench-dense-pool`, `benchmark-reranker*`,
+`llm-fixer-smoke` (MCQ fixer — ĐÃ KILL, giữ làm negative result), `llm-score-probe`.
+Các step đã loại bỏ: xem benchmark.md §5-§6. Chi tiết từng step ở bảng dưới.
+
+### Biên bản vòng lặp (history 08/08 → 02/09)
+>>>>>>> Stashed changes
 
 ```
 push-dataset data → bench-dense-pool (xong ✓) → index-dense (xong ✓) → eval hybrid RRF (xong: 0.9027)

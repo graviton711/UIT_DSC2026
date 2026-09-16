@@ -38,6 +38,7 @@ kaggle/dataset-workspace/
 kaggle/dataset-logs/
 kaggle/logs-pull/
 kaggle/output/
+kaggle/chain-runs/
 
 # Local caches (kept inside the project)
 .cache/

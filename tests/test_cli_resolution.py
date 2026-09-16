@@ -72,7 +72,7 @@ def test_train_transformer_resolves_nested_config_keys(monkeypatch) -> None:
     assert captured["base_model"] == "BAAI/bge-reranker-v2-m3"
     assert captured["max_length"] == 2048
     assert captured["batch_size"] == 8
-    assert captured["max_steps"] == 2351
+    assert captured["max_steps"] == -1
     assert captured["gradient_checkpointing"] is True
     assert captured["group_by_length"] is True
 
@@ -92,7 +92,7 @@ def test_train_transformer_flags_override_config(monkeypatch) -> None:
         "--max-steps", "10",
     ])
     cli_mod.command_ir_train_transformer(args)
-    assert captured["max_steps"] == 10  # flag đè 2351
+    assert captured["max_steps"] == 10  # CLI flag vẫn đè config
 
 
 def test_train_transformer_config_resolves_via_command_path() -> None:

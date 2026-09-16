@@ -7,7 +7,7 @@
 #   mine-negatives    → data + retrieval (dense BỊ code tắt bắt buộc — mining
 #                       protocol sparse-only) + training.pairs_path
 #   index-dense       → data + retrieval.dense + indexing.db_path
-#   train-transformer → training.* (LoRA full-v3, 2,351 steps = 1 epoch)
+#   train-transformer → training.* (LoRA full-v3, 3 epochs; max_steps=-1)
 #   evaluate (dump)   → data.dev_questions + retrieval + reranker (ltr_model BỊ
 #                       code bỏ bắt buộc — dump luôn pre-LTR, so paired sạch)
 #                       + output.rankings_out
@@ -60,11 +60,13 @@ training:
   pairs_path: artifacts/training_pairs_v3.jsonl    # output của mine-negatives, input của train
   output: artifacts/models/reranker-lora
   base_model: BAAI/bge-reranker-v2-m3
-  epochs: 1.0
+  epochs: 3.0
   max_length: 2048
   batch_size: 8
   gradient_accumulation: 1
-  max_steps: 2351
+  # max_steps > 0 sẽ ghi đè epochs trong Hugging Face Trainer.
+  # -1 để thực sự chạy đủ 3 epochs trên toàn bộ pairs.
+  max_steps: -1
   save_steps: 400
   save_total_limit: 2
   gradient_checkpointing: true

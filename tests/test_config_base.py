@@ -44,7 +44,7 @@ def test_six_config_files_exist() -> None:
 
 
 def test_production_bit_identical_to_champion_chain() -> None:
-    """production.yaml sections khớp số liệu chain 0.9343 (ir_champion cũ)."""
+    """production.yaml giữ các invariant của pipeline production hiện tại."""
     config = load_config(ROOT / "configs/production.yaml")
     reranker = config["reranker"]
     dense = config["retrieval"]["dense"]
@@ -66,7 +66,8 @@ def test_production_bit_identical_to_champion_chain() -> None:
     assert config["data"]["train_questions"] == "data/legalir/train_rest.json"
     assert config["data"]["dev_questions"] == "data/legalir/dev_500.json"
     # LTR + training + output đúng production
-    assert config["training"]["max_steps"] == 2351
+    assert config["training"]["epochs"] == 3.0
+    assert config["training"]["max_steps"] == -1
     assert config["training"]["pairs_path"] == "artifacts/training_pairs_v3.jsonl"
     assert config["ltr"]["rankings"] == "artifacts/rankings_dev_full.json"
     assert config["ltr"]["cross_variant"] == "v3"

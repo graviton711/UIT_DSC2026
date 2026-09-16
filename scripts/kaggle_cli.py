@@ -11,6 +11,11 @@ Chạy lệnh trên Kaggle VM T4 bằng `kaggle kernels push` (kernel_type=scrip
 Ctrl+C: kernel vẫn chạy ngầm. State ở `kaggle/.run-state.json`; chạy lại
 `run <step>` → poll tiếp (không push kernel mới), xóa state sau complete.
 
+Chain tự động từ reranker:
+`run-chain train-reranker --delay-seconds 30|60 [--run-id ID]`.
+Lệnh này chỉ gọi lại các step hiện có theo đúng thứ tự; các lệnh `run <step>`
+đơn lẻ không thay đổi.
+
 Chạy: `python scripts/kaggle_cli.py <cmd>` (Windows) hoặc `./scripts/kaggle.sh <cmd>`
 cmd: run <step> | resume | push-dataset <name> | pull-output | status | clear-state
 """
@@ -798,6 +803,39 @@ REQUIRED_OUTPUTS: dict[str, tuple[str, ...]] = {
 }
 
 
+# Chain orchestration chỉ kiểm tra các sản phẩm local sau khi `cmd_run` đã
+# pull output. Không thêm các output này vào REQUIRED_OUTPUTS để giữ nguyên
+# hành vi của các lệnh `run <step>` đơn lẻ.
+CHAIN_STEPS: dict[str, tuple[str, ...]] = {
+    "train-reranker": (
+        "train-reranker",
+        "eval-ir-reranker-dev-maxp-hybrid-chunkk5-full",
+        "train-ltr",
+        "predict-ir-chunk-sparse-ltr-cross-full",
+    ),
+}
+
+CHAIN_LOCAL_OUTPUTS: dict[str, tuple[str, ...]] = {
+    "train-reranker": ("artifacts/models/reranker-lora/adapter_model.safetensors",),
+    "eval-ir-reranker-dev-maxp-hybrid-chunkk5-full": (
+        "artifacts/rankings_dev_full.json",
+    ),
+    "train-ltr": ("artifacts/ltr_rerank_cross_fullv3.txt",),
+    "predict-ir-chunk-sparse-ltr-cross-full": (
+        "submissions/ir/submission.json",
+        "submissions/ir/submission.zip",
+    ),
+}
+
+# Các step này tự publish output trong kernel; train-ltr là ngoại lệ và được
+# push local bằng cmd_push_dataset sau khi output đã được pull/kiểm tra.
+CHAIN_DATASET_OUTPUTS: dict[str, str] = {
+    "train-reranker": "out-reranker",
+    "eval-ir-reranker-dev-maxp-hybrid-chunkk5-full": "out-rankings",
+    "train-ltr": "out-rankings",
+}
+
+
 def die(message: str) -> None:
     logger.error(message)
     sys.exit(1)
@@ -806,7 +844,14 @@ def die(message: str) -> None:
 def load_env() -> dict[str, str]:
     env: dict[str, str] = {}
     if ENV_FILE.exists():
-        for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+        # Windows tools may save `.env` as UTF-16 (often with a BOM). Read
+        # the BOM explicitly so the CLI remains compatible with either format.
+        raw = ENV_FILE.read_bytes()
+        if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+            encoding = "utf-16"
+        else:
+            encoding = "utf-8-sig"
+        for line in raw.decode(encoding).splitlines():
             line = line.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
@@ -1243,10 +1288,35 @@ def finish_run(step: str, status: str) -> None:
         sys.exit(1)
 
 
-def cmd_run(step: str) -> None:
+def _parse_run_overrides(raw_args: tuple[str, ...]) -> list[str]:
+    """Parse the optional config overrides accepted after ``run <step>``.
+
+    The local controller has its own small command dispatcher, while the
+    command executed inside Kaggle uses the regular ``legal`` parser.  Keep
+    the boundary explicit here so ``run step --override key=value`` is
+    forwarded as two arguments instead of being passed to ``cmd_run`` as
+    unexpected positional parameters.
+    """
+    if not raw_args:
+        return []
+    if len(raw_args) % 2:
+        die("`run` override phải có dạng: --override KEY=VALUE")
+    overrides: list[str] = []
+    for index in range(0, len(raw_args), 2):
+        flag, value = raw_args[index : index + 2]
+        if flag != "--override" or "=" not in value:
+            die("`run` override phải có dạng: --override KEY=VALUE")
+        overrides.append(value)
+    return overrides
+
+
+def cmd_run(step: str, *raw_args: str) -> None:
     if step not in STEPS:
         die(f"Step không hợp lệ: {step} (có: {', '.join(STEPS)})")
     module, args, _, use_gpu, mounts, push_dataset = STEPS[step]
+    overrides = _parse_run_overrides(raw_args)
+    if overrides:
+        args = f"{args} " + " ".join(f"--override {override}" for override in overrides)
     state = load_state()
     if state:
         logger.info(
@@ -1276,6 +1346,211 @@ def cmd_run(step: str) -> None:
         logger.warning("Đã ngắt local. Kernel vẫn chạy — chạy lại `run <step>` để tiếp tục")
         sys.exit(130)
     finish_run(step, status)
+
+
+def _parse_chain_args(raw_args: tuple[str, ...]) -> tuple[str, int, str]:
+    """Parse the small, controller-only interface for ``run-chain``."""
+    if not raw_args or raw_args[0] not in CHAIN_STEPS:
+        allowed = ", ".join(CHAIN_STEPS)
+        die(f"Chain bắt đầu không hợp lệ. Dùng: run-chain <start-step>; có: {allowed}")
+    start_step = raw_args[0]
+    delay_seconds = 30
+    run_id: str | None = None
+    index = 1
+    while index < len(raw_args):
+        flag = raw_args[index]
+        if flag in ("--delay", "--delay-seconds"):
+            if index + 1 >= len(raw_args):
+                die(f"{flag} cần giá trị 30 hoặc 60")
+            try:
+                delay_seconds = int(raw_args[index + 1])
+            except ValueError:
+                die(f"{flag} cần giá trị 30 hoặc 60")
+            if delay_seconds not in (30, 60):
+                die("Delay chỉ được là 30 hoặc 60 giây")
+            index += 2
+            continue
+        if flag == "--run-id":
+            if index + 1 >= len(raw_args):
+                die("--run-id cần một giá trị")
+            run_id = raw_args[index + 1]
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", run_id):
+                die("--run-id chỉ được chứa chữ, số, '.', '_' hoặc '-'")
+            index += 2
+            continue
+        die(
+            "Tham số chain không hợp lệ. Dùng: "
+            "run-chain train-reranker --delay-seconds 30|60 [--run-id ID]"
+        )
+    if run_id is None:
+        # Timestamp + suffix để hai lần khởi chạy trong cùng một giây vẫn khác
+        # nhau. Đây cũng là tên thư mục marker để resume chain có chủ đích.
+        run_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 1_000_000:06d}"
+    return start_step, delay_seconds, run_id
+
+
+def _chain_marker_path(run_dir: Path, step: str) -> Path:
+    return run_dir / f"{step}.complete.json"
+
+
+def _chain_has_valid_marker(run_dir: Path, step: str) -> bool:
+    marker = _chain_marker_path(run_dir, step)
+    if not marker.is_file():
+        return False
+    try:
+        payload = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if payload.get("status") != "complete":
+        return False
+    return all((ROOT / path).is_file() for path in CHAIN_LOCAL_OUTPUTS[step])
+
+
+def _write_chain_marker(run_dir: Path, run_id: str, step: str) -> None:
+    outputs: dict[str, dict[str, int]] = {}
+    for relative in CHAIN_LOCAL_OUTPUTS[step]:
+        path = ROOT / relative
+        stat = path.stat()
+        outputs[relative] = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+    marker = _chain_marker_path(run_dir, step)
+    marker.write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "step": step,
+                "status": "complete",
+                "completed_at": time.strftime("%Y-%m-%d %H:%M:%S %z"),
+                "outputs": outputs,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _assert_chain_local_outputs(step: str) -> None:
+    missing = [
+        relative
+        for relative in CHAIN_LOCAL_OUTPUTS[step]
+        if not (ROOT / relative).is_file()
+    ]
+    if missing:
+        die(
+            f"Chain dừng: step '{step}' đã báo complete nhưng thiếu output local: "
+            + ", ".join(missing)
+        )
+
+
+def _snapshot_chain_outputs(step: str) -> dict[str, tuple[int, int, int] | None]:
+    """Capture local file metadata so an old output cannot satisfy a new step."""
+    snapshot: dict[str, tuple[int, int, int] | None] = {}
+    for relative in CHAIN_LOCAL_OUTPUTS[step]:
+        path = ROOT / relative
+        if not path.is_file():
+            snapshot[relative] = None
+            continue
+        stat = path.stat()
+        snapshot[relative] = (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    return snapshot
+
+
+def _assert_chain_outputs_fresh(
+    step: str, before: dict[str, tuple[int, int, int] | None]
+) -> None:
+    unchanged: list[str] = []
+    for relative in CHAIN_LOCAL_OUTPUTS[step]:
+        path = ROOT / relative
+        stat = path.stat()
+        after = (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        if before.get(relative) is not None and before[relative] == after:
+            unchanged.append(relative)
+    if unchanged:
+        die(
+            f"Chain dừng: step '{step}' có output local không thay đổi sau khi pull: "
+            + ", ".join(unchanged)
+        )
+
+
+def _dataset_version(name: str) -> tuple[str | None, int | None]:
+    slug = DATASETS[name][0]
+    return dataset_status(slug)
+
+
+def _assert_chain_dataset_published(
+    name: str, previous_version: int | None, step: str
+) -> None:
+    status, version = _dataset_version(name)
+    if status != "ready" or version is None:
+        die(
+            f"Chain dừng: output dataset {name} của step '{step}' "
+            f"chưa ready (status={status!r}, version={version!r})"
+        )
+    if previous_version is not None and version <= previous_version:
+        die(
+            f"Chain dừng: dataset {name} chưa lên version mới "
+            f"(cũ={previous_version}, hiện tại={version})"
+        )
+    logger.info("→ Chain xác nhận %s ready (v%d) sau step '%s'", name, version, step)
+
+
+def cmd_run_chain(*raw_args: str) -> None:
+    """Run the existing production steps sequentially from a selected step."""
+    start_step, delay_seconds, run_id = _parse_chain_args(raw_args)
+    steps = CHAIN_STEPS[start_step]
+    first_index = steps.index(start_step)
+    run_dir = KAGGLE_DIR / "chain-runs" / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    logger.info(
+        "→ Chain %s bắt đầu từ '%s' (delay sau mỗi step: %ds)",
+        run_id,
+        start_step,
+        delay_seconds,
+    )
+
+    for offset, step in enumerate(steps[first_index:], start=first_index):
+        dataset_name = CHAIN_DATASET_OUTPUTS.get(step)
+        if _chain_has_valid_marker(run_dir, step):
+            logger.info("→ Chain %s: bỏ qua '%s' (marker local đã complete)", run_id, step)
+            if dataset_name:
+                status, version = _dataset_version(dataset_name)
+                if status != "ready" or version is None:
+                    die(
+                        f"Chain dừng: dataset {dataset_name} của marker '{step}' "
+                        f"không ready (status={status!r}, version={version!r})"
+                    )
+            continue
+
+        state = load_state()
+        if state and state.get("step") != step:
+            die(
+                f"Đang có job khác trong {STATE_FILE}: '{state.get('step')}'. "
+                "Hãy theo dõi/xử lý job đó trước khi chạy chain."
+            )
+        before_outputs = _snapshot_chain_outputs(step)
+        _, previous_version = _dataset_version(dataset_name) if dataset_name else (None, None)
+
+        logger.info("→ Chain %s: chạy step %d/%d '%s'", run_id, offset + 1, len(steps), step)
+        cmd_run(step)
+        _assert_chain_local_outputs(step)
+        _assert_chain_outputs_fresh(step, before_outputs)
+
+        # train-ltr không tự publish dataset. Push sau khi output đã được
+        # pull và kiểm tra local; các step khác tự push trong Kaggle runtime.
+        if step == "train-ltr":
+            logger.info("→ Chain %s: push out-rankings sau khi train-ltr local complete", run_id)
+            cmd_push_dataset("out-rankings")
+        if dataset_name:
+            _assert_chain_dataset_published(dataset_name, previous_version, step)
+
+        _write_chain_marker(run_dir, run_id, step)
+        logger.info("→ Chain %s: marker complete cho '%s'", run_id, step)
+        if offset < len(steps) - 1:
+            logger.info(
+                "→ Chain %s: đợi %ds trước step kế tiếp", run_id, delay_seconds
+            )
+            time.sleep(delay_seconds)
+
+    logger.info("→ Chain %s hoàn tất toàn bộ từ '%s'", run_id, start_step)
 
 
 def cmd_status() -> None:
@@ -1310,6 +1585,7 @@ def main(argv: list[str]) -> None:
     setup_logging()
     commands = {
         "run": cmd_run,
+        "run-chain": cmd_run_chain,
         "push-dataset": cmd_push_dataset,
         "pull-output": cmd_pull_output,
         "status": cmd_status,
