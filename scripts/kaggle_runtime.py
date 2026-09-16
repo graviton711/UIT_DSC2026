@@ -253,6 +253,13 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-reranker → artifacts/models/")
         else:
             LOGGER.warning("Không mount được legalir-out-reranker — bắt đầu không có model")
+    if "out-reranker-listnet" in MOUNTS:
+        source = find_input("legalir-out-reranker-listnet")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-reranker-listnet → artifacts/models/")
+        else:
+            LOGGER.warning("Không mount được legalir-out-reranker-listnet — thiếu adapter ListNet")
     if "out-qa-generator" in MOUNTS:
         source = find_input("legalir-out-qa-generator")
         if source is not None:
@@ -456,6 +463,7 @@ def push_dataset(name: str) -> None:
         "out-pairs-v3": "legalir-out-pairs-v3",
         "out-rankings": "legalir-out-rankings",
         "out-reranker": "legalir-out-reranker",
+        "out-reranker-listnet": "legalir-out-reranker-listnet",
         "out-qa-generator": "legalir-out-qa-generator",
         "out-candidates": "legalir-out-candidates",
         "out-scores": "legalir-out-scores",
@@ -491,6 +499,12 @@ def push_dataset(name: str) -> None:
         sources = [OUTPUT_DIR / "artifacts" / "models"]
         sources = [s for s in sources if s.is_dir()]
         title = "LegalIR reranker full-v3 (LoRA)"
+    elif name == "out-reranker-listnet":
+        # Chỉ subdir adapter ListNet — TUYỆT ĐỐI không đẩy cả models/
+        # (kẻo lẫn adapter champion).
+        sources = [OUTPUT_DIR / "artifacts" / "models" / "reranker-listnet"]
+        sources = [s for s in sources if s.is_dir()]
+        title = "LegalIR reranker ListNet (LoRA)"
     elif name == "out-qa-generator":
         # Keep the dataset layout `models/qa-lora/...`; mounting it into
         # PROJECT_DIR/artifacts restores `artifacts/models/qa-lora`.

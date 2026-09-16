@@ -106,6 +106,22 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-pairs-v3"],
         "out-reranker",
     ),
+    "train-reranker-listnet": (
+        # ListNet listwise (thí nghiệm, diagnostic — KHÔNG vào chain): cùng pairs
+        # v3, LR 2e-4 giữ như BCE để cô lập đúng 1 biến (loss). Batch 2 groups +
+        # accum 4 (VRAM T4). Output riêng — TUYỆT ĐỐI không đè adapter champion.
+        # Gate adopt: eval-listnet dev recall ≥ 0.9177 (baseline BCE 0.9127).
+        "ir",
+        (
+            "train-transformer --config configs/production.yaml --loss listnet "
+            "--batch-size 2 --gradient-accumulation 4 "
+            "--output artifacts/models/reranker-listnet"
+        ),
+        10,
+        True,
+        ["data", "out-pairs-v3"],
+        "out-reranker-listnet",
+    ),
     "dump": (
         # Gate 1 + dump champion trong cùng kernel (config production = adapter
         # full-v3): eval dev 500 pre-LTR + dump 6 scores×40 candidates với TÊN
@@ -179,6 +195,21 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-candidates", "out-reranker"],
         None,
     ),
+    "eval-listnet": (
+        # Gate ListNet: chấm adapter ListNet trên candidate window (như eval).
+        # model_path trỏ qua --override (script eval có sẵn flag này) — không
+        # cần forward override ở `run`. Report riêng, không đè eval_report.json.
+        "ir",
+        (
+            "eval-rerank --config configs/production.yaml --sweep-blend --parallel 2 "
+            "--out artifacts/eval_report_listnet.json "
+            "--override reranker.model_path=artifacts/models/reranker-listnet"
+        ),
+        4,
+        True,
+        ["data", "out-candidates", "out-reranker-listnet"],
+        None,
+    ),
     "score-zeroshot": (
         # Zero-shot bge-reranker-v2-m3 score on candidates — GPU T4.
         # Dùng DataParallel khi 2×T4 (tăng ~1.7× throughput với 200/câu).
@@ -232,6 +263,8 @@ STEP_GROUPS: dict[str, str] = {
     "train-generator": "qa",
     "predict-qa": "qa",
     "eval": "diagnostic",
+    "eval-listnet": "diagnostic",
+    "train-reranker-listnet": "diagnostic",
     "score-zeroshot": "diagnostic",
     
     "audit-ir-dev": "diagnostic",
@@ -265,6 +298,11 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
         [ROOT / "artifacts" / "training_pairs_v3.jsonl"],
     ),
     "out-reranker": ("legalir-out-reranker", [ROOT / "artifacts" / "models"]),
+    # ListNet: chỉ subdir adapter riêng (kẻo lẫn champion khi push local).
+    "out-reranker-listnet": (
+        "legalir-out-reranker-listnet",
+        [ROOT / "artifacts" / "models" / "reranker-listnet"],
+    ),
     "out-qa-generator": ("legalir-out-qa-generator", [ROOT / "artifacts" / "models"]),
     "out-lexical": ("legalir-out-lexical", _lexical_caches()),
     "out-candidates": (
@@ -291,6 +329,7 @@ DATASET_TITLES: dict[str, str] = {
     "out-rankings": "LegalIR out-rankings",
     "out-pairs-v3": "LegalIR reranker training pairs v3",
     "out-reranker": "LegalIR reranker full-v3 (LoRA)",
+    "out-reranker-listnet": "LegalIR reranker ListNet (LoRA)",
     "out-qa-generator": "LegalIR QA generator (LoRA Qwen3-1.7B)",
     "out-candidates": "LegalIR candidates top-40",
     "out-scores": "LegalIR reranker zero-shot scores",
@@ -303,6 +342,7 @@ DATASET_TITLES: dict[str, str] = {
 REQUIRED_OUTPUTS: dict[str, tuple[str, ...]] = {
     "mine-pairs-v3": ("artifacts/training_pairs_v3.jsonl",),
     "train-reranker": ("artifacts/models/reranker-lora/adapter_config.json",),
+    "train-reranker-listnet": ("artifacts/models/reranker-listnet/adapter_config.json",),
     "dump": ("artifacts/rankings_dev_full.json",),
 
     "retrieve-candidates": ("artifacts/candidates_top40.jsonl",),

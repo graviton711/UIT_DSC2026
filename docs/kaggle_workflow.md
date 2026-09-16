@@ -66,6 +66,8 @@ Mỗi lần `run <step>`:
 | `mine-pairs-v3` | CPU | data, out-candidates | Mine **doc-level retrieval-based semi-hard** (pos=gold doc max sparse; hard doc=non-gold `doc_rank>5` + `sparse<=0.95*pos`, random) → push `out-pairs-v3` |
 | `train-reranker` | T4×2 | data, out-pairs-v3 | LoRA bge-reranker-v2-m3, 1 epoch → push `out-reranker` |
 | `eval` | T4×2 | data, out-candidates, out-reranker | *(diagnostic)* Chấm lại reranker production trên candidate window có sẵn (**KHÔNG retrieve lại**) + quét `retrieval_blend` → `artifacts/eval_report.json` (không push) |
+| `train-reranker-listnet` | T4×2 | data, out-pairs-v3 | *(diagnostic, thí nghiệm)* ListNet listwise, cùng pairs v3, output riêng → push `out-reranker-listnet` (không đè champion) |
+| `eval-listnet` | T4×2 | data, out-candidates, out-reranker-listnet | *(diagnostic)* Gate ListNet như `eval` nhưng trỏ adapter ListNet → `artifacts/eval_report_listnet.json` (không push). Adopt ⇔ recall ≥ 0.9177 |
 | `dump` | T4×2 | data, out-index, out-reranker, out-lexical | Gate + dump rankings dev 500 → push `out-rankings` (producer duy nhất, không self-mount) |
 | `predict` | T4×2 | data, out-index, out-lexical, out-reranker | Submission rerank-only (LTR gỡ 16/09) |
 
@@ -103,7 +105,8 @@ Mỗi step produce intermediate artifact riêng, fault domain tách rõ:
 | `legalir-out-candidates` | `candidates_top40.jsonl` (per câu: `docs` doc-level scores + `candidates` 40 doc × 5 chunk/doc → 200/câu, MaxP window) | kernel `retrieve-candidates` |
 | `legalir-out-scores` | `reranker_scores.jsonl` (diagnostic 200/câu, DataParallel) — không chặn chain | `run score-zeroshot` riêng |
 | `legalir-out-pairs-v3` | `training_pairs_v3.jsonl` (doc-level 1 pos +5 hard) | kernel `mine-pairs-v3` |
-| `legalir-out-reranker` | `models/reranker-lora/` (LoRA adapter) | kernel `train-reranker` |
+| `legalir-out-reranker` | `models/reranker-lora/` (LoRA adapter champion) | kernel `train-reranker` |
+| `legalir-out-reranker-listnet` | `models/reranker-listnet/` (LoRA adapter ListNet thí nghiệm) | kernel `train-reranker-listnet` |
 | `legalir-out-rankings` | `rankings_dev_full.json` (dump) | kernel `dump` (producer duy nhất) |
 
 ### Lưu ý mount (bug 15/09)
