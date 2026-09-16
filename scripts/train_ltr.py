@@ -4,7 +4,9 @@ Rank-features (rank/rr per score channel) ĐÃ THỬ 01/09: OOF 0.9365 < 0.9406 
 bỏ. Khi thử LTR variant, chuẩn so là OOF hiện tại (0.9406), không phải dump.
 
 Chạy trên KERNEL CPU (step `train-ltr`):
-    python scripts/train_ltr.py --save-model artifacts/ltr_rerank.txt
+    python scripts/train_ltr.py --config configs/production.yaml
+    # --save-model mặc định lấy từ ltr.save_model
+    # (artifacts/ltr_rerank_cross_fullv3.txt).
 
 Input:
     artifacts/rankings_dev_full.json  — dump champion từ kernel gate-1
@@ -103,7 +105,7 @@ def main() -> None:
         args.questions, "questions", config.get("data", {}).get("dev_questions", "data/legalir/dev_500.json")
     )
     args.folds = resolve(args.folds, "folds", 5)
-    args.save_model = resolve(args.save_model, "save_model", "artifacts/ltr_rerank.txt")
+    args.save_model = resolve(args.save_model, "save_model", "artifacts/ltr_rerank_cross_fullv3.txt")
     args.cross_variant = resolve(args.cross_variant, "cross_variant", "v3")
     args.oof_out = resolve(args.oof_out, "oof_out", "artifacts/ltr_oof_orders.json")
 

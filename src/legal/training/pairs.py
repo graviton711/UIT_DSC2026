@@ -249,7 +249,7 @@ def mine_training_pairs(
                 reranker_cfg["reranker"]["batch_size"],
                 reranker_cfg["reranker"]["max_length"],
             )
-        except Exception:
+        except (RuntimeError, OSError, ImportError):
             LOGGER.warning(
                 "Reranker mining: không thể load reranker — fallback sparse",
                 exc_info=True,
@@ -329,7 +329,7 @@ def mine_training_pairs(
                 pos_scores = reranker_scores[pos_mask]
                 if len(pos_scores) > 0:
                     s_pos_max = float(pos_scores.max())
-            except Exception:
+            except (RuntimeError, OSError, ValueError):
                 LOGGER.warning(
                     "Reranker score fail cho câu %s — fallback sparse",
                     question.question_id,

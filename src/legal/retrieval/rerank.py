@@ -4,7 +4,6 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
-import joblib
 import numpy as np
 
 from legal.chunking.metadata import metadata_match_score
@@ -82,22 +81,6 @@ def pair_features(query: str, document: Document, retrieval_score: float = 0.0) 
     return np.asarray(values, dtype=np.float32)
 
 
-class FeatureReranker:
-    def __init__(self, model_path: str | Path):
-        payload = joblib.load(model_path)
-        self.model = payload["model"] if isinstance(payload, dict) else payload
-
-    def score(
-        self, query: str, documents: list[Document], retrieval_scores: list[float]
-    ) -> np.ndarray:
-        features = np.vstack(
-            [pair_features(query, document, score) for document, score in zip(documents, retrieval_scores)]
-        )
-        if hasattr(self.model, "predict_proba"):
-            return np.asarray(self.model.predict_proba(features)[:, 1], dtype=np.float32)
-        return _sigmoid(np.asarray(self.model.decision_function(features), dtype=np.float32))
-
-
 class TransformerReranker:
     def __init__(self, model_path: str | Path, batch_size: int = 4, max_length: int = 1024):
         try:
@@ -170,7 +153,7 @@ def _resolve_path(value: str | Path, project_root: str | Path | None) -> Path:
 def build_reranker(
     config: dict[str, Any] | None,
     project_root: str | Path | None = None,
-) -> FeatureReranker | TransformerReranker | None:
+) -> TransformerReranker | None:
     """Build a reranker from the `reranker` config section, or None when disabled.
 
     Relative model paths are resolved against `project_root`; if the local path
@@ -182,13 +165,6 @@ def build_reranker(
     reranker_type = config.get("type", "none")
     if reranker_type == "none":
         return None
-    if reranker_type == "feature":
-        model_path = _resolve_path(config["model_path"], project_root)
-        if not model_path.exists():
-            raise FileNotFoundError(
-                f"Chưa có feature reranker tại {model_path}. Hãy chạy lệnh train-feature trước."
-            )
-        return FeatureReranker(model_path)
     if reranker_type == "transformer":
         local_model = _resolve_path(config["model_path"], project_root)
         model_path = local_model if local_model.exists() else config["model_path"]

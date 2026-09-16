@@ -18,7 +18,7 @@ def run_cli(func: Callable[[Any], None], args: Any) -> None:
     """Bọc một lệnh CLI: bắt KeyboardInterrupt → log "dừng an toàn", exit 130.
 
     Cache ghi qua `write_atomic` (`.tmp` + `os.replace`) nên ngắt giữa chừng
-    không làm corrupt joblib/npz/JSONL/DuckDB.
+    không làm corrupt joblib/npz/JSONL.
     """
     logger = get_logger("cli")
     started = time.perf_counter()

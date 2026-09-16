@@ -6,8 +6,8 @@ pattern miss 02/09 — gold "văn bản hướng dẫn/sửa đổi" thua "văn 
 MỌI score channel 9-10/21 miss tuyệt đối; tín hiệu phân biệt nằm trong title:
 số hiệu được nhắc chéo + flag hướng dẫn/sửa đổi + vintage trong nhóm).
 Model file do step `train-ltr` train (OOF gate +0.3 ròng ĐẠT) và phân phối qua
-dataset out-rankings vào `artifacts/ltr_rerank.txt`; bật bằng config
-`reranker.ltr_model`.
+dataset out-rankings vào `artifacts/ltr_rerank_cross_fullv3.txt` (theo
+`production.yaml: ltr.save_model`); bật bằng config `reranker.ltr_model`.
 """
 
 from __future__ import annotations

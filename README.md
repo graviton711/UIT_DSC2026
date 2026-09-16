@@ -157,16 +157,18 @@ configs/                 production.yaml + smoke.yaml (chain 1), qa_*.yaml (chai
 data/legalir, legalqa/   Dữ liệu chính thức; sample/ là fixture smoke test
 src/legal/
   chunking/              Chunk + metadata
-  indexing/              Sparse (TF-IDF), dense (FAISS), chunk store (DuckDB)
+  indexing/              Sparse (TF-IDF), dense (FAISS)
   retrieval/             Retrieve + rerank + LTR + IR metrics/submission
   generation/            LLM answer + QA metrics/submission
   prompts/               Prompt YAML
   training/              Mining pairs + train reranker + SFT generator
   utils/                 Config, logging, data, io, text
 submissions/ir, qa/      Bài nộp
-scripts/                 split_dev.py, train_ltr.py, smoke_reproduce.py, eval_candidates_dev.py,
-                         llm_score_probe.py, llm_fixer_smoke.py,
+scripts/                 split_dev.py, train_ltr.py, smoke_reproduce.py, tune_ltr.py,
+                         check_ensemble_oof.py, mine_pairs.py, retrieve_candidates.py,
+                         score_zeroshot.py,
                          kaggle_cli.py + kaggle_runtime.py + kaggle_migrate.py (Kaggle — dev nội bộ)
+                         archive/ (code đóng sổ: LLM fixer/probe, bench dense, eval candidates)
 tests/                   Unit tests
 ```
 

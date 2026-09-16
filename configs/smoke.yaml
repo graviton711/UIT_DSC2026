@@ -40,9 +40,6 @@ retrieval:
     max_length: 512
     fusion: rrf
 
-indexing:
-  db_path: artifacts/smoke/index/legal.duckdb   # ChunkStore có unlink — tách db tránh đè index thật
-
 reranker:
   type: transformer
   model_path: artifacts/smoke/reranker-lora

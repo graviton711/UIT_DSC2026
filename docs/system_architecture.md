@@ -27,7 +27,7 @@ Tất cả module là submodule của một package `src/legal/`:
 ```text
 src/legal/
   chunking/     Chunk + metadata (parse link, match query)
-  indexing/     Sparse (TF-IDF joblib), dense (FAISS npz), chunk store (DuckDB)
+  indexing/     Sparse (TF-IDF joblib), dense (FAISS npz)
   retrieval/    Retrieve + rerank, IR metrics, IR submission
   generation/   LLM answer, QA metrics, QA submission
   prompts/      Prompt dạng YAML (RAG answer, instruction, rewrite query)
@@ -65,7 +65,6 @@ legal.utils  <-  legal.chunking  <-  legal.indexing  <-  legal.retrieval
   legal.indexing
   │  sparse.py  LexicalRetriever  (word+char TF-IDF, joblib cache)
   │  dense.py   DenseRetriever    (SentenceTransformer + FAISS, npz cache)
-  │  store.py   ChunkStore        (DuckDB: chunks + documents + metadata)
   │
   ▼
   legal.retrieval.ranking.HybridRanker
@@ -110,7 +109,6 @@ legal.utils  <-  legal.chunking  <-  legal.indexing  <-  legal.retrieval
 |---|---|
 | `sparse.py` | `LexicalRetriever` — word+char TF-IDF trên chunk, max-pooling về doc; inverted index reference + metadata; cache joblib theo fingerprint |
 | `dense.py` | `DenseRetriever` (SentenceTransformer+FAISS), `resolve_dense_config`; cache npz theo fingerprint |
-| `store.py` | `ChunkStore` — DuckDB chứa `documents` + `chunks` (+ metadata JSON); build theo fingerprint; query chunks theo doc_id, search metadata |
 
 Chung fingerprint từ `chunking.load_chunks` → artifact build trên Kaggle copy về local đều tái dùng.
 
@@ -119,19 +117,18 @@ Chung fingerprint từ `chunking.load_chunks` → artifact build trên Kaggle co
 | File | Trách nhiệm |
 |---|---|
 | `ranking.py` | `HybridRanker` — blend lexical+dense+reference+metadata, offset bảo toàn thứ tự candidate; nhận reranker qua DI; `_ltr_rescore` reorder head qua `LTRRescorer` |
-| `ltr.py` | `LTRRescorer` — booster LightGBM xếp lại head-40 candidates theo 23 features (6 scores + 11 `pair_features` + 6 cross-candidate hierarchy từ title), model flat qua `reranker.ltr_model`: `artifacts/ltr_rerank_cross_fullv3.txt` (OOF 0.9518) |
+| `ltr.py` | `LTRRescorer` — booster LightGBM xếp lại head-40 candidates theo 23 features (6 scores + 11 `pair_features` + 6 cross-candidate hierarchy từ title), model flat qua `reranker.ltr_model`: `artifacts/ltr_rerank_cross_fullv3.txt` (theo `production.yaml: ltr.save_model`; OOF champion cũ 0.9518) |
 | `rerank.py` | `pair_features` (11 đặc trưng) + `FEATURE_NAMES`, `FeatureReranker`, `TransformerReranker` (LoRA fine-tuned — production), `build_reranker` |
-| `evaluation.py` | `evaluate_rankings` — Recall/Precision top_k 1-5 (metric chính thức IR) |
+| `evaluation.py` | `evaluate_rankings` — Recall/Precision top_k 1-5 (metric chính thức IR); `rankings_to_submission`, `create_submission_files`, `validate_submission` (nguồn duy nhất — `submission.py` chỉ là shim re-export) |
 | `submission.py` | `rankings_to_submission`, `create_submission_files`, `validate_submission` (3-5 doc/câu) |
 
 ### `legal.generation` — LLM answer
 
 | File | Trách nhiệm |
 |---|---|
-| `pipeline.py` | `QAExample`/`Evidence`, `load_qa_examples`, `EvidenceRetriever` (`HybridRanker` + `best_passage`), `LegalQAPipeline` |
+| `pipeline.py` | `QAExample`/`Evidence`, `load_qa_examples`, `EvidenceRetriever` (`HybridRanker` + `best_passage`), `LegalQAPipeline`, `meteor_score`/`rouge_l_score`/`evaluate_answers` |
 | `answer.py` | `NearestAnswerMemory`, `ExtractiveAnswerGenerator`, `TransformersAnswerGenerator` |
-| `evaluation.py` | `meteor_score`, `rouge_l_score`, `evaluate_answers`, `load_submission_answers` |
-| `submission.py` | `answers_to_submission`, `create_submission_files`, `validate_submission` (answer string) |
+| `submission.py` | `answers_to_submission`, `create_submission_files`, `validate_submission` (answer string), `load_submission_answers` |
 
 ### `legal.prompts` — prompt dạng YAML
 
@@ -164,28 +161,23 @@ Chung fingerprint từ `chunking.load_chunks` → artifact build trên Kaggle co
 3. **`HybridRanker` là engine rank duy nhất** (retrieval/ranking.py). Nhận
    reranker qua DI từ `build_reranker`; công thức blend và offset bảo toàn thứ
    tự candidate giữ nguyên từ trước refactor → **accuracy không đổi**.
-4. **DuckDB là chunk store** (`indexing/store.py`): chunks + documents +
-   metadata vào db query được bằng SQL (filter metadata, lấy chunk theo doc_id,
-   debug). Dense vẫn FAISS npz, sparse vẫn joblib — storage engine không ảnh
-   hưởng accuracy vì công thức scoring giữ nguyên. Nếu muốn thử BM25 thật,
-   thêm `rank_bm25` vào `sparse.py` rồi A/B trên tập eval.
-5. **Prompt nằm trong YAML** (`prompts/*.yaml`), nạp qua `load_prompt` — sửa
+4. **Prompt nằm trong YAML** (`prompts/*.yaml`), nạp qua `load_prompt` — sửa
    prompt không cần sửa code.
-6. **Core không biết đường dẫn project**: `project_path` chỉ gọi ở CLI; các
-   module nhận `cache_dir`/`db_path` như tham số.
-7. **Schema config YAML không đổi** sau refactor — chỉ thay đường dẫn import.
-8. **Chunk-level retrieval** (chunking): passage thật trung bình ~39K chars
+5. **Core không biết đường dẫn project**: `project_path` chỉ gọi ở CLI; các
+   module nhận `cache_dir` như tham số.
+6. **Schema config YAML không đổi** sau refactor — chỉ thay đường dẫn import.
+7. **Chunk-level retrieval** (chunking): passage thật trung bình ~39K chars
    (max 538K) — TF-IDF/embedding trên toàn văn bản loãng và không khả thi.
    Mọi retriever dùng chung một tầng chunking + một fingerprint cache.
-9. **Logging chung + dừng an toàn**: console→stderr, stdout chỉ chứa JSON kết
+8. **Logging chung + dừng an toàn**: console→stderr, stdout chỉ chứa JSON kết
    quả; `Ctrl+C` → `utils.graceful.run_cli` bắt `KeyboardInterrupt`, log "dừng
    an toàn", exit 130. Cache ghi qua `write_atomic` (`.tmp` + `os.replace`).
-10. **GPU chạy trên Kaggle kernel qua `kaggle` CLI (WSL2)**: dense index,
+9. **GPU chạy trên Kaggle kernel qua `kaggle` CLI (WSL2)**: dense index,
     LoRA train, predict nặng chạy T4; code không biết Kaggle — chạy đúng
     `legal --task <t> <cmd>` như local; source nhúng base64 vào kernel script,
     data/artifacts trao đổi qua Kaggle datasets. Xem
     [Quy trình Kaggle](kaggle_workflow.md).
-11. **Constraint cuộc thi: TỔNG tham số toàn pipeline < 4B** (ràng buộc mọi
+10. **Constraint cuộc thi: TỔNG tham số toàn pipeline < 4B** (ràng buộc mọi
     lựa chọn model, cả 2 task):
 
     | Thành phần | Tham số |

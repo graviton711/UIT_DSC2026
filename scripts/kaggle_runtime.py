@@ -208,9 +208,9 @@ def setup_layout() -> None:
         source = find_input("legalir-out-index")
         if source is not None:
             extract_dataset_dir(source, PROJECT_DIR / "artifacts")
-            LOGGER.info("Copy out-index → artifacts/ (dense_cache + index)")
+            LOGGER.info("Copy out-index → artifacts/ (dense_cache)")
         else:
-            LOGGER.warning("Không mount được legalir-out-index — bắt đầu không có vector db")
+            LOGGER.warning("Không mount được legalir-out-index — bắt đầu không có dense index")
     if "out-lexical" in MOUNTS:
         source = find_input("legalir-out-lexical")
         if source is not None:
@@ -225,20 +225,6 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-pairs-v3 → artifacts/training_pairs_v3.jsonl")
         else:
             LOGGER.warning("Không mount được legalir-out-pairs-v3 — thiếu training pairs v3")
-    if "out-pairs-hybrid" in MOUNTS:
-        source = find_input("legalir-out-pairs-hybrid")
-        if source is not None:
-            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
-            LOGGER.info("Copy out-pairs-hybrid → artifacts/training_pairs_v3.jsonl")
-        else:
-            LOGGER.warning("Không mount được legalir-out-pairs-hybrid — thiếu stage-aware pairs")
-    if "out-pairs-v2" in MOUNTS:
-        source = find_input("legalir-out-pairs-v2")
-        if source is not None:
-            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
-            LOGGER.info("Copy out-pairs-v2 → artifacts/training_pairs_v3.jsonl")
-        else:
-            LOGGER.warning("Không mount được legalir-out-pairs-v2 — thiếu reranker-mined pairs")
     if "out-candidates" in MOUNTS:
         source = find_input("legalir-out-candidates")
         if source is not None:
@@ -257,7 +243,7 @@ def setup_layout() -> None:
         source = find_input("legalir-out-rankings")
         if source is not None:
             extract_dataset_dir(source, PROJECT_DIR / "artifacts")
-            LOGGER.info("Copy out-rankings → artifacts/ (rankings_dev_full.json + ltr_rerank.txt)")
+            LOGGER.info("Copy out-rankings → artifacts/ (rankings_dev_full.json + booster LTR)")
         else:
             LOGGER.warning("Không mount được legalir-out-rankings — thiếu rankings dump")
     if "out-reranker" in MOUNTS:
@@ -267,20 +253,6 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-reranker → artifacts/models/")
         else:
             LOGGER.warning("Không mount được legalir-out-reranker — bắt đầu không có model")
-    if "out-reranker-micro" in MOUNTS:
-        source = find_input("legalir-out-reranker-micro")
-        if source is not None:
-            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
-            LOGGER.info("Copy out-reranker-micro → artifacts/models/")
-        else:
-            LOGGER.warning("Không mount được legalir-out-reranker-micro — bắt đầu không có model micro")
-    if "out-reranker-micro-hybrid" in MOUNTS:
-        source = find_input("legalir-out-reranker-micro-hybrid")
-        if source is not None:
-            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
-            LOGGER.info("Copy out-reranker-micro-hybrid → artifacts/models/")
-        else:
-            LOGGER.warning("Không mount được legalir-out-reranker-micro-hybrid — bắt đầu không có model micro-hybrid")
     if "out-qa-generator" in MOUNTS:
         source = find_input("legalir-out-qa-generator")
         if source is not None:
@@ -331,7 +303,6 @@ def run_job() -> int:
     is_ltr = bool(ARGS) and ARGS[0] == "train-ltr"
     is_ltr_tune = bool(ARGS) and ARGS[0] == "tune-ltr"
     is_ens_check = bool(ARGS) and ARGS[0] == "check-ensemble-oof"
-    is_eval_candidates = bool(ARGS) and ARGS[0] == "eval-candidates-dev"
     is_retrieve_candidates = bool(ARGS) and ARGS[0] == "retrieve-candidates"
     is_score_zeroshot = bool(ARGS) and ARGS[0] == "score-zeroshot"
     is_mine_pairs = bool(ARGS) and ARGS[0] == "mine-pairs"
@@ -356,14 +327,6 @@ def run_job() -> int:
         command = [
             sys.executable,
             str(PROJECT_DIR / "scripts" / "check_ensemble_oof.py"),
-            *ARGS[1:],
-        ]
-    elif is_eval_candidates:
-        # Đo candidate recall dev 500 (sparse + hybrid cùng process) — script
-        # độc lập; args sau tên step truyền thẳng cho script.
-        command = [
-            sys.executable,
-            str(PROJECT_DIR / "scripts" / "eval_candidates_dev.py"),
             *ARGS[1:],
         ]
     elif is_retrieve_candidates:
@@ -402,20 +365,17 @@ def run_job() -> int:
 # phải sản phẩm của step, lần mount sau dataset cung cấp lại. collect_outputs
 # bỏ qua để pull chỉ tải sản phẩm thật (vài MB thay vì ~3.5GB dense/index).
 _MOUNT_SKIP: dict[str, tuple[str, ...]] = {
-    "out-index": ("dense_cache", "index"),
+    "out-index": ("dense_cache",),
     "out-lexical": ("dense_cache",),
     "out-pairs-v3": ("training_pairs_v3.jsonl",),
-    "out-pairs-hybrid": ("training_pairs_v3.jsonl",),
-    "out-pairs-v2": ("training_pairs_v3.jsonl",),
     "out-candidates": ("candidates_top40.jsonl",),
-    "out-scores": ("reranker_scores.jsonl",),
+    # out-scores không có consumer trong chain (diagnostic chạy tay) nên không
+    # skip — step nào mount nó trong tương lai thì thêm lại.
     # out-rankings KHÔNG skip (fix 14/09): dump + oof + booster chỉ ~6MB mà là
     # content thiết yếu — skip khiến step nào mount nó (train-ltr/tune) push
     # version mới LÀM RƠI dump/oof (version replace, không merge). Mọi step
     # mount out-rankings đều pass-through full content + products của mình.
     "out-reranker": ("models/reranker-lora",),
-    "out-reranker-micro": ("models/reranker-lora-micro",),
-    "out-reranker-micro-hybrid": ("models/reranker-lora-micro-hybrid",),
     "out-qa-generator": ("models/qa-lora",),
 }
 
@@ -506,12 +466,8 @@ def push_dataset(name: str) -> None:
         "out-index": "legalir-out-index",
         "out-lexical": "legalir-out-lexical",
         "out-pairs-v3": "legalir-out-pairs-v3",
-        "out-pairs-hybrid": "legalir-out-pairs-hybrid",
-        "out-pairs-v2": "legalir-out-pairs-v2",
         "out-rankings": "legalir-out-rankings",
         "out-reranker": "legalir-out-reranker",
-        "out-reranker-micro": "legalir-out-reranker-micro",
-        "out-reranker-micro-hybrid": "legalir-out-reranker-micro-hybrid",
         "out-qa-generator": "legalir-out-qa-generator",
         "out-candidates": "legalir-out-candidates",
         "out-scores": "legalir-out-scores",
@@ -528,9 +484,9 @@ def push_dataset(name: str) -> None:
 
     # Xác định nội dung cần push
     if name == "out-index":
-        sources = [OUTPUT_DIR / "artifacts" / d for d in ("dense_cache", "index")]
+        sources = [OUTPUT_DIR / "artifacts" / d for d in ("dense_cache",)]
         sources = [s for s in sources if s.is_dir()]
-        title = "LegalIR out-index (vector db)"
+        title = "LegalIR out-index (dense)"
     elif name == "out-rankings":
         # rankings_dev_full.json (dump champion) + booster LTR — push những
         # file nào đang tồn tại. Gate-1 eval push dump (booster chưa có);
@@ -554,28 +510,13 @@ def push_dataset(name: str) -> None:
         sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v3.jsonl"]
         sources = [s for s in sources if s.is_file()]
         title = "LegalIR reranker training pairs v3"
-    elif name == "out-pairs-hybrid":
-        sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v3.jsonl"]
-        sources = [s for s in sources if s.is_file()]
-        # Kaggle giới hạn title 6-50 ký tự (vụ fail 13/09: 63 ký tự).
-        title = "LegalIR pairs (hybrid candidates)"
-    elif name == "out-pairs-v2":
-        sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v3.jsonl"]
-        sources = [s for s in sources if s.is_file()]
-        title = "LegalIR reranker-mined pairs v2"
-    elif name == "out-reranker" or name == "out-reranker-micro" or name == "out-reranker-micro-hybrid":
+    elif name == "out-reranker":
         # Keep the dataset layout `models/reranker-lora/...`; mounting it into
         # PROJECT_DIR/artifacts restores the CLI path
         # `artifacts/models/reranker-lora` used by predict-ir-rerank.
         sources = [OUTPUT_DIR / "artifacts" / "models"]
         sources = [s for s in sources if s.is_dir()]
-        # Title RIÊNG mỗi loại (fix 14/09 — trước đây 5 slugs chung 1 title,
-        # nhìn UI không phân biệt được). Giữ ≤50 ký tự (guard Kaggle).
-        title = {
-            "out-reranker": "LegalIR reranker full-v3 (LoRA)",
-            "out-reranker-micro": "LegalIR reranker micro sparse (LoRA)",
-            "out-reranker-micro-hybrid": "LegalIR reranker micro hybrid (LoRA)",
-        }[name]
+        title = "LegalIR reranker full-v3 (LoRA)"
     elif name == "out-qa-generator":
         # Keep the dataset layout `models/qa-lora/...`; mounting it into
         # PROJECT_DIR/artifacts restores `artifacts/models/qa-lora`.

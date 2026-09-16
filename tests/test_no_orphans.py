@@ -33,7 +33,12 @@ MANUAL_TOOLS = {
 }
 
 # Datasets đã nghỉ hưu nhưng giữ trên Kaggle làm lịch sử (không step nào đụng).
-RETIRED_DATASETS: set[str] = set()
+RETIRED_DATASETS: set[str] = {
+    "out-pairs-v2",
+    "out-pairs-hybrid",
+    "out-reranker-micro",
+    "out-reranker-micro-hybrid",
+}
 
 
 def test_step_push_targets_exist_in_datasets() -> None:
@@ -54,6 +59,27 @@ def test_datasets_all_referenced_or_retired() -> None:
         assert f'"{name}"' in steps_text or name in RETIRED_DATASETS, (
             f"dataset {name} không step nào mount/push mà cũng không retired"
         )
+    for name in sorted(RETIRED_DATASETS):
+        assert name not in module.DATASETS, (
+            f"dataset {name} vừa retired vừa còn trong DATASETS"
+        )
+
+
+def test_step_groups_consistent_with_steps() -> None:
+    """STEP_GROUPS phải phủ đúng STEPS — không thừa key, không sót step."""
+    module = _load_cli()
+    assert set(module.STEP_GROUPS) == set(module.STEPS), (
+        f"STEP_GROUPS lệch STEPS: thừa={sorted(set(module.STEP_GROUPS) - set(module.STEPS))}, "
+        f"thiếu={sorted(set(module.STEPS) - set(module.STEP_GROUPS))}"
+    )
+    assert {"chain", "qa", "diagnostic"} <= set(module.STEP_GROUPS.values())
+
+
+def test_required_outputs_keys_are_steps() -> None:
+    """REQUIRED_OUTPUTS không được trỏ step đã xóa (mồ côi sau khi dọn legacy)."""
+    module = _load_cli()
+    orphans = sorted(set(module.REQUIRED_OUTPUTS) - set(module.STEPS))
+    assert not orphans, f"REQUIRED_OUTPUTS trỏ step không tồn tại: {orphans}"
 
 
 def test_scripts_all_referenced_or_archived() -> None:
@@ -87,3 +113,23 @@ def test_mount_skip_keys_all_mounted() -> None:
             mounted.add(mount)
     for key in sorted(keys):
         assert key in mounted, f"_MOUNT_SKIP[{key}] thừa — không step nào mount"
+
+
+def test_chain_mounts_match_producers() -> None:
+    """Khóa chain mounts: train-reranker ăn out-pairs-v3, mine không cần out-scores."""
+    module = _load_cli()
+    assert module.STEPS["train-reranker"][4] == ["data", "out-pairs-v3"]
+    assert module.STEPS["mine-pairs-v3"][4] == ["data", "out-candidates"]
+    # Mọi mount out-* trong CHAIN phải do step trước đó push (trừ data),
+    # hoặc do chính step đó push (pass-through như eval-full mount out-rankings).
+    pushed: set[str] = set()
+    for name in module.CHAIN:
+        mounts = module.STEPS[name][4] or []
+        push = module.STEPS[name][5]
+        for mount in mounts:
+            if mount != "data":
+                assert mount in pushed or mount == push, (
+                    f"step {name} mount {mount} chưa step nào push trước đó"
+                )
+        if isinstance(push, str):
+            pushed.add(push)

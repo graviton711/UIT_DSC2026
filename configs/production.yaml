@@ -6,7 +6,7 @@
 # Bước → section đọc:
 #   mine-negatives    → data + retrieval (mặc định sparse-only; thêm
 #                       --use-dense-positive để dùng dense consensus) + training.pairs_path
-#   index-dense       → data + retrieval.dense + indexing.db_path
+#   index-dense       → data + retrieval.dense
 #   train-transformer → training.* (LoRA full-v3, 1 epoch — 2-epoch overfit 13/09, revert)
 #   evaluate (dump)   → data.dev_questions + retrieval + reranker (ltr_model BỊ
 #                       code bỏ bắt buộc — dump luôn pre-LTR, so paired sạch)
@@ -34,17 +34,14 @@ retrieval:
     overlap_chars: 250
   max_word_features: 250000
   max_char_features: 350000
-  candidate_k: 250
+  candidate_k: 250         # pool first-stage toàn corpus (khác reranker.candidate_k=40 là head rerank)
   dense:
     enabled: true
     model: AITeamVN/Vietnamese_Embedding_v2
-    weight: 0.4            # fusion RRF query-time; index step không dùng weight
+    weight: 0.4            # chỉ dùng khi fusion=weighted; fusion=rrf hiện tại BỎ QUA weight
     batch_size: 64         # encode corpus (index step); query encode cùng giá trị — throughput knob
     max_length: 1024
-    fusion: rrf
-
-indexing:
-  db_path: artifacts/index/legal.duckdb
+    fusion: rrf            # rrf dùng hạng (k=60), weighted mới dùng dense.weight
 
 reranker:
   type: transformer

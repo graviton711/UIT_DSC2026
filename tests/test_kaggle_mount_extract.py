@@ -75,11 +75,11 @@ def test_out_index_hai_zip_rieng_biet(tmp_path):
     staged = tmp_path / "mount"
     staged.mkdir()
     _make_zip(staged / "dense_cache.zip", {"lexical_abc.joblib": "x"})
-    _make_zip(staged / "index.zip", {"legal.duckdb": "db"})
+    _make_zip(staged / "index.zip", {"chunks_abc.jsonl": "{}"})
     target = tmp_path / "artifacts"
     rt.extract_dataset_dir(staged, target)
     assert (target / "dense_cache" / "lexical_abc.joblib").is_file()
-    assert (target / "index" / "legal.duckdb").is_file()
+    assert (target / "index" / "chunks_abc.jsonl").is_file()
 
 
 def test_out_index_zip_giu_prefix(tmp_path):
@@ -87,11 +87,11 @@ def test_out_index_zip_giu_prefix(tmp_path):
     staged = tmp_path / "mount"
     staged.mkdir()
     _make_zip(staged / "dense_cache.zip", {"dense_cache/lexical_abc.joblib": "x"})
-    _make_zip(staged / "index.zip", {"index/legal.duckdb": "db"})
+    _make_zip(staged / "index.zip", {"index/chunks_abc.jsonl": "{}"})
     target = tmp_path / "artifacts"
     rt.extract_dataset_dir(staged, target)
     assert (target / "dense_cache" / "lexical_abc.joblib").is_file()
-    assert (target / "index" / "legal.duckdb").is_file()
+    assert (target / "index" / "chunks_abc.jsonl").is_file()
 
 
 def test_dir_thuong_khong_zip_giu_nguyen(tmp_path):

@@ -7,16 +7,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-import joblib
-import numpy as np
-from sklearn.linear_model import LogisticRegression
-
-from legal.retrieval.rerank import FEATURE_NAMES, pair_features
-from legal.utils.config import require_seed
-from legal.utils.models import Document, Question
-
-from .pairs import mine_training_pairs
-
 logger = logging.getLogger("legal.training.reranker")
 
 
@@ -54,47 +44,6 @@ def _cap_pairs_per_question(
         if neg_random_per_question is not None:
             kept.extend(random_neg[:neg_random_per_question])
     return kept
-
-
-def train_feature_reranker(
-    config: dict[str, Any],
-    documents: list[Document],
-    questions: list[Question],
-    output_path: str | Path,
-    negatives_per_query: int = 12,
-) -> dict[str, Any]:
-    records = mine_training_pairs(
-        config,
-        documents,
-        questions,
-        negatives_per_query=negatives_per_query,
-        random_negatives=2,
-    )
-    by_id = {document.document_id: document for document in documents}
-    features = np.vstack(
-        [
-            pair_features(row["query"], by_id[row["document_id"]], row["retrieval_score"])
-            for row in records
-        ]
-    )
-    labels = np.asarray([row["label"] for row in records], dtype=np.int64)
-    model = LogisticRegression(
-        C=1.0,
-        class_weight="balanced",
-        max_iter=2000,
-        random_state=require_seed(config),
-    )
-    model.fit(features, labels)
-    destination = Path(output_path)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "model": model,
-        "feature_names": FEATURE_NAMES,
-        "training_questions": len(questions),
-        "training_pairs": len(records),
-    }
-    joblib.dump(payload, destination, compress=3)
-    return {"questions": len(questions), "pairs": len(records), "features": features.shape[1]}
 
 
 def train_transformer_reranker(

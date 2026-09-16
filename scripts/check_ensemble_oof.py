@@ -33,6 +33,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import train_ltr as base
+
 from legal.retrieval.ltr import (
     cross_candidate_block,
     feature_names,

@@ -3,6 +3,12 @@
 Trình tự experiments từ 08/08 đến 02/09. Mỗi entry: date → thử gì → số liệu
 → kết luận. Số liệu chi tiết từng phép thử xem [benchmark.md](../benchmark.md).
 
+> **Lưu ý đọc:** tên step trong entry lịch sử (`mine-pairs-v3-hybrid`,
+> `train-reranker-micro*`, `dump-rankings-dev`, `out-reranker-micro`...) là
+> tên tại thời điểm chạy. Phần lớn đã bị gỡ khỏi `scripts/kaggle_cli.py` ngày
+> 16/09 khi dọn chain (chỉ còn 17 step: 8 chain + 3 qa + 6 diagnostic). Muốn
+> chạy lại phép thử cũ, lấy code từ git history trước commit dọn chain.
+
 ## 08/08 — 17/08: Foundation
 
 | Date | Experiment | Dev | Public | Lesson |
@@ -66,9 +72,9 @@ Trình tự experiments từ 08/08 đến 02/09. Mỗi entry: date → thử gì
 | 14/09 | check-ensemble redo đúng method (Burges 2011 + Cormack 2009) | — | — | Bản 1 dùng vote RRF hạng (sai method — RRF cho hệ heterogeneous, folds corr 0.96). Bản 2: mean vectors + minmax-mean arms. Số cũ −0.4 vứt |
 | 14/09 | ĐÓNG line champion: pairs fresh ≠ champion do corpus drift, không phải code | — | public 0.9307 (tune) | So files: counts/questions/pos-docs/queries identical; negs Jaccard 0.26; 1,064 shared triples lệch điểm tới 0.095 + code/config/tokenizer/chunking verify giống hệt ⇒ TF-IDF refit trên corpus đổi 17–26/08 (data/ gitignored). Tune public 0.9307 < 0.9343: selection bias best-of-60 ≈ +0.8 (median 0.9257 đã báo). Baseline reproduce được từ giờ: 0.9307. Champion + pairs 17/08 thành reference. Quy trình mới: pin data version mỗi run |
 | 14/09 | BUG out-rankings push làm rơi dump/oof (train-ltr v17 mất rankings_dev_full.json) | — | — | Root cause: _MOUNT_SKIP loại dump/oof khỏi collect → push zip OUTPUT (version replace). Fix: bỏ out-rankings khỏi skip + eval-chunkk5-full mount out-rankings (pass-through booster) + tune luôn ghi oof best-trial |
-| 14/09 | Dọn workflow: micro-dense slug riêng + comment dump-legacy + titles reranker riêng | — | — | train-reranker-micro-dense không còn đè slug micro chung; dump-rankings-dev comment đúng push=None; 5 slugs reranker title riêng (≤50 chars) |
+| 14/09 | Dọn workflow: micro-dense slug riêng + comment dump-legacy + titles reranker riêng | — | — | train-reranker-micro-dense không còn đè slug micro chung; dump-rankings-dev comment đúng push=None; 5 slugs reranker title riêng (≤50 chars). *(Các step/branch này đã gỡ 16/09 — xem ghi chú đầu file.)* |
 | 14/09 | Clean sweep: seed bắt buộc + RRF chung + archive LLM + xóa dense/VN/legacy + guard test | — | — | require_seed (rút default câm, --seed explicit ở micro), rrf_fuse chung + parity test, archive/ 2 scripts LLM + gỡ wiring + xóa test probe, xóa nhánh dense-positive/VN steps/bench-mine legacy + plumbing, titles local mirror, test_no_orphans vĩnh viễn. Net -196 dòng, pytest 123 xanh |
-| 13/09 | NHIỄM ARTIFACTS: `out-reranker` + `out-rankings` latest = bản 2-epoch | — | — | Code đã revert 1.0 nhưng weights còn 2-epoch. Chưa xử lý (việc trước mắt không đụng 2 datasets này). Restore khi tới v7: retrain 1 epoch 1 lần (~2.1h GPU) |
+| 13/09 | NHIỄM ARTIFACTS: `out-reranker` + `out-rankings` latest = bản 2-epoch | — | — | Code đã revert 1.0 nhưng weights còn 2-epoch. Chưa xử lý (việc trước mắt không đụng 2 datasets này). Restore khi tới v7: retrain 1 epoch 1 lần (~2.1h GPU). *(Ghi chú 16/09: `out-reranker`/`out-rankings` vẫn sống; các dataset micro đã retired.)* |
 
 ## Lessons xuyên suốt
 

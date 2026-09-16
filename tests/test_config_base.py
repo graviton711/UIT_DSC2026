@@ -78,7 +78,7 @@ def test_legacy_configs_preserved() -> None:
     """2 file biên bản giữ nguyên semantic cũ (sparse 0.8153 / hybrid 0.9277)."""
     sparse = load_config(ROOT / "configs/legacy_sparse.yaml")
     assert sparse["retrieval"]["dense"]["enabled"] is False
-    assert sparse["reranker"]["type"] == "feature"
+    assert sparse["reranker"]["type"] == "none"
     hybrid = load_config(ROOT / "configs/legacy_hybrid.yaml")
     assert hybrid["retrieval"]["dense"]["enabled"] is True
     assert hybrid["reranker"]["model_path"] == "artifacts/models/reranker-lora-micro"
@@ -102,7 +102,7 @@ def test_require_seed_fails_loud(tmp_path: Path) -> None:
         require_seed(load_config(tmp_path / "noseed.yaml"))
     with pytest.raises(ValueError, match="seed"):
         require_seed({})
-    with pytest.raises(ValueError, match="seed"):
+    with pytest.raises(TypeError, match="seed"):
         require_seed({"seed": "2026"})
-    with pytest.raises(ValueError, match="seed"):
+    with pytest.raises(TypeError, match="seed"):
         require_seed({"seed": True})

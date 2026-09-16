@@ -33,7 +33,6 @@ python scripts/kaggle_cli.py run score-zeroshot
 
 # Cách 2: chain tự động (fire-and-forget)
 python scripts/kaggle_cli.py run-chain
-python scripts/kaggle_cli.py run-chain --fast
 python scripts/kaggle_cli.py run-chain --from retrieve-candidates --to train-ltr
 ```
 
@@ -99,7 +98,7 @@ Mỗi step produce intermediate artifact riêng, fault domain tách rõ:
 |---|---|---|
 | `legalir-data` | data (legalir + legalqa) | local `push-dataset data` |
 | `legalir-out-lexical` | lexical TF-IDF joblib production (local + kernel push cùng nội dung) | kernel `index-lexical` |
-| `legalir-out-index` | dense cache + DuckDB index | kernel `index-dense` |
+| `legalir-out-index` | dense cache (FAISS npz) | kernel `index-dense` |
 | `legalir-out-candidates` | `candidates_top40.jsonl` (40 docs × 5 chunk/doc → 200/câu, MaxP window) | kernel `retrieve-candidates` |
 | `legalir-out-scores` | `reranker_scores.jsonl` (diagnostic 200/câu, DataParallel) — không chặn chain | `run score-zeroshot` riêng |
 | `legalir-out-pairs-v3` | `training_pairs_v3.jsonl` (doc-level 1 pos +5 hard) | kernel `mine-pairs-v3` |

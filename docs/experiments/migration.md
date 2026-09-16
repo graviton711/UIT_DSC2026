@@ -8,6 +8,9 @@ trên Kaggle — không upload lại qua mạng nhà.
 4/4 slugs đầy đủ: `legalir-data`, `legalir-out-index`, `legalir-out-lexical`,
 `legalir-out-reranker-micro`.
 
+> **Trạng thái 16/09:** `legalir-out-reranker-micro` đã retired (không step nào
+> mount/push); 3 slug còn lại vẫn dùng trong chain hiện tại.
+
 ## Setup
 
 1. `.env` local (acc đích) thêm token acc nguồn:

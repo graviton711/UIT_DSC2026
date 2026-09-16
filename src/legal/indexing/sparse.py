@@ -336,10 +336,3 @@ class LexicalRetriever:
         if self.metadata_active is None:
             raise RuntimeError("LexicalRetriever chưa được fit")
         return _metadata_scores_from_index(query, self.metadata_index, self.metadata_active)
-
-    # dead code — không còn caller sau khi bỏ `lexical.save` (14/09 dọn). Giữ
-    # stub để không gãy import nếu code ngoài gọi, nhưng mark deprecated.
-    def save(self, path: str | Path) -> None:  # pragma: no cover
-        destination = Path(path)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        joblib.dump(self, destination, compress=3)

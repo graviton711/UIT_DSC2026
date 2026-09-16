@@ -9,6 +9,6 @@ Chunk văn bản pháp luật + metadata có cấu trúc.
 | `passage.py` | `best_passage` — chọn passage tốt nhất cho query (dùng bởi reranker + evidence QA) |
 
 Input: `list[Document]` (+ params chunking). Output: `list[Chunk]` với
-fingerprint dùng chung cho cache lexical (joblib), dense (npz) và store (DuckDB).
+fingerprint dùng chung cho cache lexical (joblib) và dense (npz).
 
 Dependency: `legal.utils`.

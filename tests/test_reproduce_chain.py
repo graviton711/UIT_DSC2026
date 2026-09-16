@@ -103,10 +103,9 @@ def test_production_configs_exist(config_name: str) -> None:
 
 # Path output của smoke — KHÔNG được trùng artifact production. model_path kế
 # thừa từ base chỉ dùng bởi evaluate/predict (các config đó tự override);
-# train_ltr.py không đọc nó. db_path chỉ ghi bởi step index-dense.
+# train_ltr.py không đọc nó.
 SMOKE_OUTPUT_KEYS_BY_STEP = {
     "smoke.mine": [("training", "pairs_path")],
-    "smoke.index": [("indexing", "db_path")],
     "smoke.train": [("training", "output")],
     "smoke.preltr": [("output", "rankings_out")],
     "smoke.ltr": [("ltr", "rankings"), ("ltr", "save_model"), ("ltr", "oof_out")],
@@ -120,7 +119,6 @@ PRODUCTION_ARTIFACTS = {
     "artifacts/rankings_dev_full.json",
     "artifacts/ltr_rerank_cross_fullv3.txt",
     "artifacts/ltr_oof_orders.json",
-    "artifacts/index/legal.duckdb",
     "submissions/ir/submission.zip",
     "data/legalir/documents.json",
     "data/legalir/train.json",
@@ -147,7 +145,7 @@ def test_smoke_configs_do_not_clobber_production() -> None:
     config = load_config(ROOT / "configs/smoke.yaml")
     smoke_outputs = [
         ("training", "pairs_path"), ("training", "output"),
-        ("indexing", "db_path"), ("output", "rankings_out"),
+        ("output", "rankings_out"),
         ("output", "submission"), ("reranker", "model_path"),
         ("reranker", "ltr_model"), ("ltr", "rankings"),
         ("ltr", "save_model"), ("ltr", "oof_out"),
