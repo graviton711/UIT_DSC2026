@@ -18,16 +18,18 @@ python scripts/kaggle_cli.py push-dataset data
 ## Chain chính thức
 
 ```bash
-# Cách 1: chạy từng bước
+# Cách 1: chạy từng bước (chain chính — không qua score-zeroshot)
 python scripts/kaggle_cli.py run index-lexical
 python scripts/kaggle_cli.py run index-dense
 python scripts/kaggle_cli.py run retrieve-candidates
-python scripts/kaggle_cli.py run score-zeroshot
 python scripts/kaggle_cli.py run mine-pairs-v3
 python scripts/kaggle_cli.py run train-reranker
 python scripts/kaggle_cli.py run eval-ir-reranker-dev-maxp-hybrid-chunkk5-full
 python scripts/kaggle_cli.py run train-ltr
 python scripts/kaggle_cli.py run predict-ir-chunk-sparse-ltr-cross-full
+
+# Diagnostic tùy chọn (không chặn chain): đo confusion/re-rerank trên window 200/câu
+python scripts/kaggle_cli.py run score-zeroshot
 
 # Cách 2: chain tự động (fire-and-forget)
 python scripts/kaggle_cli.py run-chain
@@ -61,8 +63,8 @@ Mỗi lần `run <step>`:
 | `index-lexical` | CPU | data | Fit TF-IDF lexical index → push `out-lexical` |
 | `index-dense` | T4×2 | data, out-lexical | Encode corpus Vietnamese_Embedding_v2 max_length 1024 → push `out-index` |
 | `retrieve-candidates` | T4×2 | data, out-index, out-lexical | Retrieve **hybrid RRF** top-40 docs × top-5 chunks (mirrors serve: 40 docs × 5 chunk/doc → 200/câu, MaxP), Recall@40 doc-window → push `out-candidates` |
-| `score-zeroshot` | T4×2 | data, out-candidates | Zero-shot bge-reranker-v2-m3 (DataParallel khi 2×T4) trên 200/câu, Recall@40 reranked + confusion rate → push `out-scores` |
-| `mine-pairs-v3` | CPU | data, out-candidates, out-scores | Mine **reranker-centric** (pos=max reranker gold; negatives=reranker-ranked hard negatives) + PercPos, dedup → push `out-pairs-v3` |
+| `score-zeroshot` | T4×2 | data, out-candidates | *(diagnostic)* Zero-shot bge-reranker-v2-m3 (DataParallel) trên 200/câu |
+| `mine-pairs-v3` | CPU | data, out-candidates | Mine **doc-level retrieval-based semi-hard** (pos=gold doc max sparse; hard doc=non-gold `doc_rank>5` + `sparse<=0.95*pos`, random) → push `out-pairs-v3` |
 | `train-reranker` | T4×2 | data, out-pairs-v3 | LoRA bge-reranker-v2-m3, 1 epoch → push `out-reranker` |
 | `eval-...-chunkk5-full` | T4×2 | data, out-index, out-reranker, out-lexical, out-rankings | Gate 1 + dump rankings dev 500 → push `out-rankings` |
 | `train-ltr` | CPU | data, out-rankings | LightGBM OOF 5-fold, 23 features → push `out-rankings` |
