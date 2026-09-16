@@ -25,7 +25,6 @@ python scripts/kaggle_cli.py run retrieve-candidates
 python scripts/kaggle_cli.py run mine-pairs-v3
 python scripts/kaggle_cli.py run train-reranker
 python scripts/kaggle_cli.py run dump
-python scripts/kaggle_cli.py run train-ltr
 python scripts/kaggle_cli.py run predict
 
 # Diagnostic tùy chọn (không chặn chain):
@@ -34,7 +33,7 @@ python scripts/kaggle_cli.py run score-zeroshot    # đo confusion/re-rerank tr�
 
 # Cách 2: chain tự động (fire-and-forget)
 python scripts/kaggle_cli.py run-chain
-python scripts/kaggle_cli.py run-chain --from retrieve-candidates --to train-ltr
+python scripts/kaggle_cli.py run-chain --from retrieve-candidates --to predict
 ```
 
 ## Lệnh tiện ích
@@ -67,9 +66,8 @@ Mỗi lần `run <step>`:
 | `mine-pairs-v3` | CPU | data, out-candidates | Mine **doc-level retrieval-based semi-hard** (pos=gold doc max sparse; hard doc=non-gold `doc_rank>5` + `sparse<=0.95*pos`, random) → push `out-pairs-v3` |
 | `train-reranker` | T4×2 | data, out-pairs-v3 | LoRA bge-reranker-v2-m3, 1 epoch → push `out-reranker` |
 | `eval` | T4×2 | data, out-candidates, out-reranker | *(diagnostic)* Chấm lại reranker production trên candidate window có sẵn (**KHÔNG retrieve lại**) + quét `retrieval_blend` → `artifacts/eval_report.json` (không push) |
-| `dump` | T4×2 | data, out-index, out-reranker, out-lexical | Gate 1 + dump rankings dev 500 → push `out-rankings` (producer duy nhất, không self-mount) |
-| `train-ltr` | CPU | data, out-rankings | LightGBM OOF 5-fold, 23 features → push `out-ltr` (booster + oof) |
-| `predict` | T4×2 | data, out-index, out-lexical, out-reranker, out-ltr | Submission (booster từ out-ltr; không đọc dump) |
+| `dump` | T4×2 | data, out-index, out-reranker, out-lexical | Gate + dump rankings dev 500 → push `out-rankings` (producer duy nhất, không self-mount) |
+| `predict` | T4×2 | data, out-index, out-lexical, out-reranker | Submission rerank-only (LTR gỡ 16/09) |
 
 Mỗi step đều log recall nếu có:
 - `retrieve-candidates`: Recall@40 doc-window hybrid (đúng candidate set 40 docs, không phải pool toàn corpus) + Recall@5 doc-window, candidates/câu
@@ -107,7 +105,6 @@ Mỗi step produce intermediate artifact riêng, fault domain tách rõ:
 | `legalir-out-pairs-v3` | `training_pairs_v3.jsonl` (doc-level 1 pos +5 hard) | kernel `mine-pairs-v3` |
 | `legalir-out-reranker` | `models/reranker-lora/` (LoRA adapter) | kernel `train-reranker` |
 | `legalir-out-rankings` | `rankings_dev_full.json` (dump) | kernel `dump` (producer duy nhất) |
-| `legalir-out-ltr` | booster `ltr_rerank_cross_fullv3.txt` + `ltr_oof_orders.json` + tune report/params + `ltr_ensemble_fullv3/` | kernel `train-ltr` + `train-ltr-tune` |
 
 ### Lưu ý mount (bug 15/09)
 

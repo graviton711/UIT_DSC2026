@@ -8,18 +8,16 @@
 #                       --use-dense-positive để dùng dense consensus) + training.pairs_path
 #   index-dense       → data + retrieval.dense
 #   train-transformer → training.* (LoRA full-v3, 1 epoch — 2-epoch overfit 13/09, revert)
-#   evaluate (dump)   → data.dev_questions + retrieval + reranker (ltr_model BỊ
-#                       code bỏ bắt buộc — dump luôn pre-LTR, so paired sạch)
+#   evaluate (dump)   → data.dev_questions + retrieval + reranker
 #                       + output.rankings_out
-#   train_ltr.py      → data.dev_questions + ltr.*
-#   predict/validate  → tất cả + reranker.ltr_model + output.submission
+#   predict/validate  → retrieval + reranker + output.* (LTR gỡ 16/09)
 # =====================================================================================
 seed: 2026
 
 data:
   documents: data/legalir/selected_contexts
   train_questions: data/legalir/train.json        # mine trên FULL train.json 7.000 câu, thứ tự gốc (đúng protocol mine gốc 17/08); dev loại ở tầng pairs qua training.exclude_dev
-  dev_questions: data/legalir/dev_500.json        # gate + dump rankings + train LTR + exclude_dev của mine
+  dev_questions: data/legalir/dev_500.json        # gate + dump rankings + exclude_dev của mine
   test_questions: data/legalir/public_test/public-official.json
 
 retrieval:
@@ -51,7 +49,6 @@ reranker:
   max_length: 2048
   chunk_k: 5
   retrieval_blend: 0.25
-  ltr_model: artifacts/ltr_rerank_cross_fullv3.txt   # chỉ predict đọc; evaluate tự bỏ (pre-LTR)
 
 training:
   pairs_path: artifacts/training_pairs_v3.jsonl    # output của mine-negatives, input của train
@@ -72,13 +69,6 @@ training:
   pos_per_question: 1
   neg_hard_per_question: 5
   neg_random_per_question: 0
-
-ltr:
-  rankings: artifacts/rankings_dev_full.json       # dump của bước evaluate
-  save_model: artifacts/ltr_rerank_cross_fullv3.txt
-  oof_out: artifacts/ltr_oof_orders.json           # bản đồ miss OOF (đầu vào LLM fixer)
-  cross_variant: v3
-  folds: 5
 
 output:
   rankings_out: artifacts/rankings_dev_full.json

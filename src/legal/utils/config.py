@@ -12,8 +12,8 @@ import yaml
 # defaults (config gộp 1-file-per-profile: sai key = sai pipeline).
 KNOWN_TOP_LEVEL_KEYS = frozenset(
     {"seed", "logging", "data", "retrieval", "reranker", "training",
-     "ltr", "generation", "memory", "output"}
-)
+     "generation", "memory", "output"}
+)  # "ltr" gỡ 16/09 — section ltr.* cũ giờ fail-loud như typo
 
 DEFAULT_CONFIG: dict[str, Any] = {
     # KHÔNG có "seed" ở đây (fix 14/09): seed là load-bearing, default câm

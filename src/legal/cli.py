@@ -415,13 +415,7 @@ def command_ir_evaluate(args) -> None:
     parallel = int(getattr(args, "parallel", 1) or 1)
     shard_count = int(getattr(args, "shard_count", 1) or 1)
     config = load_config(args.config, args.override)
-    # Dump/evaluate luôn pre-LTR: gate paired so pre-LTR vs OOF — nếu lọt
-    # ltr_model thì dump là post-LTR và mọi số gate sai lệch. Vào code thay vì
-    # tin config (config gộp production.yaml chứa ltr_model cho predict).
-    popped_ltr = config.get("reranker", {}).pop("ltr_model", None)
     logger = _setup_logging(config)
-    if popped_ltr:
-        logger.info("Evaluate/dump pre-LTR — bỏ reranker.ltr_model=%s", popped_ltr)
     documents = _load_documents(config)
     questions_arg = args.questions or config.get("data", {}).get("dev_questions")
     if questions_arg:

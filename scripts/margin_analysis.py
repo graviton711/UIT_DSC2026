@@ -113,8 +113,8 @@ def main() -> None:
     logger = get_logger("margin")
 
     config = load_config(ROOT / args.config, [])
-    rankings_path = args.rankings or (config.get("ltr", {}) or {}).get(
-        "rankings", "artifacts/rankings_dev_full.json"
+    rankings_path = args.rankings or (config.get("output", {}) or {}).get(
+        "rankings_out", "artifacts/rankings_dev_full.json"
     )
     questions_path = args.questions or config.get("data", {}).get(
         "dev_questions", "data/legalir/dev_500.json"

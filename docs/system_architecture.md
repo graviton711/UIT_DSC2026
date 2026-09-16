@@ -116,8 +116,7 @@ Chung fingerprint từ `chunking.load_chunks` → artifact build trên Kaggle co
 
 | File | Trách nhiệm |
 |---|---|
-| `ranking.py` | `HybridRanker` — blend lexical+dense+reference+metadata, offset bảo toàn thứ tự candidate; nhận reranker qua DI; `_ltr_rescore` reorder head qua `LTRRescorer` |
-| `ltr.py` | `LTRRescorer` — booster LightGBM xếp lại head-40 candidates theo 23 features (6 scores + 11 `pair_features` + 6 cross-candidate hierarchy từ title), model flat qua `reranker.ltr_model`: `artifacts/ltr_rerank_cross_fullv3.txt` (theo `production.yaml: ltr.save_model`; OOF champion cũ 0.9518) |
+| `ranking.py` | `HybridRanker` — blend lexical+dense+reference+metadata, offset bảo toàn thứ tự candidate; nhận reranker qua DI (LTR gỡ 16/09 — rerank-only) |
 | `rerank.py` | `pair_features` (11 đặc trưng) + `FEATURE_NAMES`, `TransformerReranker` (LoRA fine-tuned — production), `build_reranker` |
 | `evaluation.py` | `evaluate_rankings` — Recall/Precision top_k 1-5 (metric chính thức IR); `rankings_to_submission`, `create_submission_files`, `validate_submission` (nguồn duy nhất — `submission.py` chỉ là shim re-export) |
 | `submission.py` | `rankings_to_submission`, `create_submission_files`, `validate_submission` (3-5 doc/câu) |
@@ -184,7 +183,6 @@ Chung fingerprint từ `chunking.load_chunks` → artifact build trên Kaggle co
     |---|---|
     | Reranker (bge-reranker-v2-m3 + LoRA) | ~568M |
     | Dense embedder (AITeamVN/Vietnamese_Embedding_v2) | ~568M |
-    | LTR LightGBM | ~0 |
     | **Đã dùng** | **~1.14B** |
     | **Còn dư cho model bổ sung (LLM fixer, QA generator, rewriter...)** | **≤ ~2.86B** |
 

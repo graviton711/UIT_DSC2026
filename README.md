@@ -50,8 +50,8 @@ một phần nhỏ **data thật** (fixture seed 2026: ~104 docs, 60 train, 20 t
 uv run python scripts/smoke_reproduce.py
 ```
 
-Trích fixture → chạy đúng 7 bước chain (split → mine → index → train LoRA 20
-steps → evaluate → LTR → predict + validate) — tất cả dùng chung
+Trích fixture → chạy đúng 6 bước chain (split → mine → index → train LoRA 20
+steps → evaluate → predict + validate) — tất cả dùng chung
 `configs/smoke.yaml`, mỗi bước đọc đúng section của mình; cùng hyperparams
 semantic với production, chỉ đổi data + max_steps + rerank batch/length (GPU
 4GB). Mọi artifact vào `artifacts/smoke*/` + `submissions/ir/submission_smoke.zip`
@@ -60,7 +60,7 @@ semantic với production, chỉ đổi data + max_steps + rerank batch/length (
 
 ## 3. Reproduce Task 1 — từ data đến submission.zip
 
-Chain đầy đủ **chỉ từ data BTC**, khớp submission baseline hiện tại (public ≈0.930). Tổng ~8-9h trên T4×2.
+Chain đầy đủ **chỉ từ data BTC**, rerank-only (LTR gỡ 16/09). Tổng ~8-9h trên T4×2.
 
 ### Bước 0 — Tách dev set (CPU, vài giây)
 
@@ -68,7 +68,7 @@ Chain đầy đủ **chỉ từ data BTC**, khớp submission baseline hiện t�
 uv run python scripts/split_dev.py
 ```
 
-Sinh `data/legalir/dev_500.json` (500 câu — đo gate, đầu vào LTR, và
+Sinh `data/legalir/dev_500.json` (500 câu — đo gate và
 `training.exclude_dev` của mine) — shuffle seed 2026, deterministic.
 
 ### Bước 1 — Mine training pairs (CPU, ~10')
@@ -102,30 +102,22 @@ uv run legal --task ir train-transformer --config configs/production.yaml
 
 2 GPU: chạy qua `accelerate launch -m legal.cli --task ir train-transformer --config configs/production.yaml` (DDP effective batch 16).
 
-### Bước 4 — Gate 1 + dump rankings (GPU, ~1h)
+### Bước 4 — Gate + dump rankings (GPU, ~1h)
 
 ```powershell
 uv run legal --task ir evaluate --config configs/production.yaml
 ```
 
-Kỳ vọng: **dev pre-LTR Recall@5 ≈ 0.9197** (chain champion cũ 0.9177 — xem timeline 14/09); dump `rankings_dev_full.json` tự ghi theo config — đầu vào LTR.
+Kỳ vọng: **dev Recall@5 ≈ 0.9127** (đo 16/09 trên dump tươi); dump `rankings_dev_full.json` tự ghi theo config.
 
-### Bước 5 — Train LTR combiner (CPU, ~15')
-
-```powershell
-uv run python scripts/train_ltr.py --config configs/production.yaml
-```
-
-Kỳ vọng: **OOF subset ≈ 0.9457 (honest ≈ 0.9287)** (in ra cuối log; booster ghi `ltr_rerank_cross_fullv3.txt` theo config; lần đầu có feature cache ~11'). Số champion cũ OOF 0.9518 không còn đạt được từ data hiện tại.
-
-### Bước 6 — Predict + validate (GPU, ~1.5-2h)
+### Bước 5 — Predict + validate (GPU, ~1.5-2h)
 
 ```powershell
 uv run legal --task ir predict --config configs/production.yaml
 uv run legal --task ir validate --config configs/production.yaml
 ```
 
-Kỳ vọng: `submissions/ir/submission.zip` khớp **public Recall ≈ 0.930** (đo 0.9307 bản tune 14/09; chain incumbent tương đương ± noise — xem [docs/benchmark.md](docs/benchmark.md)). Schema + cảnh báo chấm 0: [docs/submission_guide.md](docs/submission_guide.md).
+Kỳ vọng: `submissions/ir/submission.zip` hợp lệ (schema + cảnh báo chấm 0: [docs/submission_guide.md](docs/submission_guide.md)). Public chưa đo lại sau khi gỡ LTR 16/09 — số tune cũ 0.9307 không còn áp dụng (xem [docs/benchmark.md](docs/benchmark.md)).
 
 ## 4. Reproduce Task 2 — LegalQA
 
@@ -158,15 +150,15 @@ data/legalir, legalqa/   Dữ liệu chính thức; sample/ là fixture smoke te
 src/legal/
   chunking/              Chunk + metadata
   indexing/              Sparse (TF-IDF), dense (FAISS)
-  retrieval/             Retrieve + rerank + LTR + IR metrics/submission
+  retrieval/             Retrieve + rerank + IR metrics/submission
   generation/            LLM answer + QA metrics/submission
   prompts/               Prompt YAML
   training/              Mining pairs + train reranker + SFT generator
   utils/                 Config, logging, data, io, text
 submissions/ir, qa/      Bài nộp
-scripts/                 split_dev.py, train_ltr.py, smoke_reproduce.py, tune_ltr.py,
-                         check_ensemble_oof.py, mine_pairs.py, retrieve_candidates.py,
-                         score_zeroshot.py,
+scripts/                 split_dev.py, smoke_reproduce.py, mine_pairs.py,
+                         retrieve_candidates.py, score_zeroshot.py, margin_analysis.py,
+                         eval_candidates.py,
                          kaggle_cli.py + kaggle_runtime.py + kaggle_migrate.py (Kaggle — dev nội bộ)
                          archive/ (code đóng sổ: LLM fixer/probe, bench dense, eval candidates)
 tests/                   Unit tests

@@ -55,7 +55,7 @@ def test_production_bit_identical_to_champion_chain() -> None:
     assert reranker["max_length"] == 2048
     assert reranker["retrieval_blend"] == 0.25
     assert reranker["chunk_k"] == 5
-    assert reranker["ltr_model"] == "artifacts/ltr_rerank_cross_fullv3.txt"
+    assert "ltr_model" not in reranker  # LTR gỡ 16/09 — rerank-only
     assert dense["enabled"] is True
     assert dense["model"] == "AITeamVN/Vietnamese_Embedding_v2"
     assert dense["fusion"] == "rrf"
@@ -65,11 +65,10 @@ def test_production_bit_identical_to_champion_chain() -> None:
     assert config["data"]["documents"] == "data/legalir/selected_contexts"
     assert config["data"]["train_questions"] == "data/legalir/train.json"
     assert config["data"]["dev_questions"] == "data/legalir/dev_500.json"
-    # LTR + training + output đúng production
+    # training + output đúng production (LTR gỡ 16/09 — cấm key ltr.* trở lại)
+    assert "ltr" not in config
     assert config["training"]["max_steps"] == 2351
     assert config["training"]["pairs_path"] == "artifacts/training_pairs_v3.jsonl"
-    assert config["ltr"]["rankings"] == "artifacts/rankings_dev_full.json"
-    assert config["ltr"]["cross_variant"] == "v3"
     assert config["output"]["rankings_out"] == "artifacts/rankings_dev_full.json"
     assert config["output"]["submission"] == "submissions/ir/submission.zip"
 

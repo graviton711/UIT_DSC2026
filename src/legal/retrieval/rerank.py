@@ -36,7 +36,7 @@ _DOC_FEATURE_CACHE: dict[str, tuple] = {}
 def _doc_static_features(document: Document) -> tuple:
     """Phần feature KHÔNG phụ thuộc query — cache theo document_id.
 
-    pair_features được gọi ~20K lần trên ~6K docs unique (dump LTR):
+    pair_features được gọi ~20K lần trên ~6K docs unique (mỗi dump):
     extract_references quét toàn văn 3 lần/call (2 lần qua searchable property
     join lại mỗi lần truy cập) là chi phí chủ đạo. Memoization thuần — kết
     quả giống hệt. Không cache token set toàn văn (RAM quá lớn cho 6K docs).

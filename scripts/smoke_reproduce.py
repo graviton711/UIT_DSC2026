@@ -43,9 +43,7 @@ STEPS = [
     ("train-transformer", [sys.executable, "-m", "legal.cli", "--task", "ir",
                            "train-transformer", "--config", "configs/smoke.yaml"]),
     ("evaluate", [sys.executable, "-m", "legal.cli", "--task", "ir",
-                  "evaluate", "--config", "configs/smoke.yaml"]),
-    ("train-ltr", [sys.executable, "scripts/train_ltr.py",
-                   "--config", "configs/smoke.yaml"]),
+                   "evaluate", "--config", "configs/smoke.yaml"]),
     ("predict", [sys.executable, "-m", "legal.cli", "--task", "ir",
                  "predict", "--config", "configs/smoke.yaml"]),
     ("validate", [sys.executable, "-m", "legal.cli", "--task", "ir",
@@ -123,7 +121,6 @@ def verify() -> None:
     checks = {
         "pairs": ROOT / "artifacts/smoke/pairs.jsonl",
         "adapter": ROOT / "artifacts/smoke/reranker-lora/adapter_model.safetensors",
-        "booster": ROOT / "artifacts/smoke/ltr_rerank.txt",
         "dump": ROOT / "artifacts/smoke/rankings_dev_full.json",
         "submission": ROOT / "submissions/ir/submission_smoke.zip",
     }
@@ -137,7 +134,7 @@ def verify() -> None:
         submission = json.loads(archive.read("submission.json"))
     assert len(submission) == N_TEST, f"submission {len(submission)} câu != {N_TEST}"
     assert all(1 <= len(docs) <= 5 for docs in submission.values())
-    print("\n[VERIFY] OK — pairs/adapter/booster/dump/submission đầy đủ, "
+    print("\n[VERIFY] OK — pairs/adapter/dump/submission đầy đủ, "
           f"dump={DEV_SIZE} câu, submission={N_TEST} câu × ≤5 docs")
     print("Recall smoke (chỉ eyeball — corpus 40 docs nên recall cao tự nhiên):")
     dev = json.loads((SMOKE / "dev_20.json").read_text(encoding="utf-8"))

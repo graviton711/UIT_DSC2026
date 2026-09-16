@@ -120,9 +120,9 @@ def test_chain_mounts_match_producers() -> None:
     module = _load_cli()
     assert module.STEPS["train-reranker"][4] == ["data", "out-pairs-v3"]
     assert module.STEPS["mine-pairs-v3"][4] == ["data", "out-candidates"]
-    # Mọi mount out-* trong CHAIN phải do step trước đó push (trừ data),
-    # hoặc do chính step đó push (pass-through — hết trong CHAIN sau tách
-    # out-ltr 16/09; chỉ train-ltr-tune ngoài chain còn pass-through).
+    # Mọi mount out-* trong CHAIN phải do step trước đó push (trừ data).
+    # Pass-through/self-mount gỡ sạch 16/09 cùng LTR — mount nào không đọc
+    # là dep giả, cấm trở lại.
     pushed: set[str] = set()
     for name in module.CHAIN:
         mounts = module.STEPS[name][4] or []

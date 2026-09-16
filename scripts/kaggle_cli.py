@@ -17,7 +17,7 @@ cmd: run <step> [--push-only] | run-chain [--from X --to Y] | push-dataset <name
 Step chia 3 nhóm theo `STEP_GROUPS` (chỉ chain chạy qua `run-chain`; qa/diagnostic
 chạy tay `run <step>`). Chain chính thức (data → submission, T4×2):
 index-lexical → index-dense → retrieve-candidates → mine-pairs-v3 → train-reranker →
-dump (gate 1) → train-ltr → predict.
+dump (gate 1) → predict. (LTR gỡ 16/09 — chain rerank-only)
 Chi tiết: docs/kaggle_workflow.md.
 """
 
@@ -111,7 +111,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         # full-v3): eval dev 500 pre-LTR + dump 6 scores×40 candidates với TÊN
         # CHUẨN rankings_dev_full.json — dump luôn sinh bởi adapter full-v3,
         # khớp phân phối predict (bài học 02/09: dump micro + predict full là
-        # lệch phân phối). Tự push out-rankings cho train-ltr.
+        # lệch phân phối). Tự push out-rankings (lưu dump cho margin/confuser analysis).
         "ir",
         (
             "evaluate --config configs/production.yaml "
@@ -122,34 +122,18 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         3,
         True,
         # out-lexical: cache TF-IDF — skip fit ~10-12'/shard.
-        # out-rankings KHÔNG mount (tách 16/09: dump là producer duy nhất,
-        # booster/oof sống ở out-ltr — không còn pass-through, không bootstrap).
         ["data", "out-index", "out-reranker", "out-lexical"],
         "out-rankings",
     ),
-    "train-ltr": (
-        # LTR combiner - LightGBM OOF 5-fold trên rankings dump (CPU kernel,
-        # không tốn quota GPU). Push out-ltr (booster + oof mới) để predict
-        # mount. Đọc out-rankings là dep thật — thiếu dump thì chặn.
-        "ir",
-        "train-ltr --config configs/production.yaml",
-        3,
-        False,
-        ["data", "out-rankings"],
-        "out-ltr",
-    ),
     "predict": (
-        # Submission full-v3-sạch: adapter reranker-lora (1 epoch, dev pre-LTR
-        # 0.9177 vs 0.9067) + booster LTR trên dump mới (OOF 0.9518 vs 0.9477).
-        # Gate 2 PASS 02/09. out-ltr phải chứa ltr_rerank_cross_fullv3.txt.
-        # Config production.yaml (reranker + ltr_model) — dùng chung local.
-        # KHÔNG mount out-rankings (tách 16/09): predict chỉ đọc booster từ
-        # out-ltr, không đọc dump — mount thừa là dep giả (pattern rác eval cũ).
+        # Submission rerank-only (LTR gỡ 16/09): adapter reranker-lora 1 epoch,
+        # dev pre-LTR 0.9127 đo trên dump tươi.
+        # Config production.yaml — dùng chung local.
         "ir",
         "predict --config configs/production.yaml --parallel 2",
         8,
         True,
-        ["data", "out-index", "out-lexical", "out-reranker", "out-ltr"],
+        ["data", "out-index", "out-lexical", "out-reranker"],
         None,
     ),
     "prepare-sft": (
@@ -207,10 +191,10 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         "out-scores",
     ),
     
-    "audit-ir-dev-ltr": (
-        # Re-audit dev 500 dưới ĐÚNG pipeline production (adapter full-v3 + LTR
-        # booster) — bản đồ miss còn lại (outside / rank_6_20 / rank_21_40) để
-        # quyết định lever kế tiếp. Config production.yaml dùng chung local.
+    "audit-ir-dev": (
+        # Re-audit dev 500 dưới ĐÚNG pipeline production (adapter full-v3,
+        # LTR gỡ 16/09) — bản đồ miss còn lại (outside / rank_6_20 /
+        # rank_21_40) để quyết định lever kế tiếp. Config production dùng chung.
         "ir",
         (
             "audit --config configs/production.yaml "
@@ -220,34 +204,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ),
         3,
         True,
-        # KHÔNG mount out-rankings: audit chạy pipeline production (adapter +
-        # booster), không đọc dump — mount thừa là dep giả.
-        ["data", "out-index", "out-lexical", "out-reranker", "out-ltr"],
-        None,
-    ),
-    "train-ltr-tune": (
-        # One-shot tune + final (CPU): random search 60 trials hyperparams
-        # (objective/rounds/lr/leaves/min_data/fractions/reg) trên OOF-honest,
-        # adopt gate +0.3 & lost<=6. Fail → giữ booster cũ, chỉ ghi tune report.
-        # Đậu → drop-in booster + fold models ensemble (dormant) + params json.
-        "ir",
-        "tune-ltr --config configs/production.yaml --trials 60",
-        3,
-        False,
-        # out-ltr mount để pass-through booster/oof cũ (push replace-all;
-        # fail gate vẫn giữ booster cũ + ghi tune report).
-        ["data", "out-rankings", "out-ltr"],
-        "out-ltr",
-    ),
-    "check-ensemble-oof": (
-        # Kiểm chứng ensemble (CPU, push None — chỉ đọc): repeated-CV seeds
-        # mới với best params + fold-agreement trên folds đã ship. Chạy sau
-        # clear-state để không tranh tracking (predict manual pull).
-        "ir",
-        "check-ensemble-oof --config configs/production.yaml",
-        3,
-        False,
-        ["data", "out-rankings", "out-ltr"],
+        ["data", "out-index", "out-lexical", "out-reranker"],
         None,
     ),
     "migrate-datasets": (
@@ -270,7 +227,6 @@ STEP_GROUPS: dict[str, str] = {
     "mine-pairs-v3": "chain",
     "train-reranker": "chain",
     "dump": "chain",
-    "train-ltr": "chain",
     "predict": "chain",
     "prepare-sft": "qa",
     "train-generator": "qa",
@@ -278,9 +234,7 @@ STEP_GROUPS: dict[str, str] = {
     "eval": "diagnostic",
     "score-zeroshot": "diagnostic",
     
-    "audit-ir-dev-ltr": "diagnostic",
-    "train-ltr-tune": "diagnostic",
-    "check-ensemble-oof": "diagnostic",
+    "audit-ir-dev": "diagnostic",
     "migrate-datasets": "diagnostic",
 }
 
@@ -326,18 +280,6 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
         "legalir-out-rankings",
         [ROOT / "artifacts" / "rankings_dev_full.json"],
     ),
-    # Booster/oof/tune — producer train-ltr + train-ltr-tune (tune pass-through
-    # booster cũ; mirror kaggle_runtime.push_dataset).
-    "out-ltr": (
-        "legalir-out-ltr",
-        [
-            ROOT / "artifacts" / "ltr_rerank_cross_fullv3.txt",
-            ROOT / "artifacts" / "ltr_oof_orders.json",
-            ROOT / "artifacts" / "ltr_tune_report.json",
-            ROOT / "artifacts" / "ltr_tune_best.json",
-            ROOT / "artifacts" / "ltr_ensemble_fullv3",
-        ],
-    ),
 }
 
 
@@ -347,7 +289,6 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
 DATASET_TITLES: dict[str, str] = {
     "out-index": "LegalIR out-index (dense)",
     "out-rankings": "LegalIR out-rankings",
-    "out-ltr": "LegalIR out-ltr (LTR booster)",
     "out-pairs-v3": "LegalIR reranker training pairs v3",
     "out-reranker": "LegalIR reranker full-v3 (LoRA)",
     "out-qa-generator": "LegalIR QA generator (LoRA Qwen3-1.7B)",
@@ -363,14 +304,10 @@ REQUIRED_OUTPUTS: dict[str, tuple[str, ...]] = {
     "mine-pairs-v3": ("artifacts/training_pairs_v3.jsonl",),
     "train-reranker": ("artifacts/models/reranker-lora/adapter_config.json",),
     "dump": ("artifacts/rankings_dev_full.json",),
-    # production.yaml ltr.save_model — booster champion fullv3 (không phải ltr_rerank.txt cũ)
-    "train-ltr": ("artifacts/ltr_rerank_cross_fullv3.txt",),
-    "train-ltr-tune": ("artifacts/ltr_tune_report.json",),
-    "check-ensemble-oof": ("artifacts/ensemble_check_report.json",),
-    
+
     "retrieve-candidates": ("artifacts/candidates_top40.jsonl",),
     "score-zeroshot": ("artifacts/reranker_scores.jsonl",),
-    "audit-ir-dev-ltr": ("artifacts/audit_ltr/report.json",),
+    "audit-ir-dev": ("artifacts/audit_ltr/report.json",),
 }
 
 

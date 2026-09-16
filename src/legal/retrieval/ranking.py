@@ -59,22 +59,9 @@ class HybridRanker:
         self.reranker_config = config.get("reranker", {})
         self.chunk_selection = str(self.reranker_config.get("chunk_selection", "sparse"))
         self.documents_by_id = {document.document_id: document for document in documents}
-        self.ltr = None
-        ltr_model = self.reranker_config.get("ltr_model")
-        reranker_type = self.reranker_config.get("type", "none")
-        if ltr_model and reranker_type != "none":
-            # Import muộn — tránh kéo lightgbm vào các pipeline không dùng LTR.
-            from legal.retrieval.ltr import LTRRescorer
-            from legal.utils.config import project_path
-
-            ltr_path = project_path(config, ltr_model)
-            if not Path(ltr_path).is_file():
-                raise FileNotFoundError(f"reranker.ltr_model không tồn tại: {ltr_path}")
-            self.ltr = LTRRescorer(ltr_path)
         self._stage_times: dict[str, float] = {
             "score_all": 0.0,
             "rerank": 0.0,
-            "ltr": 0.0,
         }
 
     def _retrieval_scores(self, query: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -177,25 +164,7 @@ class HybridRanker:
             )
             for index in order
         ]
-        if self.ltr is not None:
-            ranked = self._ltr_rescore(query, ranked)
         return ranked
-
-    def _ltr_rescore(
-        self, query: str, ranked: list[RankedDocument]
-    ) -> list[RankedDocument]:
-        """Xếp lại head candidates bằng LTR, tail giữ nguyên thứ tự.
-
-        head = top `ltr_candidate_k` (mặc định 40 — khớp số rows/câu trong
-        rankings dump mà model được train). Chỉ REORDER, không đổi score.
-        """
-        started = time.perf_counter()
-        head_k = min(len(ranked), int(self.reranker_config.get("ltr_candidate_k", 40)))
-        head, tail = ranked[:head_k], ranked[head_k:]
-        scores = self.ltr.rescore(query, head, self.documents_by_id)
-        order = np.argsort(-scores, kind="stable")
-        self._stage_times["ltr"] = time.perf_counter() - started
-        return [head[index] for index in order] + tail
 
     def predict(self, questions: list[Question]) -> dict[str, list[RankedDocument]]:
         logger = get_logger("retrieval")

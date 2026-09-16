@@ -53,10 +53,8 @@ def main() -> None:
 
     config = load_config(ROOT / args.config, args.override)
 
-    # Chỉ disable reranker/LTR (giữ dense để đo hybrid); ép reranker=none
-    # để không kéo LTR (production.yaml có ltr_model cho predict).
+    # Ép reranker=none (giữ dense để đo hybrid) — chỉ đo retrieval thô.
     config.setdefault("reranker", {})["type"] = "none"
-    config["reranker"].pop("ltr_model", None)
 
     # Window = đúng window serve
     doc_k = int(config.get("reranker", {}).get("candidate_k", 40))

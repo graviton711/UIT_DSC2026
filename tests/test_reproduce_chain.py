@@ -59,18 +59,6 @@ def test_production_training_config_resolution() -> None:
     assert config["data"]["train_questions"] == "data/legalir/train.json"
 
 
-def test_production_ltr_config_resolution() -> None:
-    config = load_config(ROOT / "configs/production.yaml")
-    assert config["ltr"]["rankings"] == "artifacts/rankings_dev_full.json"
-    assert config["ltr"]["save_model"] == "artifacts/ltr_rerank_cross_fullv3.txt"
-    assert config["ltr"]["cross_variant"] == "v3"
-    assert config["ltr"]["folds"] == 5
-    assert config["data"]["dev_questions"] == "data/legalir/dev_500.json"
-    # adapter full + chunk_k 5 + dense rrf (khớp dump config)
-    assert config["reranker"]["model_path"] == "artifacts/models/reranker-lora"
-    assert config["reranker"]["chunk_k"] == 5
-
-
 def test_production_rankings_out() -> None:
     config = load_config(ROOT / "configs/production.yaml")
     assert config["output"]["rankings_out"] == "artifacts/rankings_dev_full.json"
@@ -101,24 +89,10 @@ def test_production_configs_exist(config_name: str) -> None:
     assert "base" not in config
 
 
-# Path output của smoke — KHÔNG được trùng artifact production. model_path kế
-# thừa từ base chỉ dùng bởi evaluate/predict (các config đó tự override);
-# train_ltr.py không đọc nó.
-SMOKE_OUTPUT_KEYS_BY_STEP = {
-    "smoke.mine": [("training", "pairs_path")],
-    "smoke.train": [("training", "output")],
-    "smoke.preltr": [("output", "rankings_out")],
-    "smoke.ltr": [("ltr", "rankings"), ("ltr", "save_model"), ("ltr", "oof_out")],
-    "smoke.champion": [("reranker", "model_path"), ("reranker", "ltr_model"),
-                          ("output", "submission")],
-}
-
 PRODUCTION_ARTIFACTS = {
     "artifacts/training_pairs_v3.jsonl",
     "artifacts/models/reranker-lora",
     "artifacts/rankings_dev_full.json",
-    "artifacts/ltr_rerank_cross_fullv3.txt",
-    "artifacts/ltr_oof_orders.json",
     "submissions/ir/submission.zip",
     "data/legalir/documents.json",
     "data/legalir/train.json",
@@ -147,8 +121,6 @@ def test_smoke_configs_do_not_clobber_production() -> None:
         ("training", "pairs_path"), ("training", "output"),
         ("output", "rankings_out"),
         ("output", "submission"), ("reranker", "model_path"),
-        ("reranker", "ltr_model"), ("ltr", "rankings"),
-        ("ltr", "save_model"), ("ltr", "oof_out"),
     ]
     for section, key in smoke_outputs:
         value = _config_value(config, section, key)
@@ -173,8 +145,7 @@ def test_smoke_configs_inherit_production_params() -> None:
     assert reranker["max_length"] == 512  # cắt đuôi chunk — eyeball thôi
     assert reranker["chunk_k"] == 5
     assert reranker["type"] == "transformer"
-    assert smoke["ltr"]["cross_variant"] == "v3"  # kế thừa production
-    assert smoke["ltr"]["folds"] == 5
+    assert "ltr" not in smoke  # LTR gỡ 16/09
     assert smoke["output"]["top_k"] == 5
     assert smoke["output"]["minimum_documents"] == 3
     assert smoke["output"]["maximum_documents"] == 5

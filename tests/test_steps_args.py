@@ -23,9 +23,6 @@ STEPS = _load_steps()
 # độc lập, không đi qua legal.cli parser.
 PSEUDO_COMMANDS = {
     "migrate-datasets",
-    "train-ltr",
-    "tune-ltr",
-    "check-ensemble-oof",
     "retrieve-candidates",
     "score-zeroshot",
     "mine-pairs",

@@ -31,7 +31,7 @@
 | **hybrid (production)** | **0.9037** | 0.9487 | 0.9637 | **0.9723** | 0.9723 | 0.9773 | 0.9877 |
 
 Kết luận: trần first-stage = **hybrid @40 0.9723**. Candidate_k 40→80 chỉ +0.5.
-Dự địa @5→@40 = **6.86 điểm nằm ở tầng chấm** (reranker + LTR đang gặt ~2.0).
+Dự địa @5→@40 = **6.86 điểm nằm ở tầng chấm** (reranker đang gặt; LTR gỡ 16/09 — số ~2.0 cũ không còn áp dụng).
 
 ## 2. Dev protocol + tương quan dev↔public
 

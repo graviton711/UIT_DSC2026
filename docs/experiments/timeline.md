@@ -78,6 +78,7 @@ Trình tự experiments từ 08/08 đến 02/09. Mỗi entry: date → thử gì
 | 14/09 | Clean sweep: seed bắt buộc + RRF chung + archive LLM + xóa dense/VN/legacy + guard test | — | — | require_seed (rút default câm, --seed explicit ở micro), rrf_fuse chung + parity test, archive/ 2 scripts LLM + gỡ wiring + xóa test probe, xóa nhánh dense-positive/VN steps/bench-mine legacy + plumbing, titles local mirror, test_no_orphans vĩnh viễn. Net -196 dòng, pytest 123 xanh |
 | 13/09 | NHIỄM ARTIFACTS: `out-reranker` + `out-rankings` latest = bản 2-epoch | — | — | Code đã revert 1.0 nhưng weights còn 2-epoch. Chưa xử lý (việc trước mắt không đụng 2 datasets này). Restore khi tới v7: retrain 1 epoch 1 lần (~2.1h GPU). *(Ghi chú 16/09: `out-reranker`/`out-rankings` vẫn sống; các dataset micro đã retired.)* |
 | 16/09 | Tách out-rankings → out-rankings (dump độc quyền) + out-ltr (booster/oof/tune) | — | — | Gỡ self-mount dump + ngoại lệ _BOOTSTRAP_STEPS; train-ltr đọc dump (dep thật), tune pass-through booster cũ trong out-ltr; predict mount cả hai |
+| 16/09 | Xóa LTR toàn stack (train-ltr/tune/check + ltr.py + wiring + out-ltr) | — | — | Gain +0.55 không xứng complexity + cảm giác leakage + chặn ListNet; git history giữ lại. Chain rerank-only; dev pre-LTR 0.9127 đo trên dump tươi |
 
 ## Lessons xuyên suốt
 
