@@ -238,6 +238,8 @@ def command_ir_mine(args) -> None:
             exclude_question_ids=exclude_ids,
             use_hybrid_candidates=use_hybrid,
             hybrid_candidate_k=getattr(args, "hybrid_candidate_k", None),
+            score_source=getattr(args, "mine_score_source", "sparse"),
+            perc_pos=float(getattr(args, "perc_pos", 0.95)),
         )
     output = project_path(config, args.output or config.get("training", {}).get("pairs_path", "artifacts/training_pairs.jsonl"))
     save_training_pairs(output, records)
@@ -374,6 +376,26 @@ def command_ir_index_dense(args) -> None:
             "cache": str(retriever.cache_path) if retriever.cache_path else None,
             "documents": len(documents),
             "chunk_store": str(store.db_path) if store is not None else "(skipped)",
+        }
+    )
+
+
+def command_ir_index_lexical(args) -> None:
+    config = load_config(args.config, args.override)
+    logger = _setup_logging(config)
+    documents = _load_documents(config)
+    from legal.indexing.sparse import LexicalRetriever
+
+    cache_dir = project_path(config, "artifacts/dense_cache")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    with stage(logger, "fit lexical TF-IDF"):
+        retriever = LexicalRetriever(config.get("retrieval", {}), cache_dir=cache_dir)
+        retriever.fit(documents)
+    _print(
+        {
+            "chunks": len(retriever.chunks),
+            "vocab_size": retriever.vectorizer.max_features if hasattr(retriever, "vectorizer") else 0,
+            "cache_dir": str(cache_dir),
         }
     )
 
@@ -1106,6 +1128,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Số docs RRF top-K cho stage-aware mining (mặc định reranker.candidate_k=40)",
     )
+    mine.add_argument(
+        "--mine-score-source",
+        choices=("sparse", "reranker"),
+        default="sparse",
+        help="Nguồn điểm cho positive selection + negative filtering (mặc định sparse)",
+    )
+    mine.add_argument(
+        "--perc-pos",
+        type=float,
+        default=0.95,
+        help="PercPos threshold: bỏ negatives có reranker_score > perc_pos × max_gold (mặc định 0.95)",
+    )
     mine.set_defaults(func=command_ir_mine, task="ir")
 
     transformer = subparsers.add_parser("train-transformer", help="(IR) Fine-tune LoRA reranker")
@@ -1178,6 +1212,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="(Smoke) Bỏ qua build ChunkStore DuckDB (không phục vụ đường dense)",
     )
     index_dense.set_defaults(func=command_ir_index_dense, task="ir")
+
+    index_lexical = subparsers.add_parser(
+        "index-lexical", help="(IR) Fit TF-IDF lexical index cho corpus"
+    )
+    _add_common_args(index_lexical)
+    index_lexical.set_defaults(func=command_ir_index_lexical, task="ir")
 
     # QA-only commands.
     prepare_sft = subparsers.add_parser("prepare-sft", help="(QA) Xuất JSONL huấn luyện generator")

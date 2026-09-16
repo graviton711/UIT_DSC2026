@@ -1,127 +1,115 @@
-# Kaggle Workflow — LegalIR trên T4
+# Kaggle Workflow
 
-Chạy pipeline y hệt local trên Kaggle kernel. Source nhúng base64(gzip(zip)) vào
-kernel script. Kết quả gom vào `/kaggle/working/output/` — kernel tự push dataset
-khi cần, local pull về debug + submission.
+Chạy pipeline reproducible trên Kaggle kernel (T4×2). Source nhúng base64 vào kernel script. Kết quả gom vào `/kaggle/working/output/`, kernel tự push dataset khi cần.
 
 ## Kiến thức nền
 
 Pipeline IR có 2 loại index:
-- **Sparse** (TF-IDF word+char): fit tự động mỗi lần chạy predict/evaluate —
-  nhanh, không cần bước riêng. Dùng chunks dài (~3500 chars) cho context đủ.
-- **Dense** (AITeamVN/Vietnamese_Embedding_v2): encode toàn corpus **chunking dùng
-  chung lexical (3500/250)**, max_length 512, fp16 2 GPU — cache `out-index`.
-  Fusion với sparse bằng **RRF** (weighted-sum đã thử: ròng -2 câu).
+- **Sparse** (TF-IDF word+char): fit qua `index-lexical`, push `out-lexical`.
+- **Dense** (AITeamVN/Vietnamese_Embedding_v2, max_length 1024): encode qua `index-dense`, push `out-index`. Fusion sparse bằng **RRF**.
 
-## Bước chuẩn bị (1 lần)
+## Chuẩn bị (1 lần)
 
 ```bash
-# 1. Tạo .env — username tự suy ra từ token (JWT decode
-#    hoặc datasets/kernels list --mine, xem username() trong kaggle_cli.py)
 echo KAGGLE_API_TOKEN=<token> > .env
-
-# 2. Push data lên Kaggle
 python scripts/kaggle_cli.py push-dataset data
 ```
 
-## Luồng chạy hiện tại
-
-Submission tốt nhất hiện tại: `predict-ir-chunk-sparse-ltr-cross-full` = **public 0.9343 / 0.2010** (2026-09-02). Kaggle là **hạ tầng dev nội bộ** — pipeline chạy y hệt local, chỉ GPU host khác; README chính chỉ chứa luồng local.
-
-### Chain chính thức data → submission (self-contained, T4×2)
+## Chain chính thức
 
 ```bash
-echo KAGGLE_API_TOKEN=<token> > .env
-uv run python scripts/split_dev.py
-python scripts/kaggle_cli.py push-dataset data
-
-python scripts/kaggle_cli.py run mine-pairs-v3           # CPU — pairs v3 
-python scripts/kaggle_cli.py run index-dense             # T4×2 — dense 
-python scripts/kaggle_cli.py run train-reranker          # T4×2 — LoRA 
+# Cách 1: chạy từng bước
+python scripts/kaggle_cli.py run index-lexical
+python scripts/kaggle_cli.py run index-dense
+python scripts/kaggle_cli.py run retrieve-candidates
+python scripts/kaggle_cli.py run score-zeroshot
+python scripts/kaggle_cli.py run mine-pairs-v3
+python scripts/kaggle_cli.py run train-reranker
 python scripts/kaggle_cli.py run eval-ir-reranker-dev-maxp-hybrid-chunkk5-full
-python scripts/kaggle_cli.py run train-ltr               
-python scripts/kaggle_cli.py run predict-ir-chunk-sparse-ltr-cross-full  
+python scripts/kaggle_cli.py run train-ltr
+python scripts/kaggle_cli.py run predict-ir-chunk-sparse-ltr-cross-full
+
+# Cách 2: chain tự động (fire-and-forget)
+python scripts/kaggle_cli.py run-chain
+python scripts/kaggle_cli.py run-chain --fast
+python scripts/kaggle_cli.py run-chain --from retrieve-candidates --to train-ltr
 ```
-
-**Notes:**
-- `mine-pairs-v3` tự push `out-pairs-v3` + `out-lexical` sau khi xong.
-- `index-dense` mount `out-lexical` cho cache hit. Kernel thiếu thì tự fit TF-IDF (~10-12'/shard).
-- `train-reranker` tự push `out-reranker` sau khi xong.
-- `eval-ir-reranker-dev-maxp-hybrid-chunkk5-full` tự push `out-rankings` (dump champion) sau khi xong.
-- `train-ltr` tự push `out-rankings` (booster + dump) sau khi xong.
-- Dump champion luôn sinh bởi adapter full-v3 trong kernel gate-1 — không có đường dump micro nào còn nằm trong chain.
-
-### Flow kernel
-
-Mỗi lần `run <step>`:
-1. Check dataset mount tồn tại.
-2. Generate kernel script (source nhúng base64).
-3. `kaggle kernels push` → poll status → complete → pull output → unpack → clear state.
-
-### Các chain steps
-
-| Step | GPU | Mounts | Output |
-|---|---|---|---|
-| `mine-pairs-v3` | CPU | data, out-lexical | Champion protocol 17/08 — mine trên train.json 7.000 câu, cap 1 pos + 5 hard, loại 500 dev → push `out-pairs-v3` + `out-lexical` |
-| `index-dense` | T4×2 | data, out-lexical | Encode full corpus Vietnamese_Embedding_v2 fp16 2 GPU + DuckDB store → push `out-index` |
-| `train-reranker` | T4×2 | data, out-pairs-v3 | LoRA bge-reranker-v2-m3, 1 epoch (2-epoch overfit 13/09), batch 8, gradient checkpointing, group-by-length → push `out-reranker` |
-| `eval-ir-reranker-dev-maxp-hybrid-chunkk5-full` | T4×2 | data, out-index, out-reranker, out-lexical, out-rankings | Gate 1 + dump champion (config production.yaml, chunk_k=5, dense rrf) → push `out-rankings` (pass-through booster/oof — fix 14/09) |
-| `train-ltr` | CPU | data, out-rankings | LightGBM lambdarank OOF 5-fold, 23 features → push `out-rankings` (booster + dump) |
-| `predict-ir-chunk-sparse-ltr-cross-full` | T4×2 | data, out-index, out-lexical, out-reranker, out-rankings | Submission full-v3-sạch (adapter full-v3 + booster cross_fullv3) |
-
-> Benchmark/audit steps không thuộc chain reproduce — xem `kaggle_cli.py STEPS`
-> và `docs/benchmark.md` để biết đầy đủ.
-
-### Config map
-
-Config đã gom: ir_baseline → legacy_sparse.yaml, ir_competitive →
-legacy_hybrid.yaml, bộ 6 ir_mine/index/train/preltr/ltr/champion →
-configs/production.yaml (1 file, mỗi bước đọc section của mình), bộ 6
-ir_smoke_* → configs/smoke.yaml. Chi tiết: [configs/README.md](../configs/README.md).
 
 ## Lệnh tiện ích
 
 ```bash
-python scripts/kaggle_cli.py run predict-qa       # submission QA (Task 2 — on hold)
-python scripts/kaggle_cli.py run migrate-datasets  # đồng bộ datasets acc cũ → acc mới (CPU, ~30-45')
-
-python scripts/kaggle_cli.py pull-output          # pull kết quả về debug (run <step> tự pull khi complete)
-python scripts/kaggle_cli.py status               # xem state
-python scripts/kaggle_cli.py clear-state          # xóa state cũ
+python scripts/kaggle_cli.py run predict-qa             # submission QA (Task 2 — on hold)
+python scripts/kaggle_cli.py run migrate-datasets       # đồng bộ datasets acc cũ → acc mới
+python scripts/kaggle_cli.py pull-output                # pull kết quả về debug
+python scripts/kaggle_cli.py status                     # xem state
+python scripts/kaggle_cli.py clear-state                # xóa state cũ
 ```
+
+### Flow kernel
+
+Mỗi lần `run <step>`:
+1. Check mount datasets tồn tại.
+2. Generate kernel script (source nhúng base64).
+3. `kaggle kernels push` → poll → complete → pull output → unpack → clear state.
+
+`run <step> --push-only` (chain dùng): push kernel rồi thoát ngay, không poll.
+
+### Chain steps
+
+| Step | GPU | Mounts | Mô tả |
+|---|---|---|---|
+| `index-lexical` | CPU | data | Fit TF-IDF lexical index → push `out-lexical` |
+| `index-dense` | T4×2 | data, out-lexical | Encode corpus Vietnamese_Embedding_v2 max_length 1024 → push `out-index` |
+| `retrieve-candidates` | T4×2 | data, out-index, out-lexical | Retrieve **hybrid RRF** top-40 docs × top-5 chunks (mirrors serve: 40 docs × 5 chunk/doc → 200/câu, MaxP), Recall@40 doc-window → push `out-candidates` |
+| `score-zeroshot` | T4×2 | data, out-candidates | Zero-shot bge-reranker-v2-m3 (DataParallel khi 2×T4) trên 200/câu, Recall@40 reranked + confusion rate → push `out-scores` |
+| `mine-pairs-v3` | CPU | data, out-candidates, out-scores | Mine **reranker-centric** (pos=max reranker gold; negatives=reranker-ranked hard negatives) + PercPos, dedup → push `out-pairs-v3` |
+| `train-reranker` | T4×2 | data, out-pairs-v3 | LoRA bge-reranker-v2-m3, 1 epoch → push `out-reranker` |
+| `eval-...-chunkk5-full` | T4×2 | data, out-index, out-reranker, out-lexical, out-rankings | Gate 1 + dump rankings dev 500 → push `out-rankings` |
+| `train-ltr` | CPU | data, out-rankings | LightGBM OOF 5-fold, 23 features → push `out-rankings` |
+| `predict-...-cross-full` | T4×2 | data, out-index, out-lexical, out-reranker, out-rankings | Submission |
+
+Mỗi step đều log recall nếu có:
+- `retrieve-candidates`: Recall@40 doc-window hybrid (đúng candidate set 40 docs, không phải pool toàn corpus) + Recall@5 doc-window, candidates/câu
+- `score-zeroshot`: Recall@40 reranked + confusion rate
+- `mine-pairs-v3`: Mining recall (% câu có ≥1 positive mined)
+- `train-reranker`: Training loss
+- `eval-full`: Recall@5 dev
+
+### Mining pipeline (3 steps tách biệt — paradigm mới)
+
+```
+retrieve-candidates (hybrid RRF 40 docs × 5 chunk/doc → 200/câu, MaxP window)
+  → score-zeroshot (GPU, bge-reranker zero-shot trên đúng window serve)
+    → mine-pairs-v3 (CPU, mine trên điểm yếu reranker, không phải retrieval)
+```
+
+Pipeline cũ mine trên retrieval order (sparse chunk rank) → reranker học bắt chước thứ tự retrieval — vô lý. Pipeline mới: retrieval chỉ cung cấp **cửa sổ recall** (`doc_window`), score mới phơi điểm yếu reranker (`chunk có gold nhưng reranker chấm thấp`, `non-gold nhưng reranker chấm cao`), mine bám vào reranker scores (PercPos + reranker rank) để chọn pos/neg.
+
+Mỗi step produce intermediate artifact riêng, fault domain tách rõ:
+- Retrieve sai → rrf/index problem (sai window 40 doc).
+- Zero-shot scores xấu → model problem.
+- Mining sai → logic chọn điểm yếu (PercPos/dedup/order).
 
 ## Datasets
 
-| Dataset | Nội dung | Push từ | Dùng cho |
-|---|---|---|---|
-| `legalir-data` | data (legalir + legalqa) | local `push-dataset data` | tất cả |
-| `legalir-out-lexical` | lexical cache (`dense_cache/lexical_<fingerprint>.joblib`) | kernel (mine-pairs-v3) | **Tối ưu tốc độ** — mount được thì bỏ fit TF-IDF (~10-12'/shard) |
-| `legalir-out-index` | vector db (dense_cache + index) | kernel (index-dense) | eval/predict hybrid |
-| `legalir-out-pairs-v3` | `training_pairs_v3.jsonl` (37.619 pairs / 6.272 câu, 0 dev leak) | kernel (mine-pairs-v3) | train-reranker |
-| `legalir-out-reranker` | `models/reranker-lora/` (LoRA adapter full-v3) | kernel (train-reranker) | predict chain |
-| `legalir-out-reranker-micro` | `models/reranker-lora-micro/` (LoRA adapter micro) | kernel (train-reranker-micro) | benchmark steps |
-| `legalir-out-pairs-hybrid` | `training_pairs_v3.jsonl` (stage-aware — window top-40 docs RRF) | kernel (mine-pairs-v3-hybrid) | train-reranker-micro-hybrid |
-| `legalir-out-reranker-micro-hybrid` | `models/reranker-lora-micro-hybrid/` (LoRA micro, pairs stage-aware) | kernel (train-reranker-micro-hybrid) | eval-micro-hybrid (k3, +0.16 vs sparse-k3 0.9017, dưới gate +0.5 — xem timeline 14/09) |
-| `legalir-out-rankings` | `rankings_dev_full.json` + `ltr_rerank_cross_fullv3.txt` (+ tune report/params/fold-models khi chạy train-ltr-tune) | kernel (gate-1 + train-ltr) | train-ltr, predict |
+| Dataset | Nội dung | Push từ |
+|---|---|---|
+| `legalir-data` | data (legalir + legalqa) | local `push-dataset data` |
+| `legalir-out-lexical` | lexical TF-IDF joblib production (local + kernel push cùng nội dung) | kernel `index-lexical` |
+| `legalir-out-index` | dense cache + DuckDB index | kernel `index-dense` |
+| `legalir-out-candidates` | `candidates_top40.jsonl` (40 docs × 5 chunk/doc → 200/câu, MaxP window) | kernel `retrieve-candidates` |
+| `legalir-out-scores` | `reranker_scores.jsonl` (zero-shot scores cho 200/câu, DataParallel) | kernel `score-zeroshot` |
+| `legalir-out-pairs-v3` | `training_pairs_v3.jsonl` (reranker-centric mined pairs) | kernel `mine-pairs-v3` |
+| `legalir-out-reranker` | `models/reranker-lora/` (LoRA adapter) | kernel `train-reranker` |
+| `legalir-out-rankings` | `rankings_dev_full.json` + boosters | kernel `eval-full` + `train-ltr` |
 
-⚠️ **Bài học:** local `push-dataset` ghi ĐÈ version hiện tại. Chỉ push khi file local chắc chắn mới hơn kernel.
+### Lưu ý mount (bug 15/09)
 
-## Contract artifact pairs
-
-`mine-pairs-v3` tạo `training_pairs_v3.jsonl` bằng **chunk-level mining**
-(N=100 từ `sweep-chunk-n`): top-100 chunk theo sparse, chunk thuộc doc
-answer → positive, chunk sai → negative (skip 5 hạng đầu — chống false
-negative; dedup 2 chunk/doc). Cap `cap_pos=1` + `cap_hard=5` theo thứ
-tự sample (champion protocol 17/08). Loại 500 dev ở tầng ghi
-(`exclude_dev: true`). Output 37.619 pairs / 6.272 câu, 8 câu không
-có positive bị skip.
-
-## Contract artifact reranker
-
-`train-reranker` ghi adapter vào `artifacts/models/reranker-lora/` trong
-kernel. Khi đóng dataset, layout `models/reranker-lora/` được lưu;
-khi mount ở kernel predict, layout được khôi phục → step predict luôn
-dùng đúng `reranker.model_path=artifacts/models/reranker-lora`.
+- Push dùng `--dir-mode zip` → dataset mount chứa `<dir>.zip`.
+  `extract_dataset_dir` tự bung nested zip (chịu cả 2 layout: giữ prefix
+  `dense_cache/...` hoặc file phẳng). Không bung tay trên kernel.
+- Pool chunk→doc luôn dùng `lexical.chunk_document_indices` (int position);
+  `document_id` là str, không đưa vào `np.maximum.at` (IndexError).
 
 ## Ctrl+C / Resume
 
@@ -135,11 +123,10 @@ dùng đúng `reranker.model_path=artifacts/models/reranker-lora`.
 |---|---|
 | Dataset chưa tồn tại | `push-dataset data` trước |
 | Kernel `queued` lâu | Kaggle bận — chờ |
-| Kernel `error` | `pull-output` → xem `artifacts/logs/runtime.log` |
+| Kernel `error` | `pull-output` → xem log |
 | `kaggle ... 403` | Kiểm tra `.env` |
-| `torchao 0.10.0` incompatible | Runtime tự gỡ `torchao` trước khi cài PEFT. Dependency tùy chọn |
 
 ## Hạn chế
 
-- Log realtime không stream về local — poll status; xem log đầy đủ trên web.
+- Log realtime không stream về local — xem trên web.
 - Quota GPU free ~30h/tuần (reset Chủ nhật UTC), session tối đa 12h.

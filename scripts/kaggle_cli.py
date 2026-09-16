@@ -12,11 +12,11 @@ Ctrl+C: kernel vẫn chạy ngầm. State ở `kaggle/.run-state.json`; chạy l
 `run <step>` → poll tiếp (không push kernel mới), xóa state sau complete.
 
 Chạy: `python scripts/kaggle_cli.py <cmd>` (Windows) hoặc `./scripts/kaggle.sh <cmd>`
-cmd: run <step> | resume | push-dataset <name> | pull-output | status | clear-state
+cmd: run <step> [--push-only] | run-chain [--fast] [--from X --to Y] | push-dataset <name> | pull-output | status | clear-state
 
-Chain chính thức (data → submission, T4×2): mine-pairs-v3 → index-dense →
-train-reranker → eval-...-full (gate 1 + dump, tự push out-rankings) →
-train-ltr → predict-ir-chunk-sparse-ltr-cross-full. Chi tiết:
+Chain chính thức (data → submission, T4×2): index-lexical → index-dense →
+retrieve-candidates → score-zeroshot → mine-pairs-v3 → train-reranker →
+eval-...-full (gate 1 + dump) → train-ltr → predict-ir-chunk-sparse-ltr-cross-full. Chi tiết:
 docs/kaggle_workflow.md.
 """
 
@@ -86,31 +86,73 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-index", "out-lexical"],
         None,
     ),
-    "mine-pairs-v3": (
+    "mine-pairs-v3-legacy": (
         # Chain step — mine pairs đúng champion protocol 17/08 (1 pos + 5 hard,
-        # KHÔNG dev): mine trên train.json (thứ tự gốc) qua training.cap_*/exclude_dev
-        # trong production.yaml. Fit lexical TF-IDF → push out-lexical (cache)
-        # + out-pairs-v3 (pairs) để các bước sau dùng lại.
-        # Mount out-lexical nếu đã tồn tại từ lần chạy trước → skip fit TF-IDF.
+        # KHÔNG dev). Mount out-lexical để skip fit TF-IDF.
+        # Push chỉ out-pairs-v3 (bỏ out-lexical — dùng index-lexical step riêng).
+        # ⚠️ LEGACY — dùng mine-pairs-v3 mới (split retrieve/score/mine).
         "ir",
         "mine-negatives --config configs/production.yaml",
         4,
         False,
         ["data", "out-lexical"],
-        ("out-pairs-v3", "out-lexical"),
+        "out-pairs-v3",
     ),
     "mine-pairs-v3-hybrid": (
-        # Stage-aware mining (fix mismatch sparse-train vs hybrid-inference
-        # 13/09): cửa sổ candidate = chunks trong top-40 docs RRF hybrid
-        # (đúng tập reranker thấy lúc rerank), thay vì top-100 chunks
-        # sparse toàn corpus. Chunk ordering trong window vẫn sparse.
-        # Yêu cầu out-index + out-lexical. Output: out-pairs-hybrid.
+        # Stage-aware mining: cửa sổ candidate = chunks trong top-40 docs RRF
+        # hybrid. Yêu cầu out-index + out-lexical. Push chỉ out-pairs-hybrid.
         "ir",
         "mine-negatives --config configs/production.yaml --use-hybrid-candidates",
         4,
         False,
         ["data", "out-lexical", "out-index"],
-        ("out-pairs-hybrid", "out-lexical"),
+        "out-pairs-hybrid",
+    ),
+    "mine-pairs-v2-reranker": (
+        # Reranker mining: zero-shot bge-reranker-v2-m3 score cho positive
+        # selection (max reranker score) + negative filtering (PercPos 0.95).
+        # Yêu cầu out-lexical + out-reranker (stock bge-reranker-v2-m3).
+        "ir",
+        (
+            "mine-negatives --config configs/production.yaml"
+            " --mine-score-source reranker --perc-pos 0.95"
+        ),
+        4,
+        False,
+        ["data", "out-lexical", "out-reranker"],
+        "out-pairs-v2",
+    ),
+    "retrieve-candidates": (
+        # Retrieve hybrid RRF top-40 docs × top-5 chunks (mirrors inference: rrf_fuse + MaxP chunk_k).
+        # Window = đúng cửa sổ serve (40 docs × 5 chunk/doc → 200/câu) để zero-shot phơi điểm yếu reranker.
+        "ir",
+        "retrieve-candidates --config configs/production.yaml",
+        4,
+        True,
+        ["data", "out-index", "out-lexical"],
+        "out-candidates",
+    ),
+    "score-zeroshot": (
+        # Zero-shot bge-reranker-v2-m3 score on candidates — GPU T4.
+        # Dùng DataParallel khi 2×T4 (tăng ~1.7× throughput với 200/câu).
+        # Mount out-lexical để DataParallel engine không cần extra logic shard.
+        "ir",
+        "score-zeroshot --config configs/production.yaml",
+        4,
+        True,
+        ["data", "out-candidates"],
+        "out-scores",
+    ),
+    "mine-pairs-v3": (
+        # Mine training pairs từ candidates + reranker scores — CPU.
+        # Paradigm mới: mine trên điểm yếu reranker (positive = max reranker score
+        # trong gold chunks; negatives = reranker-ranked hard negatives dưới PercPos).
+        "ir",
+        "mine-pairs --config configs/production.yaml",
+        4,
+        False,
+        ["data", "out-candidates", "out-scores"],
+        "out-pairs-v3",
     ),
     "sweep-chunk-n": (
         "ir",
@@ -129,6 +171,16 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         True,
         ["data", "out-lexical"],
         "out-index",
+    ),
+    "index-lexical": (
+        # Fit TF-IDF lexical index cho corpus. Bỏ qua nếu cache đã tồn tại.
+        # Push out-lexical (cache TF-IDF) cho các step sau mount.
+        "ir",
+        "index-lexical --config configs/production.yaml",
+        4,
+        False,
+        ["data"],
+        "out-lexical",
     ),
     "index-dense-smoke": (
         "ir",
@@ -153,7 +205,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         "train-transformer --config configs/production.yaml",
         10,
         True,
-        ["data", "out-pairs-v3"],
+        ["data", "out-pairs-v2"],
         "out-reranker",
     ),
     "train-reranker-micro": (
@@ -819,11 +871,34 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     ),
 }
 
+# Chain definitions — run-chain dùng
+CHAIN = [
+    "index-lexical",
+    "index-dense",
+    "retrieve-candidates",
+    "score-zeroshot",
+    "mine-pairs-v3",
+    "train-reranker",
+    "eval-ir-reranker-dev-maxp-hybrid-chunkk5-full",
+    "train-ltr",
+    "predict-ir-chunk-sparse-ltr-cross-full",
+]
+FAST_CHAIN = [
+    "index-lexical",
+    "index-dense",
+    "retrieve-candidates",
+    "score-zeroshot",
+    "mine-pairs-v3",
+    "train-reranker-micro",
+    "predict-ir-rerank-micro-maxp-chunkk5",
+]
+
 # name → (slug, [thư mục nguồn local]) — nguồn được copy vào staging khi push.
 def _lexical_caches() -> list[Path]:
     """Cache TF-IDF full corpus cho out-lexical — resolve bằng glob thay vì
     hardcode fingerprint (corpus đổi → fingerprint đổi). Chọn file LỚN NHẤT:
-    cache production (~1.5GB) phân biệt rõ với cache smoke/subset (~33MB)."""
+    cache production (~1.5GB) phân biệt rõ với cache smoke/subset (~33MB).
+    Mirror: kaggle_runtime._lexical_cache_sources (kernel push cùng nội dung)."""
     caches = (ROOT / "artifacts" / "dense_cache").glob("lexical_*.joblib")
     ordered = sorted(caches, key=lambda path: path.stat().st_size, reverse=True)
     return ordered[:1]
@@ -846,11 +921,23 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
         "legalir-out-pairs-hybrid",
         [ROOT / "artifacts" / "training_pairs_v3.jsonl"],
     ),
+    "out-pairs-v2": (
+        "legalir-out-pairs-v2",
+        [ROOT / "artifacts" / "training_pairs_v3.jsonl"],
+    ),
     "out-reranker": ("legalir-out-reranker", [ROOT / "artifacts" / "models"]),
     "out-reranker-micro": ("legalir-out-reranker-micro", [ROOT / "artifacts" / "models"]),
     "out-reranker-micro-hybrid": ("legalir-out-reranker-micro-hybrid", [ROOT / "artifacts" / "models"]),
     "out-qa-generator": ("legalir-out-qa-generator", [ROOT / "artifacts" / "models"]),
     "out-lexical": ("legalir-out-lexical", _lexical_caches()),
+    "out-candidates": (
+        "legalir-out-candidates",
+        [ROOT / "artifacts" / "candidates_top40.jsonl"],
+    ),
+    "out-scores": (
+        "legalir-out-scores",
+        [ROOT / "artifacts" / "reranker_scores.jsonl"],
+    ),
     "out-rankings": (
         "legalir-out-rankings",
         [
@@ -872,27 +959,33 @@ DATASET_TITLES: dict[str, str] = {
     "out-rankings": "LegalIR out-rankings",
     "out-pairs-v3": "LegalIR reranker training pairs v3",
     "out-pairs-hybrid": "LegalIR pairs (hybrid candidates)",
+    "out-pairs-v2": "LegalIR reranker-mined pairs v2",
     "out-reranker": "LegalIR reranker full-v3 (LoRA)",
     "out-reranker-micro": "LegalIR reranker micro sparse (LoRA)",
     "out-reranker-micro-hybrid": "LegalIR reranker micro hybrid (LoRA)",
     "out-qa-generator": "LegalIR QA generator (LoRA Qwen3-1.7B)",
+    "out-candidates": "LegalIR candidates top-40",
+    "out-scores": "LegalIR reranker zero-shot scores",
 }
 
 
 # File sản phẩm bắt buộc theo step — finish_run assert sau pull để lỗi kiểu
 # v14 (kernel exit 0 nhưng thiếu model do _MOUNT_SKIP) không lọt qua âm thầm.
 REQUIRED_OUTPUTS: dict[str, tuple[str, ...]] = {
+    "mine-pairs-v3-legacy": ("artifacts/training_pairs_v3.jsonl",),
     "mine-pairs-v3": ("artifacts/training_pairs_v3.jsonl",),
     "mine-pairs-v3-hybrid": ("artifacts/training_pairs_v3.jsonl",),
+    "mine-pairs-v2-reranker": ("artifacts/training_pairs_v3.jsonl",),
     "eval-ir-reranker-dev-maxp-hybrid-chunkk5-full": ("artifacts/rankings_dev_full.json",),
     "dump-rankings-dev": ("artifacts/rankings_dev_full.json",),
     "dump-rankings-dev-chunk-dense": ("artifacts/rankings_dev_full.json",),
-    "dump-rankings-dev-smoke": ("artifacts/rankings_dev_full.json",),
     # production.yaml ltr.save_model — booster champion fullv3 (không phải ltr_rerank.txt cũ)
     "train-ltr": ("artifacts/ltr_rerank_cross_fullv3.txt",),
     "train-ltr-tune": ("artifacts/ltr_tune_report.json",),
     "check-ensemble-oof": ("artifacts/ensemble_check_report.json",),
     "eval-candidates-dev": ("artifacts/candidates_dev.json",),
+    "retrieve-candidates": ("artifacts/candidates_top40.jsonl",),
+    "score-zeroshot": ("artifacts/reranker_scores.jsonl",),
     "audit-ir-dev-ltr": ("artifacts/audit_ltr/report.json",),
 }
 
@@ -957,7 +1050,13 @@ def _username_from_mine() -> str:
     return ""
 
 
+_USERNAME_CACHE: str | None = None
+
+
 def username() -> str:
+    global _USERNAME_CACHE
+    if _USERNAME_CACHE:
+        return _USERNAME_CACHE
     env = load_env()
     user = env.get("KAGGLE_USERNAME") or os.environ.get("KAGGLE_USERNAME", "")
     if not user:
@@ -968,6 +1067,7 @@ def username() -> str:
             "Không suy ra được Kaggle username từ token — đặt KAGGLE_USERNAME "
             "vào .env (tạo token ở kaggle.com/settings)"
         )
+    _USERNAME_CACHE = user
     return user
 
 
@@ -982,17 +1082,21 @@ def kaggle_env() -> dict[str, str]:
 
 
 def kaggle(
-    *args: str, check: bool = True, capture: bool = True
+    *args: str, check: bool = True, capture: bool = True, timeout: int = 120
 ) -> subprocess.CompletedProcess[str]:
-    result = subprocess.run(
-        ["kaggle", *args],
-        env=kaggle_env(),
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        capture_output=capture,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            ["kaggle", *args],
+            env=kaggle_env(),
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=capture,
+            check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        die(f"`kaggle {args[0]}` timeout sau {timeout}s — mạng/Kaggle chập chờn, chạy lại lệnh")
     if check and result.returncode != 0:
         detail = ((result.stderr or "") + (result.stdout or "")).strip()
         if "not found" in detail.lower() or "Key" in detail:
@@ -1009,53 +1113,96 @@ def kaggle(
 # ---------------------------------------------------------------------------
 
 
-def pack_source() -> str:
-    """Zip source (src/configs/scripts/data-sample + pyproject + README) → gzip → base64.
+_PACK_SOURCE_CACHE: str | None = None
+_PACK_SOURCE_MTIME: float = 0.0
 
-    KHÔNG nhúng .env (kernel không push dataset nên không cần secrets).
-    """
-    keep_tops = {"src", "configs", "scripts", "data", "pyproject.toml", "README.md"}
-    exclude_dirs = {
-        ".venv",
-        ".uv-cache",
-        ".cache",
-        ".pytest_cache",
-        ".ruff_cache",
-        "__pycache__",
-        "kaggle",
-    }
+_KEEP_TOPS = {"src", "configs", "scripts", "data", "pyproject.toml", "README.md"}
+_EXCLUDE_DIRS = {
+    ".venv",
+    ".uv-cache",
+    ".cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    "__pycache__",
+    "kaggle",
+}
+
+
+def _collect_source_mtime() -> float:
+    """Trả về mtime lớn nhất của source files. 0.0 nếu không có file nào."""
+    latest = 0.0
+    for path in ROOT.rglob("*"):
+        if not _is_source_file(path):
+            continue
+        latest = max(latest, path.stat().st_mtime)
+    return latest
+
+
+def _is_source_file(path: Path) -> bool:
+    """Kiểm tra path có phải source file cần pack không."""
+    if not path.is_file():
+        return False
+    parts = path.relative_to(ROOT).parts
+    if any(part in _EXCLUDE_DIRS for part in parts):
+        return False
+    if parts[0] == "data":
+        return len(parts) >= 2 and parts[1] == "sample"
+    return parts[0] in _KEEP_TOPS
+
+
+def pack_source() -> str:
+    """Zip source → gzip → base64. Cache nếu source không đổi."""
+    global _PACK_SOURCE_CACHE, _PACK_SOURCE_MTIME
+    # Check cache: nếu chưa có hoặc source đổi → rebuild
+    if _PACK_SOURCE_CACHE is not None:
+        latest_mtime = _collect_source_mtime()
+        if latest_mtime <= _PACK_SOURCE_MTIME or latest_mtime == 0:
+            return _PACK_SOURCE_CACHE
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
         for path in sorted(ROOT.rglob("*")):
-            if not path.is_file():
-                continue
-            parts = path.relative_to(ROOT).parts
-            if any(part in exclude_dirs for part in path.parts):
-                continue
-            if parts[0] == "data":
-                if len(parts) < 2 or parts[1] != "sample":
-                    continue
-            elif parts[0] not in keep_tops:
+            if not _is_source_file(path):
                 continue
             archive.write(path, path.relative_to(ROOT).as_posix())
-    return base64.b64encode(gzip.compress(buffer.getvalue(), compresslevel=9)).decode("ascii")
+    result = base64.b64encode(gzip.compress(buffer.getvalue(), compresslevel=1)).decode("ascii")
+    _PACK_SOURCE_CACHE = result
+    _PACK_SOURCE_MTIME = _collect_source_mtime()
+    return result
 
 
-def env_vars_block() -> str:
+CHAIN_STEPS_ENV = "LEGALIR_CHAIN_STEPS"
+CHAIN_INDEX_ENV = "LEGALIR_CHAIN_INDEX"
+
+
+def env_vars_block(extra: list[tuple[str, str]] | None = None) -> str:
     """Toàn bộ env từ .env cho kernel (gồm KAGGLE_* để kernel push dataset)."""
-    return json.dumps(
-        [(key, value) for key, value in load_env().items() if value]
-    )
+    pairs = [(key, value) for key, value in load_env().items() if value]
+    pairs.extend(extra or [])
+    return json.dumps(pairs)
 
 
-def render_script(module: str, args: str, mounts: list[str], push_datasets: list[str] | None) -> str:
+def chain_env_extra(chain_steps: list[str] | None, chain_index: int | None) -> list[tuple[str, str]]:
+    """Chain info nhúng qua ENV_VARS — kernel con đọc để push tiếp."""
+    if not chain_steps or chain_index is None:
+        return []
+    return [(CHAIN_STEPS_ENV, json.dumps(chain_steps)), (CHAIN_INDEX_ENV, str(chain_index))]
+
+
+def render_script(
+    module: str,
+    args: str,
+    mounts: list[str],
+    push_datasets: list[str] | None,
+    chain_steps: list[str] | None = None,
+    chain_index: int | None = None,
+) -> str:
     source = RUNTIME.read_text(encoding="utf-8")
     replacements = {
         "__B64_ZIP__": json.dumps(pack_source()),
         "__MODULE__": json.dumps(module),
         "__ARGS__": json.dumps(args.split()),
         "__MOUNTS__": json.dumps(mounts),
-        "__ENV_VARS__": env_vars_block(),
+        "__ENV_VARS__": env_vars_block(chain_env_extra(chain_steps, chain_index)),
         "__PUSH_DATASETS__": json.dumps(push_datasets or []),
     }
     for placeholder, value in replacements.items():
@@ -1087,10 +1234,19 @@ def write_metadata(use_gpu: bool, mounts: list[str]) -> None:
     )
 
 
-def push_kernel(module: str, args: str, use_gpu: bool, mounts: list[str], push_datasets: list[str] | None) -> None:
+def push_kernel(
+    module: str,
+    args: str,
+    use_gpu: bool,
+    mounts: list[str],
+    push_datasets: list[str] | None,
+    chain_steps: list[str] | None = None,
+    chain_index: int | None = None,
+) -> None:
     KERNEL_DIR.mkdir(parents=True, exist_ok=True)
     (KERNEL_DIR / "kaggle_run.py").write_text(
-        render_script(module, args, mounts, push_datasets), encoding="utf-8"
+        render_script(module, args, mounts, push_datasets, chain_steps, chain_index),
+        encoding="utf-8",
     )
     write_metadata(use_gpu, mounts)
     logger.info(
@@ -1100,7 +1256,57 @@ def push_kernel(module: str, args: str, use_gpu: bool, mounts: list[str], push_d
         mounts,
         use_gpu,
     )
-    kaggle("kernels", "push", "-p", str(KERNEL_DIR), capture=False)
+    kaggle("kernels", "push", "-p", str(KERNEL_DIR), capture=False, timeout=600)
+
+
+def _chain_from_env() -> tuple[list[str] | None, int | None]:
+    """Chain kế thừa từ env (kernel cha truyền) — index đã +1 cho kernel con."""
+    raw_steps = os.environ.get(CHAIN_STEPS_ENV, "")
+    raw_index = os.environ.get(CHAIN_INDEX_ENV, "")
+    if not raw_steps or not raw_index:
+        return None, None
+    try:
+        steps = json.loads(raw_steps)
+        index = int(raw_index) + 1
+    except (ValueError, TypeError):
+        return None, None
+    if not isinstance(steps, list) or index < 0:
+        return None, None
+    return steps, index
+
+
+def _check_mounts(mounts: list[str]) -> None:
+    """Check datasets tồn tại song song (tiết kiệm network latency)."""
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError, as_completed
+    with ThreadPoolExecutor(max_workers=min(len(mounts), 5)) as pool:
+        futures = {
+            pool.submit(dataset_status, DATASETS[name][0]): name
+            for name in mounts
+        }
+        for future in as_completed(futures):
+            name = futures[future]
+            slug = DATASETS[name][0]
+            try:
+                status, _version = future.result(timeout=150)
+            except TimeoutError:
+                die(f"Kaggle API treo khi check dataset {slug} — chạy lại lệnh")
+            if status is None:
+                die(
+                    f"Dataset {slug} chưa tồn tại — chạy: python scripts/kaggle_cli.py push-dataset {name}"
+                )
+
+
+def _push_step(
+    step: str,
+    chain_steps: list[str] | None = None,
+    chain_index: int | None = None,
+) -> tuple[str, str, bool]:
+    """Check mounts + push kernel cho 1 step (dùng chung cho run và run-chain)."""
+    module, args, _, use_gpu, mounts, push_dataset = STEPS[step]
+    push_datasets = [push_dataset] if isinstance(push_dataset, str) else list(push_dataset) if push_dataset else None
+    _check_mounts(mounts or [])
+    push_kernel(module, args, use_gpu, mounts or [], push_datasets, chain_steps, chain_index)
+    return module, args, use_gpu
 
 
 # ---------------------------------------------------------------------------
@@ -1181,12 +1387,12 @@ def cmd_push_dataset(name: str) -> None:
     _, old_version = dataset_status(slug)
     if old_version is None:
         logger.info("Dataset %s chưa tồn tại — tạo mới", slug)
-        result = kaggle("datasets", "create", "-p", str(staging), "--dir-mode", "zip", check=False)
+        result = kaggle("datasets", "create", "-p", str(staging), "--dir-mode", "zip", check=False, timeout=600)
         if result.returncode != 0:
             die("Tạo dataset thất bại:\n" + (result.stderr or result.stdout or ""))
     else:
         logger.info("Dataset %s (v%d) — push version mới", slug, old_version)
-        kaggle("datasets", "version", "-p", str(staging), "-m", "update", "--dir-mode", "zip")
+        kaggle("datasets", "version", "-p", str(staging), "-m", "update", "--dir-mode", "zip", timeout=600)
     wait_dataset_ready(slug, old_version)
 
 
@@ -1346,32 +1552,30 @@ def finish_run(step: str, status: str) -> None:
         sys.exit(1)
 
 
-def cmd_run(step: str) -> None:
+def cmd_run(step: str, *argv: str) -> None:
     if step not in STEPS:
         die(f"Step không hợp lệ: {step} (có: {', '.join(STEPS)})")
-    module, args, _, use_gpu, mounts, push_dataset = STEPS[step]
-    push_datasets = [push_dataset] if isinstance(push_dataset, str) else list(push_dataset) if push_dataset else None
-    state = load_state()
-    if state:
-        logger.info(
-            "→ Kernel đang chạy '%s' từ %s (không push kernel mới) — tiếp tục theo dõi...",
-            state["step"],
-            state["started_at"],
-        )
-        try:
-            status = poll_kernel()
-        except KeyboardInterrupt:
-            logger.warning("Đã ngắt local. Kernel vẫn chạy — chạy lại `run <step>` để tiếp tục")
-            sys.exit(130)
-        finish_run(state["step"], status)
-        return
-    for name in mounts:
-        slug = DATASETS[name][0]
-        if dataset_status(slug)[0] is None:
-            die(
-                f"Dataset {slug} chưa tồn tại — chạy: python scripts/kaggle_cli.py push-dataset {name}"
+    push_only = "--push-only" in argv
+    if not push_only:
+        state = load_state()
+        if state:
+            logger.info(
+                "→ Kernel đang chạy '%s' từ %s (không push kernel mới) — tiếp tục theo dõi...",
+                state["step"],
+                state["started_at"],
             )
-    push_kernel(module, args, use_gpu, mounts, push_datasets)
+            try:
+                status = poll_kernel()
+            except KeyboardInterrupt:
+                logger.warning("Đã ngắt local. Kernel vẫn chạy — chạy lại `run <step>` để tiếp tục")
+                sys.exit(130)
+            finish_run(state["step"], status)
+            return
+    chain_steps, chain_index = _chain_from_env()
+    module, args, _use_gpu = _push_step(step, chain_steps, chain_index)
+    if push_only:
+        logger.info("→ VM: python -m legal.cli --task %s %s (push-only — không theo dõi)", module, args)
+        return
     save_state(step)
     logger.info("→ VM: python -m legal.cli --task %s %s", module, args)
     try:
@@ -1380,6 +1584,59 @@ def cmd_run(step: str) -> None:
         logger.warning("Đã ngắt local. Kernel vẫn chạy — chạy lại `run <step>` để tiếp tục")
         sys.exit(130)
     finish_run(step, status)
+
+
+def cmd_run_chain(*argv: str) -> None:
+    """Chạy chain kernels — mỗi kernel tự push kernel tiếp theo sau khi xong.
+
+    Usage: run-chain [--fast] [--from STEP] [--to STEP]
+    """
+    fast = False
+    chain_from = None
+    chain_to = None
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--fast":
+            fast = True
+            i += 1
+        elif argv[i] == "--from" and i + 1 < len(argv):
+            chain_from = argv[i + 1]
+            i += 2
+        elif argv[i] == "--to" and i + 1 < len(argv):
+            chain_to = argv[i + 1]
+            i += 2
+        else:
+            die(f"run-chain arg không hợp lệ: {argv[i]} (dùng --fast, --from STEP, --to STEP)")
+    chain = FAST_CHAIN if fast else CHAIN
+    start_name = chain_from or chain[0]
+    end_name = chain_to or chain[-1]
+    try:
+        start_idx = chain.index(start_name)
+    except ValueError:
+        die(f"Step '{start_name}' không tồn tại trong chain (có: {', '.join(chain)})")
+    try:
+        end_idx = chain.index(end_name)
+    except ValueError:
+        die(f"Step '{end_name}' không tồn tại trong chain (có: {', '.join(chain)})")
+    if start_idx > end_idx:
+        die(f"Step '{start_name}' (idx={start_idx}) đứng sau '{end_name}' (idx={end_idx}) — --from phải đứng trước --to")
+    steps = chain[start_idx:end_idx + 1]
+    logger.info("Chain: %d steps — %s", len(steps), " → ".join(steps))
+
+    # Push kernel đầu tiên (fire-and-forget) — mỗi step tự resolve mounts/push
+    # của nó khi tới lượt, nên không dùng union mounts/push ở đây.
+    first_step = steps[0]
+    logger.info(
+        "→ Chain: push kernel '%s/%s' cho step '%s' (chain: %s)...",
+        username(),
+        KERNEL_SLUG_NAME,
+        first_step,
+        " → ".join(steps),
+    )
+    module, args_str, _use_gpu = _push_step(first_step, steps, 0)
+    logger.info("→ VM: python -m legal.cli --task %s %s", module, args_str)
+    logger.info("→ Kernel sẽ tự push step tiếp theo sau khi xong — theo dõi tại kaggle.com/code/%s/%s",
+                username(), KERNEL_SLUG_NAME)
 
 
 def cmd_status() -> None:
@@ -1414,6 +1671,7 @@ def main(argv: list[str]) -> None:
     setup_logging()
     commands = {
         "run": cmd_run,
+        "run-chain": cmd_run_chain,
         "push-dataset": cmd_push_dataset,
         "pull-output": cmd_pull_output,
         "status": cmd_status,

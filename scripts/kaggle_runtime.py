@@ -32,7 +32,7 @@ MODULE = __MODULE__  # type: ignore  # noqa: F821  — "ir" hoặc "qa"
 ARGS = __ARGS__  # type: ignore  # noqa: F821  — list[str]
 MOUNTS = __MOUNTS__  # type: ignore  # noqa: F821  — list str: "data", "out-index", "out-reranker"
 ENV_VARS = __ENV_VARS__  # type: ignore  # noqa: F821  — list[(key, value)] từ .env (gồm KAGGLE_*)
-PUSH_DATASETS = __PUSH_DATASETS__  # type: ignore  # noqa: F821  — list, ví dụ ["out-pairs-v3", "out-lexical"]
+PUSH_DATASETS = __PUSH_DATASETS__  # type: ignore  # noqa: F821 — list, ví dụ ["out-pairs-v3", "out-lexical"]
 for _env_key, _env_value in ENV_VARS:
     os.environ.setdefault(_env_key, _env_value)
 
@@ -122,11 +122,46 @@ def log_input_tree() -> None:
                 LOGGER.info("    /kaggle/input/%s/%s", item.name, sub.name)
 
 
+def _extract_archive_into(archive: Path, target: Path) -> None:
+    """Bung 1 file .zip do push `--dir-mode zip` tạo ra vào đúng vị trí.
+
+    Zip có thể giữ prefix thư mục (`dense_cache/...`) hoặc chứa file phẳng.
+    Đích: chính `target` nếu `target.name == archive.stem`
+    (ví dụ out-lexical → artifacts/dense_cache + dense_cache.zip),
+    ngược lại `target/<stem>` (ví dụ out-index → artifacts/ +
+    dense_cache.zip/index.zip).
+    """
+    stem = archive.stem
+    with zipfile.ZipFile(archive) as zf:
+        members = [info for info in zf.infolist() if not info.is_dir()]
+        names = [info.filename for info in members]
+        prefix = stem + "/"
+        if names and all(name.startswith(prefix) for name in names):
+            stripped = {name: name[len(prefix):] for name in names}
+        else:
+            stripped = {name: name for name in names}
+        dest_root = target if target.name == stem else target / stem
+        for info in members:
+            rel = stripped[info.filename]
+            if not rel or rel.startswith(("/", "\\")) or ".." in Path(rel).parts:
+                continue
+            out = dest_root / rel
+            out.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info) as src, out.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+    archive.unlink()
+
+
 def extract_dataset_dir(source: Path, target: Path) -> None:
     """Giải nén dataset dạng folder/zip vào target (writable)."""
     target.mkdir(parents=True, exist_ok=True)
     if source.is_dir():
         shutil.copytree(source, target, dirs_exist_ok=True)
+        # Dataset push bằng --dir-mode zip để lại <dir>.zip trong dataset —
+        # copytree không bung → cache miss hàng loạt (vụ out-lexical 15/09:
+        # dense_cache.zip nằm nguyên trong target, fit lại TF-IDF 11 phút).
+        for archive in sorted(target.glob("*.zip")):
+            _extract_archive_into(archive, target)
     else:
         if source.suffix == ".zip":
             with zipfile.ZipFile(source) as archive:
@@ -197,6 +232,27 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-pairs-hybrid → artifacts/training_pairs_v3.jsonl")
         else:
             LOGGER.warning("Không mount được legalir-out-pairs-hybrid — thiếu stage-aware pairs")
+    if "out-pairs-v2" in MOUNTS:
+        source = find_input("legalir-out-pairs-v2")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-pairs-v2 → artifacts/training_pairs_v3.jsonl")
+        else:
+            LOGGER.warning("Không mount được legalir-out-pairs-v2 — thiếu reranker-mined pairs")
+    if "out-candidates" in MOUNTS:
+        source = find_input("legalir-out-candidates")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-candidates → artifacts/candidates_top40.jsonl")
+        else:
+            LOGGER.warning("Không mount được legalir-out-candidates — thiếu candidates top-40")
+    if "out-scores" in MOUNTS:
+        source = find_input("legalir-out-scores")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-scores → artifacts/reranker_scores.jsonl")
+        else:
+            LOGGER.warning("Không mount được legalir-out-scores — thiếu zero-shot scores")
     if "out-rankings" in MOUNTS:
         source = find_input("legalir-out-rankings")
         if source is not None:
@@ -261,9 +317,9 @@ def install_deps() -> None:
         raise RuntimeError("pip install thất bại")
     # Fingerprint env — pip -q không lộ version, cần để truy khi kết quả lệch.
     run([sys.executable, "-c",
-         "import torch,transformers,accelerate,peft;"
-         "print('ENV', torch.__version__, transformers.__version__, "
-         "accelerate.__version__, peft.__version__)"])
+         ("import torch,transformers,accelerate,peft;"
+          "print('ENV', torch.__version__, transformers.__version__, "
+          "accelerate.__version__, peft.__version__)")])
 
 
 def run_job() -> int:
@@ -276,6 +332,9 @@ def run_job() -> int:
     is_ltr_tune = bool(ARGS) and ARGS[0] == "tune-ltr"
     is_ens_check = bool(ARGS) and ARGS[0] == "check-ensemble-oof"
     is_eval_candidates = bool(ARGS) and ARGS[0] == "eval-candidates-dev"
+    is_retrieve_candidates = bool(ARGS) and ARGS[0] == "retrieve-candidates"
+    is_score_zeroshot = bool(ARGS) and ARGS[0] == "score-zeroshot"
+    is_mine_pairs = bool(ARGS) and ARGS[0] == "mine-pairs"
     is_training = bool(ARGS) and ARGS[0] == "train-transformer"
     if is_migrate:
         # Migration datasets giữa accounts — script độc lập đọc env
@@ -307,14 +366,32 @@ def run_job() -> int:
             str(PROJECT_DIR / "scripts" / "eval_candidates_dev.py"),
             *ARGS[1:],
         ]
+    elif is_retrieve_candidates:
+        # Retrieve lexical top-40 chunks — CPU script độc lập.
+        command = [
+            sys.executable,
+            str(PROJECT_DIR / "scripts" / "retrieve_candidates.py"),
+            *ARGS[1:],
+        ]
+    elif is_score_zeroshot:
+        # Zero-shot bge-reranker scoring — GPU script độc lập.
+        command = [
+            sys.executable,
+            str(PROJECT_DIR / "scripts" / "score_zeroshot.py"),
+            *ARGS[1:],
+        ]
+    elif is_mine_pairs:
+        # Mine pairs từ candidates + scores — CPU script độc lập.
+        command = [
+            sys.executable,
+            str(PROJECT_DIR / "scripts" / "mine_pairs.py"),
+            *ARGS[1:],
+        ]
     elif is_training:
         launcher = shutil.which("accelerate") or str(Path(sys.executable).parent / "accelerate")
         command = [launcher, "launch", "-m", "legal.cli", "--task", MODULE, *ARGS]
-        # Giảm fragmentation VRAM — train batch động trên T4 14.56 GiB sát trần
-        os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
     else:
         command = [sys.executable, "-m", "legal.cli", "--task", MODULE, *ARGS]
-    LOGGER.info("+ %s", subprocess.list2cmdline(command))
     started = time.perf_counter()
     exit_code = run(command, timeout=11 * 3600)
     LOGGER.info("Job thoát mã %d sau %.1fs", exit_code, time.perf_counter() - started)
@@ -329,6 +406,9 @@ _MOUNT_SKIP: dict[str, tuple[str, ...]] = {
     "out-lexical": ("dense_cache",),
     "out-pairs-v3": ("training_pairs_v3.jsonl",),
     "out-pairs-hybrid": ("training_pairs_v3.jsonl",),
+    "out-pairs-v2": ("training_pairs_v3.jsonl",),
+    "out-candidates": ("candidates_top40.jsonl",),
+    "out-scores": ("reranker_scores.jsonl",),
     # out-rankings KHÔNG skip (fix 14/09): dump + oof + booster chỉ ~6MB mà là
     # content thiết yếu — skip khiến step nào mount nó (train-ltr/tune) push
     # version mới LÀM RƠI dump/oof (version replace, không merge). Mọi step
@@ -346,6 +426,11 @@ def collect_outputs() -> None:
     skip_top_level: set[str] = set()
     for mount in MOUNTS:
         skip_top_level.update(_MOUNT_SKIP.get(mount, ()))
+    if "out-index" in PUSH_DATASETS:
+        # index-dense là PRODUCER của dense_cache/index — dù mount out-lexical
+        # (cung cấp cùng tên dense_cache), embeddings vừa encode phải được đẩy
+        # lên out-index. Clear skip để không triệt sản phẩm của step.
+        skip_top_level = set()
     for name in ("artifacts", "models", "submissions"):
         source = PROJECT_DIR / name
         if source.is_dir() and any(source.iterdir()):
@@ -393,6 +478,26 @@ def _resolve_username() -> str:
     return ""
 
 
+def _lexical_cache_sources() -> list[Path]:
+    """Joblib TF-IDF production cho dataset out-lexical.
+
+    Mirror `kaggle_cli._lexical_caches` (15/09: thống nhất 2 đường push —
+    trước đây kernel push cả dir dense_cache còn local chỉ push 1 joblib).
+    Chọn file LỚN NHẤT để phân biệt cache production (~1.5GB) với cache
+    smoke/subset (~33MB). KHÔNG push chunks jsonl: re-chunk rẻ (~15s) và
+    fingerprint content-derived nên lexical vẫn hit.
+    """
+    cache_dir = OUTPUT_DIR / "artifacts" / "dense_cache"
+    if not cache_dir.is_dir():
+        return []
+    ordered = sorted(
+        cache_dir.glob("lexical_*.joblib"),
+        key=lambda path: path.stat().st_size,
+        reverse=True,
+    )
+    return ordered[:1]
+
+
 def push_dataset(name: str) -> None:
     """Push sản phẩm task này lên Kaggle dataset (dùng credentials .env)."""
     import json as json_mod
@@ -402,11 +507,14 @@ def push_dataset(name: str) -> None:
         "out-lexical": "legalir-out-lexical",
         "out-pairs-v3": "legalir-out-pairs-v3",
         "out-pairs-hybrid": "legalir-out-pairs-hybrid",
+        "out-pairs-v2": "legalir-out-pairs-v2",
         "out-rankings": "legalir-out-rankings",
         "out-reranker": "legalir-out-reranker",
         "out-reranker-micro": "legalir-out-reranker-micro",
         "out-reranker-micro-hybrid": "legalir-out-reranker-micro-hybrid",
         "out-qa-generator": "legalir-out-qa-generator",
+        "out-candidates": "legalir-out-candidates",
+        "out-scores": "legalir-out-scores",
     }[name]
     owner = _resolve_username()
     if not owner:
@@ -451,6 +559,10 @@ def push_dataset(name: str) -> None:
         sources = [s for s in sources if s.is_file()]
         # Kaggle giới hạn title 6-50 ký tự (vụ fail 13/09: 63 ký tự).
         title = "LegalIR pairs (hybrid candidates)"
+    elif name == "out-pairs-v2":
+        sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v3.jsonl"]
+        sources = [s for s in sources if s.is_file()]
+        title = "LegalIR reranker-mined pairs v2"
     elif name == "out-reranker" or name == "out-reranker-micro" or name == "out-reranker-micro-hybrid":
         # Keep the dataset layout `models/reranker-lora/...`; mounting it into
         # PROJECT_DIR/artifacts restores the CLI path
@@ -470,6 +582,19 @@ def push_dataset(name: str) -> None:
         sources = [OUTPUT_DIR / "artifacts" / "models"]
         sources = [s for s in sources if s.is_dir()]
         title = "LegalIR QA generator (LoRA Qwen3-1.7B)"
+    elif name == "out-lexical":
+        # Chỉ joblib TF-IDF production (mirror kaggle_cli._lexical_caches);
+        # mount out-lexical extract ngược về artifacts/dense_cache (setup_layout).
+        sources = _lexical_cache_sources()
+        title = "LegalIR lexical cache"
+    elif name == "out-candidates":
+        sources = [OUTPUT_DIR / "artifacts" / "candidates_top40.jsonl"]
+        sources = [s for s in sources if s.is_file()]
+        title = "LegalIR candidates top-40"
+    elif name == "out-scores":
+        sources = [OUTPUT_DIR / "artifacts" / "reranker_scores.jsonl"]
+        sources = [s for s in sources if s.is_file()]
+        title = "LegalIR reranker zero-shot scores"
     else:
         return
 
@@ -504,6 +629,20 @@ def push_dataset(name: str) -> None:
         timeout=30,
     )
     dataset_exists = check == 0
+
+    # Lấy version hiện tại TRƯỚC khi push — poll phải chờ version MỚI ready,
+    # tránh return sớm khi thấy version cũ "ready" trong lúc upload.
+    version_before = 0
+    try:
+        _prev = subprocess.run(
+            ["kaggle", "datasets", "status", dataset_full, "--format", "json"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=30, check=False,
+        )
+        if _prev.returncode == 0:
+            version_before = int(json_mod.loads(_prev.stdout).get("current_version_number", 0))
+    except Exception:  # noqa: BLE001, S110 — query trước push, fail thì dùng 0
+        pass
 
     if dataset_exists:
         LOGGER.info("Push version mới cho %s", dataset_full)
@@ -540,11 +679,15 @@ def push_dataset(name: str) -> None:
                 status = info.get("status", "")
                 version = info.get("current_version_number", 0)
                 if status == "ready":
-                    LOGGER.info("Dataset %s sẵn sàng (v%d)", dataset_full, version)
-                    return
+                    if version > version_before:
+                        LOGGER.info("Dataset %s sẵn sàng (v%d)", dataset_full, version)
+                        return
+                    LOGGER.debug("Dataset %s ready nhưng v%d <= v%d — chờ tiếp", dataset_full, version, version_before)
                 if status == "error":
-                    LOGGER.error("Dataset %s xử lý thất bại", dataset_full)
-                    return
+                    if version > version_before:
+                        LOGGER.error("Dataset %s xử lý thất bại (v%d)", dataset_full, version)
+                        return
+                    LOGGER.debug("Dataset %s error v%d cũ — chờ version mới", dataset_full, version)
             except (json_mod.JSONDecodeError, AttributeError):
                 pass
         time.sleep(15)
@@ -587,6 +730,33 @@ def main() -> None:
         if success and PUSH_DATASETS:
             for ds in PUSH_DATASETS:
                 push_dataset(ds)
+        # Chain mode (fire-and-forget): push kernel tiếp theo rồi finish ngay,
+        # không poll — kernel con tự chạy độc lập.
+        if success:
+            import json as _json
+
+            try:
+                raw_steps = os.environ.get("LEGALIR_CHAIN_STEPS", "")
+                raw_index = os.environ.get("LEGALIR_CHAIN_INDEX", "")
+                steps = _json.loads(raw_steps) if raw_steps else []
+                index = int(raw_index) if raw_index else -1
+            except (ValueError, TypeError):
+                steps, index = [], -1
+            if isinstance(steps, list) and 0 <= index + 1 < len(steps):
+                next_step = steps[index + 1]
+                LOGGER.info("Chain: push kernel step '%s' (%d/%d)", next_step, index + 2, len(steps))
+                try:
+                    subprocess.run(
+                        [sys.executable, str(PROJECT_DIR / "scripts" / "kaggle_cli.py"),
+                         "run", next_step, "--push-only"],
+                        check=True,
+                    )
+                except (subprocess.CalledProcessError, OSError) as exc:
+                    LOGGER.error(
+                        "Chain: push kernel '%s' thất bại (%s) — step hiện tại vẫn xong, "
+                        "chạy tay: python scripts/kaggle_cli.py run %s",
+                        next_step, exc, next_step,
+                    )
     finally:
         cleanup()
     print(

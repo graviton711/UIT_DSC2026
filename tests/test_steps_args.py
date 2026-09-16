@@ -27,6 +27,9 @@ PSEUDO_COMMANDS = {
     "tune-ltr",
     "check-ensemble-oof",
     "eval-candidates-dev",
+    "retrieve-candidates",
+    "score-zeroshot",
+    "mine-pairs",
 }
 
 

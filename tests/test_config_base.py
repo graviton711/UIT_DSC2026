@@ -59,7 +59,7 @@ def test_production_bit_identical_to_champion_chain() -> None:
     assert dense["enabled"] is True
     assert dense["model"] == "AITeamVN/Vietnamese_Embedding_v2"
     assert dense["fusion"] == "rrf"
-    assert dense["max_length"] == 512
+    assert dense["max_length"] == 1024
     assert dense["weight"] == 0.4
     assert config["seed"] == 2026
     assert config["data"]["documents"] == "data/legalir/selected_contexts"

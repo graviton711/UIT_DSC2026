@@ -40,7 +40,7 @@ retrieval:
     model: AITeamVN/Vietnamese_Embedding_v2
     weight: 0.4            # fusion RRF query-time; index step không dùng weight
     batch_size: 64         # encode corpus (index step); query encode cùng giá trị — throughput knob
-    max_length: 512
+    max_length: 1024
     fusion: rrf
 
 indexing:

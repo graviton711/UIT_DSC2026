@@ -87,28 +87,22 @@ def mine_training_pairs(
     exclude_question_ids: set[str] | None = None,
     use_hybrid_candidates: bool = False,
     hybrid_candidate_k: int | None = None,
+    score_source: str = "sparse",
+    perc_pos: float = 0.95,
 ) -> list[dict[str, Any]]:
-    """Chunk-level mining: top-N chunk theo điểm sparse, nhãn theo doc.
+    """Chunk-level mining: top-N chunk, positive/negative theo score_source.
 
-    Positive = chunk thuộc doc answer trong top-N sparse. Khi có nhiều
-    positive chunks: cap_pos=1 giữ chunk ĐẦU theo thứ tự sparse.
-    Negative = chunk sai doc còn lại, bỏ qua `neg_min_rank`
-    hạng đầu (tránh false negative), dedup `dedup_per_doc` chunk/doc,
-    random sample `negatives_per_query` từ window. Câu không có chunk
-    positive nào trong top-N bị skip.
+    score_source="sparse" (mặc định): giữ nguyên protocol champion 17/08 —
+    positive = chunk đầu theo sparse rank, negative = random từ sparse window.
 
-    `cap_pos`/`cap_hard` cắt số pair/câu TRÊN THỨ TỰ SAMPLE (pos đầu + hard
-    đầu, không sort) — champion protocol 17/08. `exclude_question_ids` loại
-    câu (dev) SAU khi mine — rng stream giữ nguyên, chống leak.
+    score_source="reranker": zero-shot reranker score cho cả positive selection
+    và negative filtering. Positive = chunk gold có reranker score CAO nhất.
+    Negative = negatives mà reranker đang nhầm (score > 0). PercPos filter:
+    skip negatives có score > perc_pos × max_gold_score (NV-Retriever).
+    Nếu reranker load fail → fallback sparse + warning.
 
-    `use_hybrid_candidates=True`: cửa sổ candidate KHÔNG còn là top-N
-    chunk toàn corpus mà là chunks thuộc top-K DOCS theo RRF hybrid
-    (sparse_combined + dense, k=60 — y hệt `_retrieval_scores` lúc
-    inference). K = `hybrid_candidate_k` hoặc `reranker.candidate_k`
-    (40). Mục tiêu: pairs cùng phân phối candidate mà reranker thấy lúc
-    rerank (stage-aware mining — LCE/MeVer/FPT-DRiLL). Chunk ordering
-    bên trong window vẫn sparse (khớp `chunk_selection=sparse`).
-    Cũng yêu cầu dense enabled + `out-index` mounted.
+    `use_hybrid_candidates=True`: cửa sổ candidate = chunks thuộc top-K
+    DOCS theo RRF hybrid, chunk ordering vẫn sparse.
     """
     retrieval_config = json.loads(json.dumps(config))
     retrieval_config["reranker"]["type"] = "none"
@@ -220,6 +214,9 @@ def mine_training_pairs(
     chunk_n = max(1, chunk_n)
     dedup_per_doc = max(1, dedup_per_doc)
     neg_min_rank = max(1, neg_min_rank)
+    # chunk→doc POSITION (int) cho max-pool; document_id (str) KHÔNG dùng
+    # làm index numpy được (IndexError 15/09 trên kernel retrieve-candidates).
+    chunk_doc_idx = np.asarray(lexical.chunk_document_indices, dtype=np.intp)
     chunk_doc_ids = np.fromiter(
         (documents[index].document_id for index in lexical.chunk_document_indices),
         dtype=object,
@@ -229,7 +226,38 @@ def mine_training_pairs(
         f"{chunk.title}\n{chunk.content}".strip() for chunk in lexical.chunks
     ]
     all_ids = list(by_id)
+    # --- Reranker mining: load stock reranker (zero-shot) ---
+    reranker = None
+    if score_source == "reranker":
+        from legal.retrieval.rerank import build_reranker
+
+        reranker_cfg = json.loads(json.dumps(config))
+        reranker_cfg.setdefault("reranker", {})
+        reranker_cfg["reranker"]["type"] = "transformer"
+        reranker_cfg["reranker"].setdefault(
+            "model_path", "BAAI/bge-reranker-v2-m3"
+        )
+        reranker_cfg["reranker"].setdefault("batch_size", 16)
+        reranker_cfg["reranker"].setdefault("max_length", 2048)
+        try:
+            reranker = build_reranker(
+                reranker_cfg.get("reranker"), project_root=None
+            )
+            LOGGER.info(
+                "Reranker mining: loaded %s (batch_size=%s, max_length=%s)",
+                reranker_cfg["reranker"]["model_path"],
+                reranker_cfg["reranker"]["batch_size"],
+                reranker_cfg["reranker"]["max_length"],
+            )
+        except Exception:
+            LOGGER.warning(
+                "Reranker mining: không thể load reranker — fallback sparse",
+                exc_info=True,
+            )
+            reranker = None
     records: list[dict[str, Any]] = []
+    recall_at_40_hits = 0
+    recall_at_40_total = 0
     for processed, question in enumerate(questions, start=1):
         if processed % 500 == 0 or processed == len(questions):
             LOGGER.info("mine: %d/%d câu", processed, len(questions))
@@ -241,6 +269,15 @@ def mine_training_pairs(
             raise ValueError(f"Nhãn {sorted(invalid)} không tồn tại trong corpus")
         scores = lexical.score_chunks(question.text)
         order = np.argsort(-scores)
+        # Recall@40: max-pool chunk→doc, check gold in top-40 docs
+        doc_scores = np.zeros(len(documents), dtype=np.float32)
+        np.maximum.at(doc_scores, chunk_doc_idx, np.asarray(scores, dtype=np.float32))
+        top_40_doc_ids = set()
+        for idx in np.argsort(-doc_scores)[:40]:
+            top_40_doc_ids.add(documents[int(idx)].document_id)
+        recall_at_40_total += 1
+        if positive_ids & top_40_doc_ids:
+            recall_at_40_hits += 1
         if use_hybrid_candidates and hybrid_k is not None:
             # Stage-aware mining: sparse per-question (nhanh ~0.2s),
             # dense vectorized 1 matmul (~5ms). Window trống → skip.
@@ -276,12 +313,70 @@ def mine_training_pairs(
         ]
         if not positive_chunks:
             continue
-        candidates = _negative_chunk_candidates(
-            top, chunk_doc_ids, positive_ids, dedup_per_doc, neg_min_rank
-        )
-        negative_chunks = rng.sample(
-            candidates, min(negatives_per_query, len(candidates))
-        )
+        # --- Reranker scoring ---
+        reranker_scores: np.ndarray | None = None
+        s_pos_max = 0.0
+        if reranker is not None and len(top) > 0:
+            try:
+                top_texts = [chunk_texts[int(idx)] for idx in top]
+                reranker_scores = reranker.score_chunks(question.text, top_texts)
+                # Lấy max score trong các positive chunks
+                pos_mask = np.fromiter(
+                    (chunk_doc_ids[int(idx)] in positive_ids for idx in top),
+                    dtype=bool,
+                    count=len(top),
+                )
+                pos_scores = reranker_scores[pos_mask]
+                if len(pos_scores) > 0:
+                    s_pos_max = float(pos_scores.max())
+            except Exception:
+                LOGGER.warning(
+                    "Reranker score fail cho câu %s — fallback sparse",
+                    question.question_id,
+                    exc_info=True,
+                )
+                reranker_scores = None
+        # Positive selection: nếu reranker active, chọn chunk gold có score cao nhất
+        if reranker is not None and reranker_scores is not None:
+            # Map chunk_index (trong top) → reranker score
+            pos_chunk_scores = [
+                (int(idx), float(reranker_scores[i]))
+                for i, idx in enumerate(top)
+                if chunk_doc_ids[int(idx)] in positive_ids
+            ]
+            pos_chunk_scores.sort(key=lambda x: x[1], reverse=True)
+            positive_chunks = [pos_chunk_scores[0][0]]
+        # PercPos filter: bỏ negatives mà reranker đã chấm đúng
+        negative_chunks: list[int] = []
+        if reranker is not None and reranker_scores is not None and s_pos_max > 1e-6:
+            threshold = perc_pos * s_pos_max
+            candidates = _negative_chunk_candidates(
+                top, chunk_doc_ids, positive_ids, dedup_per_doc, neg_min_rank
+            )
+            # Lọc theo reranker score
+            filtered = []
+            skipped_false_neg = 0
+            for ci in candidates:
+                idx_in_top = int(np.where(top == ci)[0][0]) if ci in top else -1
+                if idx_in_top >= 0 and float(reranker_scores[idx_in_top]) > threshold:
+                    skipped_false_neg += 1
+                    continue
+                filtered.append(ci)
+            if skipped_false_neg > 0:
+                LOGGER.debug(
+                    "PercPos: câu %s bỏ %d/%d negatives (threshold=%.4f)",
+                    question.question_id, skipped_false_neg, len(candidates), threshold,
+                )
+            negative_chunks = rng.sample(
+                filtered, min(negatives_per_query, len(filtered))
+            )
+        else:
+            candidates = _negative_chunk_candidates(
+                top, chunk_doc_ids, positive_ids, dedup_per_doc, neg_min_rank
+            )
+            negative_chunks = rng.sample(
+                candidates, min(negatives_per_query, len(candidates))
+            )
         selected = [(index, 1) for index in positive_chunks] + [
             (index, 0) for index in negative_chunks
         ]
@@ -334,6 +429,17 @@ def mine_training_pairs(
                                 }
                             )
         for chunk_index, label in selected:
+            # retrieval_score: reranker score nếu active,否则 sparse score
+            if reranker_scores is not None and label == 1:
+                # Positive: dùng reranker score (đã chọn chunk cao nhất)
+                idx_in_top = int(np.where(top == chunk_index)[0][0]) if chunk_index in top else -1
+                rscore = float(reranker_scores[idx_in_top]) if idx_in_top >= 0 else float(scores[chunk_index])
+            elif reranker_scores is not None and label == 0:
+                # Negative: dùng reranker score (boundary signal)
+                idx_in_top = int(np.where(top == chunk_index)[0][0]) if chunk_index in top else -1
+                rscore = float(reranker_scores[idx_in_top]) if idx_in_top >= 0 else 0.0
+            else:
+                rscore = float(scores[chunk_index])
             question_rows.append(
                 {
                     "question_id": question.question_id,
@@ -341,7 +447,7 @@ def mine_training_pairs(
                     "document_id": chunk_doc_ids[chunk_index],
                     "passage": chunk_texts[chunk_index],
                     "label": label,
-                    "retrieval_score": float(scores[chunk_index]),
+                    "retrieval_score": rscore,
                 }
             )
         if exclude_question_ids is not None and question.question_id in exclude_question_ids:
@@ -349,6 +455,11 @@ def mine_training_pairs(
             # không ghi pairs — chống leak.
             continue
         records.extend(question_rows)
+    recall_pct = 100.0 * recall_at_40_hits / recall_at_40_total if recall_at_40_total else 0.0
+    LOGGER.info(
+        "Recall@40 (sparse, chunk→doc max-pool): %d/%d = %.1f%%",
+        recall_at_40_hits, recall_at_40_total, recall_pct,
+    )
     return records
 
 
