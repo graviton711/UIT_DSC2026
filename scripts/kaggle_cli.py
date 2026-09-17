@@ -1082,6 +1082,17 @@ def finish_run(step: str, status: str) -> None:
         logger.info("→ Step '%s' xong — %s files đã đồng bộ về local", step, count)
     else:
         print_log_tail(results)
+        # Kernel error ≠ không có artifact: job chính có thể đã xong (vd train
+        # save adapter vào output/) rồi chết ở bước sau (push_dataset KeyError
+        # 19/09 → mất adapter 70'). Vẫn pull để cứu phần đã sinh.
+        try:
+            salvage = OUTPUT_DIR / time.strftime("%Y%m%d-%H%M%S-error")
+            salvage.mkdir(parents=True, exist_ok=True)
+            pull_output(salvage)
+            salvaged = unpack_output(salvage)
+            logger.info("→ Kernel error — đã cứu %s files vào local (raw: %s)", salvaged, salvage)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            logger.warning("Không pull được output của kernel lỗi: %s", exc)
         clear_state()
         logger.info("→ Kernel error — xem log ở trên hoặc mở web: %s", kernel_url())
         sys.exit(1)

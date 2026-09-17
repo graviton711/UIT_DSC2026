@@ -493,6 +493,7 @@ def push_dataset(name: str) -> None:
         "out-pairs-v4": "legalir-out-pairs-v4",
         "out-reranker": "legalir-out-reranker",
         "out-reranker-lambda": "legalir-out-reranker-lambda",
+        "out-reranker-st-bce": "legalir-out-reranker-st-bce",
         "out-qa-generator": "legalir-out-qa-generator",
         "out-candidates": "legalir-out-candidates",
         "out-scores": "legalir-out-scores",
@@ -533,6 +534,12 @@ def push_dataset(name: str) -> None:
         sources = [OUTPUT_DIR / "artifacts" / "models" / "reranker-lambda"]
         sources = [s for s in sources if s.is_dir()]
         title = "LegalIR reranker Lambda (LoRA)"
+    elif name == "out-reranker-st-bce":
+        # Subdir adapter BCE-v4 (gate parity pipeline ST) — không đẩy cả models/
+        # (kẻo lẫn adapter champion như bug out-reranker).
+        sources = [OUTPUT_DIR / "artifacts" / "models" / "reranker-st-bce"]
+        sources = [s for s in sources if s.is_dir()]
+        title = "LegalIR reranker BCE-v4 ST (LoRA)"
     elif name == "out-qa-generator":
         # Keep the dataset layout `models/qa-lora/...`; mounting it into
         # PROJECT_DIR/artifacts restores `artifacts/models/qa-lora`.

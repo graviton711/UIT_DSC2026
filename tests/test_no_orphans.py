@@ -42,6 +42,23 @@ RETIRED_DATASETS: set[str] = {
 }
 
 
+def test_every_dataset_slug_wired_into_kernel_runtime() -> None:
+    """Mọi dataset phải có slug + execute-branch trong kaggle_runtime.py.
+
+    Kernel là BẢN SAO source nhúng base64 (không import kaggle_cli) — registry
+    trùng lặp ở 2 nơi. Bug 19/09: thêm `out-reranker-st-bce` vào kaggle_cli
+    nhưng quên bản kernel → train xong 70' thì `push_dataset` chết `KeyError`,
+    mất luôn adapter. Test này bắt mọi dataset mới phải sync cả 2 phía.
+    """
+    module = _load_cli()
+    runtime_text = _text_of("kaggle_runtime.py")
+    for name, (slug, _paths) in sorted(module.DATASETS.items()):
+        assert f'"{slug}"' in runtime_text, (
+            f"dataset {name} (slug {slug}) thiếu trong kaggle_runtime.py — "
+            "kernel push sẽ KeyError"
+        )
+
+
 def test_step_push_targets_exist_in_datasets() -> None:
     """Mọi dataset step push phải có trong DATASETS (kẻo push vào hư không)."""
     module = _load_cli()
