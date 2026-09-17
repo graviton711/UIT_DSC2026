@@ -58,6 +58,13 @@ class HybridRanker:
         self.reranker = reranker
         self.reranker_config = config.get("reranker", {})
         self.chunk_selection = str(self.reranker_config.get("chunk_selection", "sparse"))
+        # Near-tie resolve (19/09): trong cửa sổ ε quanh điểm final, reorder theo
+        # 1 rule thay thế. Offline sweep (dev 500): dense@ε=0.05 = +0.77 điểm —
+        # reranker bó tay ở vùng "2 văn bản đều trả lời được" (19/27 ca) nhưng
+        # dense embedding phân biệt được (margin analysis: dense đồng ý gold
+        # trong 74% miss). Mặc định tắt — bật bằng config, không đổi behavior
+        # champion khi flag-off.
+        self.near_tie = dict(self.reranker_config.get("near_tie", {}) or {})
         self.documents_by_id = {document.document_id: document for document in documents}
         self._stage_times: dict[str, float] = {
             "score_all": 0.0,
@@ -163,7 +170,46 @@ class HybridRanker:
             )
             for index in order
         ]
+        ranked = self._resolve_near_ties(ranked, query)
         return ranked
+
+    def _resolve_near_ties(self, ranked: list[RankedDocument], query: str) -> list[RankedDocument]:
+        """Reorder trong cluster near-tie (chênh điểm < ε) theo rule thay thế.
+
+        Chỉ đổi thứ tự TRONG cluster — điểm final và mọi score giữ nguyên, thứ
+        tự ngoài cluster bất biến (behavior champion khi flag-off). Rule:
+        `dense` (dense_score desc — offline sweep +0.57…+0.77 dev) hoặc
+        `none` (tắt).
+        """
+        rule = str(self.near_tie.get("rule", "none"))
+        if rule == "none" or len(ranked) < 2:
+            return ranked
+        if rule != "dense":
+            get_logger("retrieval").warning(
+                "near_tie.rule=%s không hỗ trợ — bỏ qua (hỗ trợ: none|dense)", rule
+            )
+            return ranked
+        eps = float(self.near_tie.get("eps", 0.05))
+        key = {"dense": lambda r: r.dense_score, "none": lambda r: 0.0}[rule]
+
+        resolved: list[RankedDocument] = []
+        cluster: list[RankedDocument] = []
+        order_index = {r.document_id: i for i, r in enumerate(ranked)}
+
+        def flush() -> None:
+            if not cluster:
+                return
+            if len(cluster) > 1:
+                cluster.sort(key=lambda r: (-key(r), order_index[r.document_id]))
+            resolved.extend(cluster)
+            cluster.clear()
+
+        for row in ranked:
+            if cluster and abs(cluster[-1].score - row.score) > eps:
+                flush()
+            cluster.append(row)
+        flush()
+        return resolved
 
     def predict(self, questions: list[Question]) -> dict[str, list[RankedDocument]]:
         logger = get_logger("retrieval")

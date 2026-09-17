@@ -49,6 +49,9 @@ reranker:
   max_length: 2048
   chunk_k: 5
   retrieval_blend: 0.25
+  near_tie:
+    rule: dense        # none|dense — reorder cluster chênh < eps theo dense_score (offline sweep +0.77 dev 19/09)
+    eps: 0.05
 
 training:
   pairs_path: artifacts/training_pairs_v3.jsonl    # output của mine-negatives, input của train
