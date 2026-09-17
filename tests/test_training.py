@@ -113,6 +113,41 @@ def test_cuda_supports_bf16_matches_capability():
         assert cuda_supports_bf16() == bool(cap_major >= 8 and torch.cuda.is_bf16_supported())
 
 
+def test_cap_none_means_keep_all_not_drop():
+    # Regression 19/09: None = KHÔNG cap (giữ hết), không phải "bỏ hết".
+    # Tổ hợp pos=None + neg_hard=5 từng làm rơi toàn bộ positive (train 0 pos).
+    kept = _cap_pairs_per_question(ROWS, pos_per_question=None, neg_hard_per_question=1, neg_random_per_question=0)
+    positives = [row for row in kept if int(row["label"])]
+    assert len(positives) == 3  # q1: 1, q2: 2 — giữ hết
+    assert len(kept) == 5  # 3 pos + 1 hard/câu
+
+
+def test_cap_zero_drops_all_of_that_kind():
+    kept = _cap_pairs_per_question(ROWS, pos_per_question=0, neg_hard_per_question=1, neg_random_per_question=0)
+    assert not [row for row in kept if int(row["label"])]
+    assert len(kept) == 2  # mỗi câu 1 hard negative
+
+
+def test_train_rejects_zero_positive_data(tmp_path):
+    # BCE im lặng học "đoán 0" nếu train set toàn negative — phải fail sớm.
+    pairs = tmp_path / "p.jsonl"
+    rows = [
+        {
+            "question_id": f"q{i}",
+            "label": 0,
+            "retrieval_score": 0.4,
+            "query": f"câu {i}",
+            "passage": "đoạn",
+        }
+        for i in range(4)
+    ]
+    pairs.write_text(
+        "\n".join(__import__("json").dumps(row) for row in rows), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="0 positive"):
+        train_transformer_reranker(pairs, tmp_path / "o", seed=1, loss="bce", eval_fraction=0.0)
+
+
 def test_train_defaults_single_source():
     # Signature và cli resolve() cùng trỏ TRAIN_DEFAULTS — thêm param mà quên
     # dict (hoặc ngược lại) là fail ngay, khỏi lệch âm thầm.

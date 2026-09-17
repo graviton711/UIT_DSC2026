@@ -65,8 +65,18 @@ def _cap_pairs_per_question(
     """Giữ tối đa P positive + H hard negative + R random negative mỗi câu.
 
     Duy trì 100% coverage câu thay vì cắt ngang file (`--max-train-samples`).
-    Hard negatives sort theo `retrieval_score` DESC rồi giữ H đầu; hard/random
-    phân nhóm theo `retrieval_score` > 0 / == 0.
+    Hard negatives sort theo `retrieval_score` DESC rồi giữ H đầu.
+
+    Ngữ nghĩa cap (khớp phía mine: `cap_pos=None` = giữ TẤT CẢ gold):
+    - ``None``  = KHÔNG cap (giữ hết nhóm đó)
+    - ``0``     = bỏ hết nhóm đó
+    - ``N > 0`` = giữ N đầu
+
+    BUG 19/09: bản cũ hiểu ``None`` = "bỏ hết" → tổ hợp `pos_per_question=None`
+    + `neg_hard_per_question=5` (step lambda/BCE-v4) làm **rơi toàn bộ
+    positive**: train set 0 pos/30.359 neg → pos_weight 30359 → BCE học đoán 0
+    (loss 0.0002) / LambdaNDCG tay trả hằng số 0 → backward "does not require
+    grad" trên kernel (crash tốn 2 ngày, không phải lỗi custom Trainer).
     """
     if pos_per_question is None and neg_hard_per_question is None and neg_random_per_question is None:
         return rows
@@ -78,13 +88,13 @@ def _cap_pairs_per_question(
         positives = [row for row in group if int(row["label"])]
         hard = [row for row in group if not int(row["label"]) and row.get("retrieval_score", 0.0) > 0]
         random_neg = [row for row in group if not int(row["label"]) and row.get("retrieval_score", 0.0) == 0]
-        if pos_per_question is not None:
-            kept.extend(positives[:pos_per_question])
-        if neg_hard_per_question is not None:
+        kept.extend(positives if pos_per_question is None else positives[:pos_per_question])
+        if neg_hard_per_question is None:
+            kept.extend(hard)
+        else:
             hard.sort(key=lambda row: row.get("retrieval_score", 0.0), reverse=True)
             kept.extend(hard[:neg_hard_per_question])
-        if neg_random_per_question is not None:
-            kept.extend(random_neg[:neg_random_per_question])
+        kept.extend(random_neg if neg_random_per_question is None else random_neg[:neg_random_per_question])
     return kept
 
 
@@ -246,9 +256,17 @@ def train_transformer_reranker(
         [row["question_id"] for row in eval_rows],
         forbidden_question_ids,
     )
+    n_pos = sum(int(row["label"]) for row in train_rows)
+    if n_pos == 0:
+        raise ValueError(
+            "Train set 0 positive — cap sai? (None = giữ hết, 0 = bỏ hết; "
+            "kiểm tra training.pos_per_question trong config/--override)"
+        )
     logger.info(
-        "Nạp %d reranker training pairs (%d câu eval held-out)",
+        "Nạp %d reranker training pairs (%d positive / %d negative, %d câu eval held-out)",
         len(train_rows),
+        n_pos,
+        len(train_rows) - n_pos,
         len({row["question_id"] for row in eval_rows}),
     )
 
