@@ -95,7 +95,104 @@ Dev 500 câu tách khỏi train (seed 2026). Tương quan dev→public giữ t�
 | Stage-aware hybrid mining micro (14/09) | 0.9033 vs sparse-k3 0.9017 (+0.16) | FAIL gate +0.5 (cần ≥0.9062) nhưng direction dương — chưa kết luận, thiếu ô full+hybrid-train |
 | LTR tune 60 trials (14/09) | OOF-honest best 0.9387 (median 0.9257) → public 0.9307 | FAIL public (−0.36 vs 0.9343): best-of-60 lạc quan ~0.8, realized về vùng incumbent. Kill tune trên nền dev hiện tại |
 
-## 6. Sweep N chunk candidate
+## 7. Offline insight hunt — 17/09 (0 GPU, dump dev 500)
+
+### 7a. Miss decomposition (final score, dev 500)
+
+| Nguồn mất | Điểm | Ghi chú |
+|---|---|---|
+| Gold rank 6–20 (single-gold) | **4.40** | 22 câu — reranker thua blocker cách biệt CỰC NHỎ |
+| **Multi-gold mất gold phụ** | **2.13** | 30 câu multi-gold: 14/30 mất gold thứ 2+ (rank 6–22) |
+| Gold outside window | 1.80 | 9 câu — tầng retrieval, rerank không cứu được |
+| Rank 21–40 | 0.40 | 2 câu |
+| **Tổng** | **8.73** | 1 − 0.9127 |
+
+### 7b. Margin blocker-vs-gold (153 miss có gold trong window)
+
+| Trục | Median gap (blocker−gold) | Blocker > gold | <0.02 | <0.05 | <0.10 |
+|---|---|---|---|---|---|
+| **final score** | **0.0036** | 153/153 | 115 | 124 | 132 |
+| reranker_score | 0.0055 | 146/153 | 108 | 120 | 128 |
+| dense_score | **−0.0756** | 40/153 | — | — | — |
+| lexical_score | +0.0317 | 87/153 | 74 | 85 | 98 |
+| reference_score | 0.0000 | 3/153 | 150 | 150 | 150 |
+| metadata_score | 0.0000 | 18/153 | 135 | 135 | 141 |
+
+Đọc: gold thua blocker bằng cách biệt SiÊU NHỎ (median 0.0036 trên thang 0–1; 115/153 < 0.02) — bài toán *calibration tương đối*, không phải representation. Dense đồng ý gold trong ~74% miss nhưng rerank lật ngược.
+
+### 7c. Pairs v4 audit (mine hybrid window mới)
+
+- 38,870 pairs / 6,424 câu / 460 câu multi-pos
+- pos score median 0.644, neg score median 0.356 (100% neg > 0 — đều hard)
+- **0 pairs nào có negative vượt positive tốt nhất cùng câu** — mine chưa từng sinh near-tie; inference có 153/153 blocker > gold
+
+### 7d. Near-tie resolve offline sweep (dense reorder cluster < ε)
+
+| ε | Dev recall@5 | Δ vs 0.9127 |
+|---|---|---|
+| 0.005 | 0.9183 | +0.57 |
+| 0.01 | 0.9183 | +0.57 |
+| 0.02 | 0.9183 | +0.57 |
+| **0.05** | **0.9203** | **+0.77** |
+| 0.10 | 0.9127 | ±0 |
+
+Validate 2 nửa dev độc lập: cùng chiều (A: +0.20…+0.40, B: +0.93…+1.53) → không overfit.
+
+### 7e. RRF fusion reranker × dense (rank-level, thay linear blend)
+
+| Fusion | Recall@5 | Δ |
+|---|---|---|
+| RRF(k=10) | **0.9353** | **+2.26** |
+| RRF(k=60) | 0.9333 | +2.06 |
+| Linear best (w_rerank=0.1) | 0.9273 | +1.46 |
+| Linear w_rerank=1.0 (chỉ rerank) | 0.9077 | −0.50 |
+| Baseline (final blend 0.25) | 0.9127 | — |
+
+### 7f. Feature đưa gold vào top-5 trên 27 miss (rank ≥6)
+
+| Feature | % gold vào top-5 | Mean rank gold |
+|---|---|---|
+| **dense** | **38.9%** | **8.4** |
+| lexical | 16.7% | 15.8 |
+| doc_len | 16.7% | 16.0 |
+| year_desc | 8.3% | 16.2 |
+| metadata | 2.8% | 10.4 |
+| title_query_jac | 1.4% | 19.6 |
+| **final** | **0.0%** | — |
+| **reranker** | **0.0%** | — |
+| reference | 0.0% | — |
+
+### 7g. Query answerability — query có đủ tin hiệu phân biệt không?
+
+| Đo | Kết quả |
+|---|---|
+| Query có nêu năm | **0/27** |
+| Query có nêu loại VB / số hiệu / điều khoản | 8/27 |
+| Query không có năm lẫn số hiệu | **19/27 (70%)** |
+| Overlap token query ↔ gold (window tốt nhất) | median **0.900** |
+| Overlap token query ↔ blocker | median **0.889** |
+| Cả hai ≥ 0.8 (cả 2 đều "trả lời được") | **21/27** |
+| Cả hai ≥ 0.6 | 26/27 |
+| Body 5-gram Jaccard gold↔blocker | median **0.024** (không phải bản sao) |
+
+**Kết luận lý thuyết**: 19/27 ca (70%), `(query, chunk)` của gold và blocker không phân biệt được (overlap ~0.90 vs ~0.89) → mọi hàm `f(query, chunk)` — kể cả 568M — gán score gần bằng; thứ tự do nhiễu quyết định. Signal phân biệt thật ở **metadata cấp văn bản** (số hiệu, năm, loại, quan hệ thứ bậc) — không nằm trong cặp query–chunk.
+
+### 7h. Diversity selection (family/type) — CHẾT
+
+| Chiến lược | Recall@5 | Δ |
+|---|---|---|
+| baseline top-5 | 0.9127 | — |
+| family diversity | 0.8927 | −2.00 |
+| family+year | 0.9107 | −0.20 |
+| type diversity | 0.7593 | −15.33 |
+
+Loại toàn tập — diversity chỉ có hại.
+
+### 7i. Sibling boost (multi-gold) — ~0
+
+Overall +0.20, multi-gold slice ±0 → không đáng implement.
+
+## 8. Sweep N chunk candidate
 
 | N | Retained% | med_pos | med_neg_rank |
 |---|---|---|---|
@@ -108,22 +205,22 @@ Dev 500 câu tách khỏi train (seed 2026). Tương quan dev→public giữ t�
 
 Chốt `chunk_n = 100`: retained 96.4%, 11 positive chunks/câu cân bằng với 14 negatives.
 
-## 7. Roadmap (2026-09-14)
+## 9. Roadmap (2026-09-19 — cập nhật sau offline insight hunt)
 
-Tái lập reproduce: stack hiện tại deterministic từ data hiện tại (mine lại SHA khớp). Champion 0.9343 thành lịch sử (corpus drift 17–26/08, pairs champion không tái tạo được — xem timeline 14/09). Baseline reproduce được: **public 0.9307**. Cách top-1 (0.96) +2.93.
+Tái lập reproduce: stack hiện tại deterministic từ data hiện tại (mine lại SHA khớp). Champion 0.9343 thành lịch sử (corpus drift 17–26/08, pairs champion không tái tạo được — xem timeline 14/09). Baseline reproduce được: **public 0.9197**. Cách top-1 (0.96) +4.03.
 
-**Lever thực còn lại (thứ tự ưu tiên):**
+**Lever thực còn lại (thứ tự ưu tiên — cập nhật sau offline insight hunt 17/09):**
 
-| # | Lever | Chi phí | Target |
-|---|---|---|---|
-| 1 | **v7 iterative mining** (best adapter re-mine hards → retrain) | ~10h | 22 miss rank_6_20 — FPT top-2 (top-30 self-mine) + Gao-2021 LCE + HYRR backing |
-| 2 | **Embedder legal-specific** (CATI-AI-vietnamese-legal-v3, đo recall@40 trước) | re-index ~30' + retrain | Trần first-stage 0.9723 |
-| 3 | **BM25 backbone** | Rẻ | 9 outside — chunk 350-3500 chars |
-| 4 | **Re-encode dense @1024** | ~2.5h | Kiểm truncation |
-| 5 | **Union chunk-selection** | Rerank ×2 | Bucket C — risk cao |
-| 6 | **Query rewriting LLM** | — | outside 9/500 — thấp |
+| # | Lever | Chi phí | Target | Bằng chứng mới 17/09 |
+|---|---|---|---|---|
+| 1 | **RRF fusion rerank × dense** (thay linear blend) | 0 GPU, ~30' code | 27 miss rank_6_20 — **+2.26 offline (0.9353)** | §7e: dense đưa gold vào top-5 38.9% miss, final/rerank 0% |
+| 2 | **Metadata vào input reranker** (prepend số hiệu/năm/loại VB vào passage) | retrain ~2h | 19/27 ca "query không đủ tin hiệu" — metadata là signal duy nhất còn lại | §7g: 70% miss, query không phân biệt được bằng cặp query–chunk |
+| 3 | **v7 iterative mining** (self-mining từ blocker thật) | ~10h | 22 miss rank_6_20 | §7c: mine hiện tại chưa từng sinh near-tie (0 neg > pos) |
+| 4 | **Embedder legal-specific** (CATI-AI-vietnamese-legal-v3) | re-index ~30' + retrain | 9 outside — trần first-stage 0.9723 | — |
+| 5 | **BM25 backbone** | Rẻ | 9 outside — chunk 350-3500 chars | — |
+| 6 | **Multi-pos listwise (LambdaNDCG trên pairs v4)** | ~2h | Multi-gold 2.13 điểm (14/30 câu mất gold phụ) | §7a: multi-gold là ổ bệnh lớn thứ 2 |
 
-**Đã loại (kèm bằng chứng):** chunk_selection=dense + LTR-v2, rank-features LTR, hard-negative v4/v5, **full 2 epochs (13/09, overfit)**, **dense-consensus positives (13/09, micro -0.34)**, **AITeamVN/Vietnamese_Reranker zero-shot (13/09, 0.8153 < bge 0.8453)**, **LLM pointwise probe (13/09, rescue MISS 4/24, scorer bão hòa 1.00 → dòng LLM đóng sổ toàn tập)**, **stage-aware hybrid micro-LoRA (14/09, +0.16 dưới gate)**, **LTR tune 60 trials (14/09, OOF best 0.9387 → public 0.9307: selection bias best-of-60 ≈ +0.8, chỉ adopt lại khi best vượt median + margin trên phân phối data mới)**, FP16+FlashAttention-2, dynamic top-k, query expansion, LLM judge zero-shot, swap-reranker zero-shot, candidate_k 40→80, model ≥ 4B.
+**Đã loại (kèm bằng chứng):** chunk_selection=dense + LTR-v2, rank-features LTR, hard-negative v4/v5, **full 2 epochs (13/09, overfit)**, **dense-consensus positives (13/09, micro -0.34)**, **AITeamVN/Vietnamese_Reranker zero-shot (13/09, 0.8153 < bge 0.8453)**, **LLM pointwise probe (13/09, rescue MISS 4/24, scorer bão hòa 1.00 → dòng LLM đóng sổ toàn tập)**, **stage-aware hybrid micro-LoRA (14/09, +0.16 dưới gate)**, **LTR tune 60 trials (14/09, OOF best 0.9387 → public 0.9307: selection bias best-of-60 ≈ +0.8, chỉ adopt lại khi best vượt median + margin trên phân phối data mới)**, FP16+FlashAttention-2, dynamic top-k, query expansion, LLM judge zero-shot, swap-reranker zero-shot, candidate_k 40→80, model ≥ 4B, **family/type diversity selection (17/09, −2.00…−15.33)**, **sibling boost multi-gold (17/09, ±0)**, **near-tie reorder theo year/title/lexical/reference (17/09, ±0 hoặc −)**.
 
 **Park (thiếu bằng chứng on-task):** Qwen3-Reranker-0.6B fine-tune — MTEB hơn BGE nhưng 0 số đo VN-legal, DRiLL top-teams 100% BGE, code chưa hỗ trợ (cần scoring head causal-LM + path inference). Pyvi word-seg — gain không tái lập.
 

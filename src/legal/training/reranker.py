@@ -336,9 +336,6 @@ def train_transformer_reranker(
         save_args = {"save_strategy": "epoch"}
     eval_args: dict[str, Any] = {}
     if eval_dataset is not None:
-        # eval_loss chỉ để quan sát overfit (đơn trị theo step); best-model
-        # reload với native PEFT adapter bị lỗi transformers ('LoraConfig' object
-        # has no attribute 'architectures') — gate adopt đọc dev recall external.
         eval_args = {"eval_strategy": save_args["save_strategy"]}
         if "save_steps" in save_args:
             eval_args["eval_steps"] = save_args["save_steps"]

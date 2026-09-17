@@ -109,31 +109,67 @@ def _score_questions(questions, records, reranker, logger, tag=""):
     return doc_rerank_all, doc_combined_all, evaluated
 
 
+BLEND_GRID = [round(index * 0.05, 2) for index in range(11)]  # 0.00 .. 0.50
+
+# Cùng hành vi near-tie resolve của HybridRanker (ranking.py): cluster chênh
+# điểm final < eps → reorder theo dense desc, thứ tự ngoài cluster bất biến.
+
+
+def _resolve_near_tie_dense(
+    items: list[tuple[str, float, float]], eps: float
+) -> list[tuple[str, float, float]]:
+    resolved: list[tuple[str, float, float]] = []
+    cluster: list[tuple[str, float, float]] = []
+
+    def flush() -> None:
+        if not cluster:
+            return
+        if len(cluster) > 1:
+            order = {item[0]: index for index, item in enumerate(cluster)}
+            cluster.sort(key=lambda item: (-item[2], order[item[0]]))
+        resolved.extend(cluster)
+        cluster.clear()
+
+    for item in items:
+        if cluster and abs(cluster[-1][1] - item[1]) > eps:
+            flush()
+        cluster.append(item)
+    flush()
+    return resolved
+
+
+def _doc_window_order(doc_combined: dict[str, float]) -> dict[str, int]:
+    return {document_id: index for index, document_id in enumerate(doc_combined)}
+
+
 def _rankings_at(
-    evaluated, doc_rerank_all, doc_combined_all, blend_value: float
+    evaluated, doc_rerank_all, doc_combined_all, dense_by_doc_all, blend_value: float, eps: float = 0.05
 ) -> dict[str, list[str]]:
     rankings: dict[str, list[str]] = {}
     for question in evaluated:
         qid = question.question_id
         doc_rerank = doc_rerank_all[qid]
         doc_combined = doc_combined_all[qid]
-        final = {
-            document_id: (1.0 - blend_value) * doc_rerank.get(document_id, 0.0)
-            + blend_value * combined
-            for document_id, combined in doc_combined.items()
-        }
-        rankings[qid] = sorted(final, key=final.get, reverse=True)
+        doc_dense = (dense_by_doc_all or {}).get(qid, {})
+        items = []
+        for document_id, combined in doc_combined.items():
+            final = (1.0 - blend_value) * doc_rerank.get(document_id, 0.0) + blend_value * combined
+            items.append((document_id, final, doc_dense.get(document_id, 0.0)))
+        items.sort(key=lambda item: (-item[1], _doc_window_order(doc_combined).get(item[0], 0)))
+        resolved = _resolve_near_tie_dense(items, eps)
+        rankings[qid] = [doc_id for doc_id, _score, _dense in resolved]
     return rankings
 
 
 def _write_report(
-    doc_rerank_all, doc_combined_all, evaluated, *, top_k, blend,
+    doc_rerank_all, doc_combined_all, dense_by_doc_all, evaluated, *, top_k, blend,
     sweep_blend, out, questions_path, candidates_file,
-    n_candidates_questions, logger,
+    n_candidates_questions, logger, near_tie_rankings,
 ) -> None:
     metrics = evaluate_rankings(
         evaluated,
-        _rankings_at(evaluated, doc_rerank_all, doc_combined_all, blend),
+        _rankings_at(evaluated, doc_rerank_all, doc_combined_all,
+                     dense_by_doc_all, blend),
         top_k=top_k,
     )
     logger.info(
@@ -156,7 +192,8 @@ def _write_report(
         for value in BLEND_GRID:
             sweep_metrics = evaluate_rankings(
                 evaluated,
-                _rankings_at(evaluated, doc_rerank_all, doc_combined_all, value),
+                _rankings_at(evaluated, doc_rerank_all, doc_combined_all,
+                             dense_by_doc_all, value),
                 top_k=top_k,
             )
             curve.append({
@@ -220,16 +257,25 @@ def _run_sharded_parent(args) -> None:
         merged.update(json.loads(part.read_text(encoding="utf-8"))["questions"])
     doc_rerank_all = {qid: payload["doc_rerank"] for qid, payload in merged.items()}
     doc_combined_all = {qid: payload["doc_combined"] for qid, payload in merged.items()}
+    # Dense doc-level scores từ candidates record (field `docs`) — phục vụ
+    # near-tie resolve trong eval (mirrors ranking.py inference).
+    dense_by_doc_all: dict[str, dict[str, float]] = {}
+    for qid in merged:
+        record = records.get(qid) or {}
+        dense_by_doc_all[qid] = {
+            doc["document_id"]: float(doc.get("dense_score", 0.0))
+            for doc in (record.get("docs") or [])
+        }
     evaluated = [question for question in questions if question.question_id in merged]
     if not evaluated:
         raise SystemExit("Không có câu nào khớp giữa questions và candidates")
     top_k = args.top_k or int(config.get("output", {}).get("top_k", 5))
     blend = float(config.get("reranker", {}).get("retrieval_blend", 0.2))
     _write_report(
-        doc_rerank_all, doc_combined_all, evaluated,
+        doc_rerank_all, doc_combined_all, dense_by_doc_all, evaluated,
         top_k=top_k, blend=blend, sweep_blend=args.sweep_blend, out=args.out,
         questions_path=questions_path, candidates_file=args.candidates,
-        n_candidates_questions=len(records), logger=logger,
+        n_candidates_questions=len(records), logger=logger, near_tie_rankings=None,
     )
     logger.info("Đã gộp %d shards → %s", args.parallel, args.out)
 
