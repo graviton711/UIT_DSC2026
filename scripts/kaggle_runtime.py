@@ -291,12 +291,13 @@ def install_deps() -> None:
         # trong image Kaggle (bare install không nâng cấp). Pin >=4.51,<5 cũ
         # lôi 4.x mới nhất từ PyPI → khác version image champion → gradient
         # checkpointing đổi hành vi, loss 0.59→0.79, gate 0.9177→0.866.
-        # sentence-transformers pin ==5.6.1 trong pyproject (17/09) — mất khớp
-        # local nếu image cài khác version loss/trainer API.
         "transformers",
         "datasets",
         "faiss-cpu",
-        "sentence-transformers",
+        # Train reranker chạy qua ST CrossEncoderTrainer (17/09) — API loss/
+        # trainer phải khớp local 5.6.1 (pin trong pyproject KHÔNG tới được
+        # kernel vì kernel dùng .[core], không phải .[ml]) → pin thẳng ở đây.
+        "sentence-transformers==5.6.1",
         "lightgbm",
         "kaggle>=2.2",
     ]
@@ -304,9 +305,10 @@ def install_deps() -> None:
         raise RuntimeError("pip install thất bại")
     # Fingerprint env — pip -q không lộ version, cần để truy khi kết quả lệch.
     run([sys.executable, "-c",
-         ("import torch,transformers,accelerate,peft;"
+         ("import torch,transformers,accelerate,peft,sentence_transformers;"
           "print('ENV', torch.__version__, transformers.__version__, "
-          "accelerate.__version__, peft.__version__)")])
+          "accelerate.__version__, peft.__version__, "
+          "'st', sentence_transformers.__version__)")])
     # Sức khỏe GPU host (lottery T4 throttle/noisy-neighbor từng làm pace
     # lệch vài lần mà code không đổi) — read-only, fail mềm.
     try:
