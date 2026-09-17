@@ -108,13 +108,14 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     ),
     "train-reranker-listnet": (
         # ListNet listwise (thí nghiệm, diagnostic — KHÔNG vào chain): cùng pairs
-        # v3, LR 2e-4 giữ như BCE để cô lập đúng 1 biến (loss). Batch 2 groups +
-        # accum 4 (VRAM T4). Output riêng — TUYỆT ĐỐI không đè adapter champion.
-        # Gate adopt: eval-listnet dev recall ≥ 0.9177 (baseline BCE 0.9127).
+        # v3, LR 2e-4 giữ như BCE để cô lập đúng 1 biến (loss). Batch 2 groups
+        # ≈ 12 pairs/opt-step (~1.5× BCE → ~3.5h, vừa timeout 10h; accum thêm
+        # là nhân compute/opt-step → lố session, CẤM). Output riêng — TUYỆT ĐỐI
+        # không đè adapter champion. Gate adopt: eval-listnet dev recall ≥ 0.9177.
         "ir",
         (
             "train-transformer --config configs/production.yaml --loss listnet "
-            "--batch-size 2 --gradient-accumulation 4 "
+            "--batch-size 2 "
             "--output artifacts/models/reranker-listnet"
         ),
         10,

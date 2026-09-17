@@ -36,6 +36,19 @@ python scripts/kaggle_cli.py run-chain
 python scripts/kaggle_cli.py run-chain --from retrieve-candidates --to predict
 ```
 
+## Track ListNet (thí nghiệm — chưa vào chain chính)
+
+Adapter champion (BCE, `out-reranker`) vẫn là mainline cho tới khi gate pass.
+Track mới chạy riêng, không đụng chain:
+
+```bash
+python scripts/kaggle_cli.py run train-reranker-listnet   # GPU ~3.5h → push out-reranker-listnet
+python scripts/kaggle_cli.py run eval-listnet             # GPU ~25' → eval_report_listnet.json
+```
+
+Adopt ⇔ `eval-listnet` dev recall ≥ **0.9177** (baseline BCE 0.9127). Pass thì
+đổi `predict` sang adapter ListNet; fail thì vứt, champion không sứt mẻ.
+
 ## Lệnh tiện ích
 
 ```bash
