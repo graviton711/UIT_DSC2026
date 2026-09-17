@@ -47,7 +47,6 @@ def test_production_training_config_resolution() -> None:
     assert training["max_steps"] == 2351
     assert training["save_steps"] == 400
     assert training["gradient_checkpointing"] is True
-    assert training["group_by_length"] is True
     assert training["pos_per_question"] == 1
     assert training["neg_hard_per_question"] == 5
     assert training["neg_random_per_question"] == 0

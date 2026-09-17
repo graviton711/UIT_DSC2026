@@ -12,12 +12,13 @@ Ctrl+C: kernel vẫn chạy ngầm. State ở `kaggle/.run-state.json`; chạy l
 `run <step>` → poll tiếp (không push kernel mới), xóa state sau complete.
 
 Chạy: `python scripts/kaggle_cli.py <cmd>` (Windows) hoặc `./scripts/kaggle.sh <cmd>`
-cmd: run <step> [--push-only] | run-chain [--from X --to Y] | push-dataset <name> | pull-output | status | clear-state
+cmd: run <step> [--push-only] | run-chain [--chain NAME] [--from X --to Y] | push-dataset <name> | pull-output | status | clear-state
 
-Step chia 3 nhóm theo `STEP_GROUPS` (chỉ chain chạy qua `run-chain`; qa/diagnostic
+Step chia nhóm theo `STEP_GROUPS` (chain chạy qua `run-chain`; qa/diagnostic
 chạy tay `run <step>`). Chain chính thức (data → submission, T4×2):
 index-lexical → index-dense → retrieve-candidates → mine-pairs-v3 → train-reranker →
-dump (gate 1) → predict. (LTR gỡ 16/09 — chain rerank-only)
+predict. (rerank-only; dump/eval diagnostic chạy tay khi cần số/gate)
+Chain Lambda riêng (thí nghiệm): train-reranker-lambda → eval-lambda → predict-lambda.
 Chi tiết: docs/kaggle_workflow.md.
 """
 
@@ -78,8 +79,9 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     "retrieve-candidates": (
         # Retrieve hybrid RRF top-40 docs × top-5 chunks (mirrors inference: rrf_fuse + MaxP chunk_k).
         # Window = đúng cửa sổ serve (40 docs × 5 chunk/doc → 200/câu) để zero-shot phơi điểm yếu reranker.
+        # --parallel 2: shard câu hỏi 2 GPUs + batch dense-encode cross-question (deterministic-identical output).
         "ir",
-        "retrieve-candidates --config configs/production.yaml",
+        "retrieve-candidates --config configs/production.yaml --parallel 2",
         4,
         True,
         ["data", "out-index", "out-lexical"],
@@ -95,6 +97,20 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-candidates"],
         "out-pairs-v3",
     ),
+    "mine-pairs-v4": (
+        # Multi-pos (18/09): như v3 nhưng giữ TẤT CẢ golds trong window làm pos
+        # (cap_pos=null) — BTC đòi full set. v3 tuyệt đối không đụng (champion).
+        # Train-lambda đọc v4; negs deterministic giống hệt v3 (cùng seed).
+        "ir",
+        (
+            "mine-pairs --config configs/production.yaml "
+            "--out artifacts/training_pairs_v4.jsonl --override training.cap_pos=null"
+        ),
+        4,
+        False,
+        ["data", "out-candidates"],
+        "out-pairs-v4",
+    ),
     "train-reranker": (
         # Hyperparams sống trong configs/production.yaml (dùng chung local) —
         # 2,351 steps = 1 epoch pairs v3 không dev; runtime 2.13h đo được.
@@ -106,29 +122,37 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-pairs-v3"],
         "out-reranker",
     ),
-    "train-reranker-listnet": (
-        # ListNet listwise (thí nghiệm, diagnostic — KHÔNG vào chain): cùng pairs
-        # v3, LR 2e-4 giữ như BCE để cô lập đúng 1 biến (loss). Batch 2 groups
-        # ≈ 12 pairs/opt-step (~1.5× BCE → ~3.5h, vừa timeout 10h; accum thêm
-        # là nhân compute/opt-step → lố session, CẤM). Output riêng — TUYỆT ĐỐI
-        # không đè adapter champion. Gate adopt: eval-listnet dev recall ≥ 0.9177.
+    "train-reranker-lambda": (
+        # LambdaNDCG listwise (thí nghiệm): pairs v4 multi-pos, LR 2e-4 giữ như
+        # BCE để cô lập đúng 1 biến (loss). --epochs 1.0 + --max-steps=-1 = đúng
+        # 1 joint-epoch (sampler shard nội tại: 1526 steps, effective batch 4).
+        # gradient_checkpointing=false (19/09): matrix tiny local chứng minh
+        # input-grads/hook/reentrant đều vô tội — nghi phạm còn lại duy nhất là
+        # checkpoint path trên stack kernel → TẮT hẳn (champion fit vừa 16GB
+        # không cần nó; tắt còn nhanh hơn ~20-30%). production.yaml giữ true
+        # cho champion. Fail kiểu cũ → revert F1 (bf16) là nấc tiếp.
+        # Batch 2 groups ≈ 12 pairs/opt-step; accum thêm là nhân compute/opt-step
+        # → lố session, CẤM. Output riêng — TUYỆT ĐỐI không đè adapter champion.
+        # Gate adopt: eval-lambda dev recall ≥ 0.9177.
         "ir",
         (
-            "train-transformer --config configs/production.yaml --loss listnet "
-            "--batch-size 2 "
-            "--output artifacts/models/reranker-listnet"
+            "train-transformer --config configs/production.yaml --loss lambdaloss "
+            "--batch-size 2 --epochs 1.0 --max-steps=-1 "
+            "--pairs artifacts/training_pairs_v4.jsonl "
+            "--override training.pos_per_question=null "
+            "--override training.gradient_checkpointing=false "
+            "--output artifacts/models/reranker-lambda"
         ),
         10,
         True,
-        ["data", "out-pairs-v3"],
-        "out-reranker-listnet",
+        ["data", "out-pairs-v4"],
+        "out-reranker-lambda",
     ),
     "dump": (
-        # Gate 1 + dump champion trong cùng kernel (config production = adapter
-        # full-v3): eval dev 500 pre-LTR + dump 6 scores×40 candidates với TÊN
-        # CHUẨN rankings_dev_full.json — dump luôn sinh bởi adapter full-v3,
-        # khớp phân phối predict (bài học 02/09: dump micro + predict full là
-        # lệch phân phối). Tự push out-rankings (lưu dump cho margin/confuser analysis).
+        # Diagnostic chạy tay, KHÔNG vào chain (không step nào đọc dump sau khi
+        # gỡ LTR): chấm dev 500 + dump 6 scores×40 candidates ra
+        # rankings_dev_full.json. File về local qua pull-output (như eval_report);
+        # không push dataset. Nguồn duy nhất cho margin/confuser analysis.
         "ir",
         (
             "evaluate --config configs/production.yaml "
@@ -140,7 +164,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         True,
         # out-lexical: cache TF-IDF — skip fit ~10-12'/shard.
         ["data", "out-index", "out-reranker", "out-lexical"],
-        "out-rankings",
+        None,
     ),
     "predict": (
         # Submission rerank-only (LTR gỡ 16/09): adapter reranker-lora 1 epoch,
@@ -151,6 +175,22 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         8,
         True,
         ["data", "out-index", "out-lexical", "out-reranker"],
+        None,
+    ),
+    "predict-lambda": (
+        # Submission Lambda (track thí nghiệm): adapter reranker-lambda qua
+        # --override (không đụng config champion); zip/json riêng, không đè
+        # submission champion. Chỉ mount out-reranker-lambda — cấm mount
+        # out-reranker (trộn 2 track là sai âm thầm).
+        "ir",
+        (
+            "predict --config configs/production.yaml --parallel 2 "
+            "--override reranker.model_path=artifacts/models/reranker-lambda "
+            "--zip-output submissions/ir/submission_lambda.zip"
+        ),
+        8,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-lambda"],
         None,
     ),
     "prepare-sft": (
@@ -196,19 +236,84 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-candidates", "out-reranker"],
         None,
     ),
-    "eval-listnet": (
-        # Gate ListNet: chấm adapter ListNet trên candidate window (như eval).
+    "train-bce-v4": (
+        # Parity gate pipeline ST (17/09): BCE trên pairs v4 (multi-pos) —
+        # chỉ đổi 1 biến vs champion (trainer custom → ST); data giữ nguyên.
+        # Gate: dev recall ≈ 0.9127 (dump/eval cùng protocol). 1 epoch =
+        # --epochs 1.0 + --max-steps=-1 (ST trainer tự shard, không đếm steps tay).
+        # cap_pos=null để multi-pos vào đủ; output riêng — TUYỆT ĐỐI không đè
+        # adapter champion. Push out-reranker-st-bce.
+        "ir",
+        (
+            "train-transformer --config configs/production.yaml --loss bce "
+            "--epochs 1.0 --max-steps=-1 "
+            "--pairs artifacts/training_pairs_v4.jsonl "
+            "--override training.pos_per_question=null "
+            "--output artifacts/models/reranker-st-bce"
+        ),
+        10,
+        True,
+        ["data", "out-pairs-v4"],
+        "out-reranker-st-bce",
+    ),
+    "eval-bce-v4": (
+        # Gate BCE-v4 (ST parity): chấm adapter mới trên candidate window có
+        # sẵn — như eval-lambda, model_path qua --override. Report riêng.
+        "ir",
+        (
+            "eval-rerank --config configs/production.yaml --sweep-blend --parallel 2 "
+            "--out artifacts/eval_report_st_bce.json "
+            "--override reranker.model_path=artifacts/models/reranker-st-bce"
+        ),
+        4,
+        True,
+        ["data", "out-candidates", "out-reranker-st-bce"],
+        None,
+    ),
+    "eval-lambda": (
+        # Gate Lambda: chấm adapter Lambda trên candidate window (như eval).
         # model_path trỏ qua --override (script eval có sẵn flag này) — không
         # cần forward override ở `run`. Report riêng, không đè eval_report.json.
         "ir",
         (
             "eval-rerank --config configs/production.yaml --sweep-blend --parallel 2 "
-            "--out artifacts/eval_report_listnet.json "
-            "--override reranker.model_path=artifacts/models/reranker-listnet"
+            "--out artifacts/eval_report_lambda.json "
+            "--override reranker.model_path=artifacts/models/reranker-lambda"
         ),
         4,
         True,
-        ["data", "out-candidates", "out-reranker-listnet"],
+        ["data", "out-candidates", "out-reranker-lambda"],
+        None,
+    ),
+    "eval-vn": (
+        # Chấm reranker Việt Nam có sẵn (AITeamVN/Vietnamese_Reranker, seq-cls
+        # chuẩn tương thích loader) trên candidate window — zero-shot, không
+        # train. Model tải từ Hub (không mount adapter nào). Report riêng.
+        # max_length production 2048 ~ giới hạn train của nó (2304), khỏi chỉnh.
+        "ir",
+        (
+            "eval-rerank --config configs/production.yaml --sweep-blend --parallel 2 "
+            "--out artifacts/eval_report_vn.json "
+            "--override reranker.model_path=AITeamVN/Vietnamese_Reranker"
+        ),
+        4,
+        True,
+        ["data", "out-candidates"],
+        None,
+    ),
+    "predict-vn": (
+        # Submission reranker VN (chỉ chạy khi eval-vn hứa hẹn): model Hub qua
+        # --override, zip riêng, không đè submission champion. Không mount
+        # adapter nào (độc lập hoàn toàn 2 track).
+        "ir",
+        (
+            "predict --config configs/production.yaml --parallel 2 "
+            "--override reranker.model_path=AITeamVN/Vietnamese_Reranker "
+            "--zip-output submissions/ir/submission_vn.zip"
+        ),
+        8,
+        True,
+        ["data", "out-index", "out-lexical"],
         None,
     ),
     "score-zeroshot": (
@@ -258,14 +363,25 @@ STEP_GROUPS: dict[str, str] = {
     "retrieve-candidates": "chain",
     "mine-pairs-v3": "chain",
     "train-reranker": "chain",
-    "dump": "chain",
     "predict": "chain",
+    # Chain Lambda riêng (thí nghiệm): train → eval gate → predict-lambda.
+    # Tách khỏi chain chính để run-chain mặc định không đổi. Chain ListNet cũ
+    # nghỉ 17/09 (chuyển thẳng Lambda mạnh hơn) — loss listnet giữ trong code
+    # làm fallback, không còn chain. mine-pairs-v4 đứng trước train (dict order
+    # = chain order): chain-lambda tự túc pairs, không đụng v3 của champion.
+    "mine-pairs-v4": "chain-lambda",
+    "train-reranker-lambda": "chain-lambda",
+    "eval-lambda": "chain-lambda",
+    "predict-lambda": "chain-lambda",
+    "train-bce-v4": "chain-st",
+    "eval-bce-v4": "chain-st",
     "prepare-sft": "qa",
     "train-generator": "qa",
     "predict-qa": "qa",
+    "dump": "diagnostic",
     "eval": "diagnostic",
-    "eval-listnet": "diagnostic",
-    "train-reranker-listnet": "diagnostic",
+    "eval-vn": "diagnostic",
+    "predict-vn": "diagnostic",
     "score-zeroshot": "diagnostic",
     
     "audit-ir-dev": "diagnostic",
@@ -273,6 +389,15 @@ STEP_GROUPS: dict[str, str] = {
 }
 
 CHAIN = [name for name, group in STEP_GROUPS.items() if group == "chain"]
+
+
+def chain_steps(name: str = "chain") -> list[str]:
+    """Steps của 1 chain theo tên group (mặc định chain chính)."""
+    steps = [step for step, group in STEP_GROUPS.items() if group == name]
+    if not steps:
+        known = sorted({group for group in STEP_GROUPS.values()})
+        die(f"Chain '{name}' không tồn tại (có: {', '.join(known)})")
+    return steps
 
 # name → (slug, [thư mục nguồn local]) — nguồn được copy vào staging khi push.
 def _lexical_caches() -> list[Path]:
@@ -298,11 +423,20 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
         "legalir-out-pairs-v3",
         [ROOT / "artifacts" / "training_pairs_v3.jsonl"],
     ),
+    "out-pairs-v4": (
+        "legalir-out-pairs-v4",
+        [ROOT / "artifacts" / "training_pairs_v4.jsonl"],
+    ),
     "out-reranker": ("legalir-out-reranker", [ROOT / "artifacts" / "models"]),
-    # ListNet: chỉ subdir adapter riêng (kẻo lẫn champion khi push local).
-    "out-reranker-listnet": (
-        "legalir-out-reranker-listnet",
-        [ROOT / "artifacts" / "models" / "reranker-listnet"],
+    # Lambda: chỉ subdir adapter riêng (kẻo lẫn champion khi push local).
+    "out-reranker-lambda": (
+        "legalir-out-reranker-lambda",
+        [ROOT / "artifacts" / "models" / "reranker-lambda"],
+    ),
+    # BCE-v4 (gate parity pipeline ST, 17/09): subdir riêng như Lambda.
+    "out-reranker-st-bce": (
+        "legalir-out-reranker-st-bce",
+        [ROOT / "artifacts" / "models" / "reranker-st-bce"],
     ),
     "out-qa-generator": ("legalir-out-qa-generator", [ROOT / "artifacts" / "models"]),
     "out-lexical": ("legalir-out-lexical", _lexical_caches()),
@@ -314,11 +448,6 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
         "legalir-out-scores",
         [ROOT / "artifacts" / "reranker_scores.jsonl"],
     ),
-    # Tách 16/09: dump độc quyền (không self-mount, không bootstrap).
-    "out-rankings": (
-        "legalir-out-rankings",
-        [ROOT / "artifacts" / "rankings_dev_full.json"],
-    ),
 }
 
 
@@ -327,10 +456,11 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
 # Guard 6-50 ký tự fail-sớm ở local thay vì server reject.
 DATASET_TITLES: dict[str, str] = {
     "out-index": "LegalIR out-index (dense)",
-    "out-rankings": "LegalIR out-rankings",
     "out-pairs-v3": "LegalIR reranker training pairs v3",
+    "out-pairs-v4": "LegalIR reranker training pairs v4 (multi-pos)",
     "out-reranker": "LegalIR reranker full-v3 (LoRA)",
-    "out-reranker-listnet": "LegalIR reranker ListNet (LoRA)",
+    "out-reranker-lambda": "LegalIR reranker Lambda (LoRA)",
+    "out-reranker-st-bce": "LegalIR reranker BCE-v4 ST (LoRA)",
     "out-qa-generator": "LegalIR QA generator (LoRA Qwen3-1.7B)",
     "out-candidates": "LegalIR candidates top-40",
     "out-scores": "LegalIR reranker zero-shot scores",
@@ -342,8 +472,9 @@ DATASET_TITLES: dict[str, str] = {
 # Adapter LoRA là thư mục — khóa bằng adapter_config.json (is_file) thay vì dir.
 REQUIRED_OUTPUTS: dict[str, tuple[str, ...]] = {
     "mine-pairs-v3": ("artifacts/training_pairs_v3.jsonl",),
+    "mine-pairs-v4": ("artifacts/training_pairs_v4.jsonl",),
     "train-reranker": ("artifacts/models/reranker-lora/adapter_config.json",),
-    "train-reranker-listnet": ("artifacts/models/reranker-listnet/adapter_config.json",),
+    "train-reranker-lambda": ("artifacts/models/reranker-lambda/adapter_config.json",),
     "dump": ("artifacts/rankings_dev_full.json",),
 
     "retrieve-candidates": ("artifacts/candidates_top40.jsonl",),
@@ -993,21 +1124,25 @@ def cmd_run(step: str, *argv: str) -> None:
 def cmd_run_chain(*argv: str) -> None:
     """Chạy chain kernels — mỗi kernel tự push kernel tiếp theo sau khi xong.
 
-    Usage: run-chain [--from STEP] [--to STEP]
+    Usage: run-chain [--chain NAME] [--from STEP] [--to STEP]
     """
+    chain_name = "chain"
     chain_from = None
     chain_to = None
     i = 0
     while i < len(argv):
-        if argv[i] == "--from" and i + 1 < len(argv):
+        if argv[i] == "--chain" and i + 1 < len(argv):
+            chain_name = argv[i + 1]
+            i += 2
+        elif argv[i] == "--from" and i + 1 < len(argv):
             chain_from = argv[i + 1]
             i += 2
         elif argv[i] == "--to" and i + 1 < len(argv):
             chain_to = argv[i + 1]
             i += 2
         else:
-            die(f"run-chain arg không hợp lệ: {argv[i]} (dùng --from STEP --to STEP)")
-    chain = CHAIN
+            die(f"run-chain arg không hợp lệ: {argv[i]} (dùng --chain NAME --from STEP --to STEP)")
+    chain = chain_steps(chain_name)
     start_name = chain_from or chain[0]
     end_name = chain_to or chain[-1]
     try:
@@ -1021,7 +1156,7 @@ def cmd_run_chain(*argv: str) -> None:
     if start_idx > end_idx:
         die(f"Step '{start_name}' (idx={start_idx}) đứng sau '{end_name}' (idx={end_idx}) — --from phải đứng trước --to")
     steps = chain[start_idx:end_idx + 1]
-    logger.info("Chain: %d steps — %s", len(steps), " → ".join(steps))
+    logger.info("Chain '%s': %d steps — %s", chain_name, len(steps), " → ".join(steps))
 
     # Push kernel đầu tiên (fire-and-forget) — mỗi step tự resolve mounts/push
     # của nó khi tới lượt, nên không dùng union mounts/push ở đây.

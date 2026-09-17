@@ -225,6 +225,13 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-pairs-v3 → artifacts/training_pairs_v3.jsonl")
         else:
             LOGGER.warning("Không mount được legalir-out-pairs-v3 — thiếu training pairs v3")
+    if "out-pairs-v4" in MOUNTS:
+        source = find_input("legalir-out-pairs-v4")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-pairs-v4 → artifacts/training_pairs_v4.jsonl")
+        else:
+            LOGGER.warning("Không mount được legalir-out-pairs-v4 — thiếu training pairs v4 (multi-pos)")
     if "out-candidates" in MOUNTS:
         source = find_input("legalir-out-candidates")
         if source is not None:
@@ -239,13 +246,6 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-scores → artifacts/reranker_scores.jsonl")
         else:
             LOGGER.warning("Không mount được legalir-out-scores — thiếu zero-shot scores")
-    if "out-rankings" in MOUNTS:
-        source = find_input("legalir-out-rankings")
-        if source is not None:
-            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
-            LOGGER.info("Copy out-rankings → artifacts/ (rankings_dev_full.json)")
-        else:
-            LOGGER.warning("Không mount được legalir-out-rankings — thiếu rankings dump")
     if "out-reranker" in MOUNTS:
         source = find_input("legalir-out-reranker")
         if source is not None:
@@ -253,13 +253,20 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-reranker → artifacts/models/")
         else:
             LOGGER.warning("Không mount được legalir-out-reranker — bắt đầu không có model")
-    if "out-reranker-listnet" in MOUNTS:
-        source = find_input("legalir-out-reranker-listnet")
+    if "out-reranker-lambda" in MOUNTS:
+        source = find_input("legalir-out-reranker-lambda")
         if source is not None:
             extract_dataset_dir(source, PROJECT_DIR / "artifacts")
-            LOGGER.info("Copy out-reranker-listnet → artifacts/models/")
+            LOGGER.info("Copy out-reranker-lambda → artifacts/models/")
         else:
-            LOGGER.warning("Không mount được legalir-out-reranker-listnet — thiếu adapter ListNet")
+            LOGGER.warning("Không mount được legalir-out-reranker-lambda — thiếu adapter Lambda")
+    if "out-reranker-st-bce" in MOUNTS:
+        source = find_input("legalir-out-reranker-st-bce")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-reranker-st-bce → artifacts/models/")
+        else:
+            LOGGER.warning("Không mount được legalir-out-reranker-st-bce — thiếu adapter BCE-v4")
     if "out-qa-generator" in MOUNTS:
         source = find_input("legalir-out-qa-generator")
         if source is not None:
@@ -284,7 +291,8 @@ def install_deps() -> None:
         # trong image Kaggle (bare install không nâng cấp). Pin >=4.51,<5 cũ
         # lôi 4.x mới nhất từ PyPI → khác version image champion → gradient
         # checkpointing đổi hành vi, loss 0.59→0.79, gate 0.9177→0.866.
-        # Nếu image bump 5.x (mất group_by_length) → crash sớm, pin lại là xong.
+        # sentence-transformers pin ==5.6.1 trong pyproject (17/09) — mất khớp
+        # local nếu image cài khác version loss/trainer API.
         "transformers",
         "datasets",
         "faiss-cpu",
@@ -299,6 +307,22 @@ def install_deps() -> None:
          ("import torch,transformers,accelerate,peft;"
           "print('ENV', torch.__version__, transformers.__version__, "
           "accelerate.__version__, peft.__version__)")])
+    # Sức khỏe GPU host (lottery T4 throttle/noisy-neighbor từng làm pace
+    # lệch vài lần mà code không đổi) — read-only, fail mềm.
+    try:
+        import subprocess as subprocess_mod
+
+        smi = shutil.which("nvidia-smi")
+        if smi:
+            probe = subprocess_mod.run(
+                [smi, "--query-gpu=index,name,clocks.sm,temperature.gpu,utilization.gpu",
+                 "--format=csv,nounits"],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            for line in (probe.stdout or "").strip().splitlines():
+                LOGGER.info("GPUHOST: %s", line)
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.warning("Không đọc được nvidia-smi: %s", exc)
 
 
 def run_job() -> int:
@@ -360,16 +384,19 @@ def run_job() -> int:
 # phải sản phẩm của step, lần mount sau dataset cung cấp lại. collect_outputs
 # bỏ qua để pull chỉ tải sản phẩm thật (vài MB thay vì ~3.5GB dense/index).
 _MOUNT_SKIP: dict[str, tuple[str, ...]] = {
-    "out-index": ("dense_cache",),
+    # "index" (legal.duckdb, doc-store legacy trong dataset out-index): không
+    # code nào đọc (grep sạch) — collect nó là copy GBs vô ích, góp phần ENOSPC
+    # retrieve 18/09. Step index-dense (producer) có override clear-skip riêng.
+    "out-index": ("dense_cache", "index"),
     "out-lexical": ("dense_cache",),
     "out-pairs-v3": ("training_pairs_v3.jsonl",),
+    "out-pairs-v4": ("training_pairs_v4.jsonl",),
     "out-candidates": ("candidates_top40.jsonl",),
     # out-scores không có consumer trong chain (diagnostic chạy tay) nên không
     # skip — step nào mount nó trong tương lai thì thêm lại.
-    # out-rankings KHÔNG skip: dump là artifact duy nhất của step dump, không
-    # step chain nào mount nó làm input nữa (LTR gỡ 16/09) — nhưng skip sẽ làm
-    # rơi file khỏi output. Chỉ mount mà không đọc (dead mount kiểu eval cũ,
-    # predict/audit cũ) mới là rác.
+    # Không skip file dump (rankings_dev_full.json): step dump diagnostic ghi
+    # tươi mỗi lần chạy, file về local qua pull-output. Chỉ mount mà không đọc
+    # (dead mount) mới là rác.
     "out-reranker": ("models/reranker-lora",),
     "out-qa-generator": ("models/qa-lora",),
 }
@@ -461,9 +488,9 @@ def push_dataset(name: str) -> None:
         "out-index": "legalir-out-index",
         "out-lexical": "legalir-out-lexical",
         "out-pairs-v3": "legalir-out-pairs-v3",
-        "out-rankings": "legalir-out-rankings",
+        "out-pairs-v4": "legalir-out-pairs-v4",
         "out-reranker": "legalir-out-reranker",
-        "out-reranker-listnet": "legalir-out-reranker-listnet",
+        "out-reranker-lambda": "legalir-out-reranker-lambda",
         "out-qa-generator": "legalir-out-qa-generator",
         "out-candidates": "legalir-out-candidates",
         "out-scores": "legalir-out-scores",
@@ -483,15 +510,14 @@ def push_dataset(name: str) -> None:
         sources = [OUTPUT_DIR / "artifacts" / d for d in ("dense_cache",)]
         sources = [s for s in sources if s.is_dir()]
         title = "LegalIR out-index (dense)"
-    elif name == "out-rankings":
-        # rankings_dev_full.json (dump champion) — producer duy nhất là dump.
-        sources = [OUTPUT_DIR / "artifacts" / "rankings_dev_full.json"]
-        sources = [s for s in sources if s.is_file()]
-        title = "LegalIR out-rankings"
     elif name == "out-pairs-v3":
         sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v3.jsonl"]
         sources = [s for s in sources if s.is_file()]
         title = "LegalIR reranker training pairs v3"
+    elif name == "out-pairs-v4":
+        sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v4.jsonl"]
+        sources = [s for s in sources if s.is_file()]
+        title = "LegalIR reranker training pairs v4 (multi-pos)"
     elif name == "out-reranker":
         # Keep the dataset layout `models/reranker-lora/...`; mounting it into
         # PROJECT_DIR/artifacts restores the CLI path
@@ -499,12 +525,12 @@ def push_dataset(name: str) -> None:
         sources = [OUTPUT_DIR / "artifacts" / "models"]
         sources = [s for s in sources if s.is_dir()]
         title = "LegalIR reranker full-v3 (LoRA)"
-    elif name == "out-reranker-listnet":
-        # Chỉ subdir adapter ListNet — TUYỆT ĐỐI không đẩy cả models/
+    elif name == "out-reranker-lambda":
+        # Chỉ subdir adapter Lambda — TUYỆT ĐỐI không đẩy cả models/
         # (kẻo lẫn adapter champion).
-        sources = [OUTPUT_DIR / "artifacts" / "models" / "reranker-listnet"]
+        sources = [OUTPUT_DIR / "artifacts" / "models" / "reranker-lambda"]
         sources = [s for s in sources if s.is_dir()]
-        title = "LegalIR reranker ListNet (LoRA)"
+        title = "LegalIR reranker Lambda (LoRA)"
     elif name == "out-qa-generator":
         # Keep the dataset layout `models/qa-lora/...`; mounting it into
         # PROJECT_DIR/artifacts restores `artifacts/models/qa-lora`.

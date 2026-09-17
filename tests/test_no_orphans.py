@@ -38,6 +38,7 @@ RETIRED_DATASETS: set[str] = {
     "out-pairs-hybrid",
     "out-reranker-micro",
     "out-reranker-micro-hybrid",
+    "out-reranker-listnet",  # chain ListNet nghỉ 17/09 (chuyển Lambda)
 }
 
 
@@ -120,11 +121,22 @@ def test_chain_mounts_match_producers() -> None:
     module = _load_cli()
     assert module.STEPS["train-reranker"][4] == ["data", "out-pairs-v3"]
     assert module.STEPS["mine-pairs-v3"][4] == ["data", "out-candidates"]
-    # Mọi mount out-* trong CHAIN phải do step trước đó push (trừ data).
+    assert module.STEPS["predict-lambda"][4] == ["data", "out-index", "out-lexical", "out-reranker-lambda"]
+    # Hai track không mount chéo adapter nhau (trộn là sai âm thầm).
+    assert "out-reranker-lambda" not in module.STEPS["predict"][4]
+    assert "out-reranker" not in module.STEPS["predict-lambda"][4]
+    # Mọi mount out-* trong MỌI chain phải do step trước đó push (trừ data).
     # Pass-through/self-mount gỡ sạch 16/09 cùng LTR — mount nào không đọc
     # là dep giả, cấm trở lại.
+    chains = {
+        group: [name for name, grp in module.STEP_GROUPS.items() if grp == group]
+        for group in ("chain", "chain-lambda")
+    }
+    assert set(chains) == {"chain", "chain-lambda"}
+    # chain-lambda nối tiếp chain chính (dùng lại pairs/index/candidates đã push,
+    # không re-run) — duyệt main trước, lambda sau, chung 1 tập pushed.
     pushed: set[str] = set()
-    for name in module.CHAIN:
+    for name in chains["chain"] + chains["chain-lambda"]:
         mounts = module.STEPS[name][4] or []
         push = module.STEPS[name][5]
         for mount in mounts:

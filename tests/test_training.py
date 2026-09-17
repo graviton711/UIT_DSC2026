@@ -1,20 +1,16 @@
-import importlib.util
-import math
-
 import pytest
 
 from legal.training.reranker import (
-    ListwiseCollator,
+    LISTWISE_LOSSES,
+    TRAIN_DEFAULTS,
     _assert_no_leak,
     _cap_pairs_per_question,
-    _GroupBatchSampler,
-    _listnet_loss,
-    _row_groups,
+    _split_eval,
+    _to_bce_rows,
+    _to_listwise_rows,
+    cuda_supports_bf16,
     train_transformer_reranker,
 )
-
-_HAS_TORCH = importlib.util.find_spec("torch") is not None
-needs_torch = pytest.mark.skipif(not _HAS_TORCH, reason="cần torch")
 
 
 def _row(qid: str, label: int, score: float) -> dict:
@@ -74,8 +70,7 @@ def test_cap_hard_sorts_by_retrieval_score_desc():
 
 
 def test_cap_no_limits_returns_all():
-    kept = _cap_pairs_per_question(ROWS, None, None, None)
-    assert kept == ROWS
+    assert _cap_pairs_per_question(ROWS, None, None, None) == ROWS
 
 
 def test_train_rejects_unknown_loss(tmp_path):
@@ -90,8 +85,15 @@ def test_train_rejects_max_train_samples_with_listnet(tmp_path):
         )
 
 
-def test_row_groups_basic():
-    assert _row_groups(["a", "a", "b", "b", "b", "a"]) == [[0, 1, 5], [2, 3, 4]]
+def test_train_rejects_max_train_samples_with_lambdaloss(tmp_path):
+    with pytest.raises(ValueError, match="max-train-samples"):
+        train_transformer_reranker(
+            tmp_path / "p.jsonl", tmp_path / "o", seed=1, loss="lambdaloss", max_train_samples=10
+        )
+
+
+def test_listwise_losses_known():
+    assert set(LISTWISE_LOSSES) == {"listnet", "lambdaloss"}
 
 
 def test_assert_no_leak():
@@ -101,64 +103,102 @@ def test_assert_no_leak():
         _assert_no_leak(["q1", "q9"], ["q2"], {"q9"})
 
 
-def test_group_sampler_keeps_whole_groups():
-    groups = [[0, 1, 2, 3, 4, 5], [6, 7], [8, 9, 10, 11, 12, 13]]
-    batches = list(_GroupBatchSampler(groups, batch_size=2, shuffle=False, seed=1))
-    assert batches == [[0, 1, 2, 3, 4, 5, 6, 7], [8, 9, 10, 11, 12, 13]]
-    assert sorted(i for batch in batches for i in batch) == list(range(14))
-
-
-def test_group_sampler_seeded_deterministic():
-    groups = [[i] for i in range(20)]
-    first = list(_GroupBatchSampler(groups, batch_size=3, shuffle=True, seed=7))
-    second = list(_GroupBatchSampler(groups, batch_size=3, shuffle=True, seed=7))
-    assert first == second
-    assert sorted(i for batch in first for i in batch) == list(range(20))
-
-
-@needs_torch
-def test_listnet_matches_hand_computation():
+def test_cuda_supports_bf16_matches_capability():
+    # Gate sm>=80 (is_bf16_supported() nói dối trên T4) — khớp công thức thủ công.
     torch = pytest.importorskip("torch")
-    logits = torch.tensor([2.0, 0.0, -1.0, 1.0, 0.0])
-    labels = torch.tensor([0.0, 1.0, 0.0, 1.0, 0.0])
-    loss = _listnet_loss(logits, labels, [3, 2])
-    expected = (
-        -math.log(1.0 / (math.exp(2.0) + 1.0 + math.exp(-1.0)))
-        - math.log(math.exp(1.0) / (math.exp(1.0) + 1.0))
-    ) / 2
-    assert abs(float(loss) - expected) < 1e-4
+    if not torch.cuda.is_available():
+        assert cuda_supports_bf16() is False
+    else:
+        cap_major, _ = torch.cuda.get_device_capability()
+        assert cuda_supports_bf16() == bool(cap_major >= 8 and torch.cuda.is_bf16_supported())
 
 
-@needs_torch
-def test_listnet_rejects_bad_groups():
-    torch = pytest.importorskip("torch")
-    with pytest.raises(ValueError, match="đúng 1 positive"):
-        _listnet_loss(torch.zeros(3), torch.zeros(3), [3])
-    with pytest.raises(ValueError, match="đúng 1 positive"):
-        _listnet_loss(torch.zeros(3), torch.ones(3), [3])
-    with pytest.raises(ValueError, match="không khớp"):
-        _listnet_loss(torch.zeros(4), torch.tensor([1.0, 0.0, 0.0, 0.0]), [3])
+def test_train_defaults_single_source():
+    # Signature và cli resolve() cùng trỏ TRAIN_DEFAULTS — thêm param mà quên
+    # dict (hoặc ngược lại) là fail ngay, khỏi lệch âm thầm.
+    import inspect
+
+    from legal.training import reranker as module
+
+    params = inspect.signature(module.train_transformer_reranker).parameters
+    defaulted = {
+        name for name, param in params.items()
+        if param.default is not inspect.Parameter.empty
+    }
+    assert defaulted == set(TRAIN_DEFAULTS)
+    for name in defaulted:
+        assert params[name].default == TRAIN_DEFAULTS[name]
 
 
-@needs_torch
-def test_collator_groups_and_reorders():
-    torch = pytest.importorskip("torch")
+def test_train_command_resolves_all_defaults(tmp_path):
+    # Config gần rỗng + pairs rỗng: đi qua MỌI resolve() rồi chết ở "file rỗng"
+    # (chứng minh không KeyError/AttributeError đường flag>config>default).
+    import argparse
 
-    def fake_pad(rows):
-        count = len(rows)
-        return {
-            "input_ids": torch.zeros(count, 4, dtype=torch.long),
-            "attention_mask": torch.ones(count, 4, dtype=torch.long),
-        }
+    from legal.cli import command_ir_train_transformer
 
-    rows = [
-        {"question_id": "b", "labels": 0.0},
-        {"question_id": "a", "labels": 0.0},
-        {"question_id": "b", "labels": 1.0},
-        {"question_id": "a", "labels": 0.0},
-        {"question_id": "a", "labels": 0.0},
-    ]
-    out = ListwiseCollator(fake_pad)(rows)
-    assert out["group_sizes"].tolist() == [2, 3]
-    assert out["labels"].tolist() == [0.0, 1.0, 0.0, 0.0, 0.0]
-    assert out["input_ids"].shape == (5, 4)
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("seed: 2026\n", encoding="utf-8")
+    pairs_path = tmp_path / "pairs.jsonl"
+    pairs_path.write_text("", encoding="utf-8")
+    args = argparse.Namespace(
+        config=str(config_path), override=[], pairs=str(pairs_path),
+        output=str(tmp_path / "out"), seed=None, base_model=None, epochs=None,
+        max_length=None, batch_size=None, gradient_accumulation=None,
+        max_steps=None, max_train_samples=None, resume=None, save_steps=None,
+        save_total_limit=None, gradient_checkpointing=None,
+        pos_per_question=None, neg_hard_per_question=None,
+        neg_random_per_question=None, learning_rate=None, eval_fraction=None,
+        loss=None, warmup_ratio=None, weight_decay=None, lr_scheduler_type=None,
+        logging_steps=None,
+    )
+    with pytest.raises(ValueError, match="rỗng"):
+        command_ir_train_transformer(args)
+
+
+def _pair(qid: str, label: int) -> dict:
+    return {
+        "question_id": qid,
+        "label": label,
+        "retrieval_score": 0.5,
+        "query": f"câu hỏi {qid}",
+        "passage": f"{qid}-{label}",
+    }
+
+
+def test_to_bce_rows_flat_pairs():
+    out = _to_bce_rows([_pair("q1", 1), _pair("q1", 0)])
+    assert out[0] == {"sentence_1": "câu hỏi q1", "sentence_2": "q1-1", "label": 1.0}
+    assert all(set(r) == {"sentence_1", "sentence_2", "label"} for r in out)
+
+
+def test_to_listwise_rows_groups_and_keeps_multi_pos():
+    records = _to_listwise_rows([_pair("q1", 1), _pair("q2", 1), _pair("q2", 1), _pair("q2", 0)])
+    assert len(records) == 2
+    q2 = next(r for r in records if r["query"] == "câu hỏi q2")
+    assert q2["labels"] == [1.0, 1.0, 0.0]  # multi-pos giữ nguyên
+    assert len(q2["docs"]) == 3
+    assert all(r["query"] for r in records)
+
+
+def test_to_listwise_rows_skips_group_without_positive():
+    records = _to_listwise_rows([_pair("q1", 0), _pair("q1", 0), _pair("q2", 1)])
+    assert len(records) == 1
+    assert records[0]["query"] == "câu hỏi q2"
+
+
+def test_split_eval_deterministic_and_disjoint():
+    rows = [_row(f"q{i}", 1, 0.5) for i in range(100)]
+    train_rows, eval_rows = _split_eval(rows, eval_fraction=0.2, seed=2026)
+    train_q = {r["question_id"] for r in train_rows}
+    eval_q = {r["question_id"] for r in eval_rows}
+    assert len(eval_q) == 20  # fraction 0.2 × 100 câu
+    assert not (train_q & eval_q)
+    assert train_q | eval_q == {f"q{i}" for i in range(100)}
+    # Deterministic theo seed
+    _, eval2 = _split_eval(rows, 0.2, 2026)
+    assert {r["question_id"] for r in eval2} == eval_q
+    # Fraction 0 → giữ nguyên
+    all_train, no_eval = _split_eval(rows, 0.0, 2026)
+    assert not no_eval and len(all_train) == 100
+

@@ -17,9 +17,11 @@ Neg = hard doc: non-gold trong window, doc_rank>neg_min_rank,
     data.train_questions, training.exclude_dev/cap_pos/cap_hard,
     reranker.chunk_neg_dedup/chunk_neg_min_rank/perc_pos
 
-Output:
+Output (mặc định `--out`):
     artifacts/training_pairs_v3.jsonl — 1 pos +5 hard /câu, doc-level
-    + Mining recall % logged
+    + Mining recall % logged.
+    Multi-pos (18/09): `--override training.cap_pos=null` giữ TẤT CẢ golds
+    trong window làm pos (BTC đòi full set) → file v4.
 """
 
 from __future__ import annotations
@@ -160,7 +162,11 @@ def main() -> None:
         hard_docs = rng.sample(neg_docs, min(12, len(neg_docs)))
         hard_ranks.extend([doc_rank_of[d] for d in hard_docs])
 
-        pos_final_docs = [best_gold_doc]
+        # Multi-pos (fix 18/09): giữ TẤT CẢ golds trong window — BTC đòi full
+        # set mới full điểm, best-gold-duy-nhất bỏ lỡ 553 câu train / 30 dev.
+        # Thứ tự doc_rank (deterministic, khớp candidates); best chunk mỗi doc.
+        # s_pos_max vẫn neo best gold (guard perc_pos giữ nguyên độ chặt).
+        pos_final_docs = sorted(gold_docs_in_window, key=lambda d: doc_rank_of.get(d, 999))
         if cap_pos is not None:
             pos_final_docs = pos_final_docs[:cap_pos]
         if cap_hard is not None:

@@ -144,8 +144,6 @@ def mine_training_pairs(
         dense_cache_dir.mkdir(parents=True, exist_ok=True)
         model_name = str(dense_cfg.get("model", "AITeamVN/Vietnamese_Embedding_v2"))
         qtexts = [q.text for q in questions]
-        # Disk cache query embeddings (29MB/7000 câu): mine lại bỏ qua
-        # encode hoàn toàn — chìa khóa tốc độ iterative mining.
         qkey = hashlib.sha256(
             (model_name + "\n" + "\n".join(qtexts)).encode("utf-8")
         ).hexdigest()[:12]

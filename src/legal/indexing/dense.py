@@ -24,6 +24,55 @@ def resolve_dense_config(config: Mapping[str, Any]) -> dict[str, Any]:
     return dense
 
 
+def _embed_queries(model, texts: list[str], instruction: str | None, batch_size: int) -> np.ndarray:
+    """Encode N queries 1 lần (batch) — tách để retrieve batch cross-question."""
+    encode_kwargs: dict[str, Any] = {
+        "batch_size": max(1, int(batch_size)),
+        "normalize_embeddings": True,
+        "show_progress_bar": False,
+        "convert_to_numpy": True,
+    }
+    if instruction:
+        encode_kwargs["prompt"] = instruction + "\nQuery: "
+    return np.asarray(model.encode(list(texts), **encode_kwargs), dtype=np.float32)
+
+
+def _trim_mrl(matrix: np.ndarray, embed_dim: int) -> np.ndarray:
+    if embed_dim and embed_dim < matrix.shape[1]:
+        matrix = matrix[:, :embed_dim]
+        norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+        matrix = matrix / np.maximum(norms, 1e-12)
+    return matrix
+
+
+def _scores_from_embedding(
+    embeddings: np.ndarray,
+    index,
+    chunk_doc_indices: np.ndarray,
+    num_docs: int,
+    query_embedding: np.ndarray,
+    candidate_k: int,
+) -> np.ndarray:
+    """Đuôi search + MaxP chunk→doc + minmax cho 1 query embedding (thuần numpy)."""
+    chunk_k = min(len(embeddings), max(candidate_k * 8, candidate_k))
+    if index is not None:
+        scores, indices = index.search(query_embedding.reshape(1, -1), chunk_k)
+        scores = scores[0]
+        indices = indices[0]
+    else:
+        all_scores = embeddings @ query_embedding
+        indices = np.argpartition(-all_scores, chunk_k - 1)[:chunk_k]
+        indices = indices[np.argsort(-all_scores[indices])]
+        scores = all_scores[indices]
+    document_scores = np.zeros(num_docs, dtype=np.float32)
+    for score, chunk_index in zip(scores, indices):
+        if chunk_index < 0:
+            continue
+        document_index = int(chunk_doc_indices[chunk_index])
+        document_scores[document_index] = max(document_scores[document_index], float(score))
+    return _minmax(document_scores)
+
+
 class DenseRetriever:
     """Sentence-Transformer chunk index with max-passage aggregation per document.
 
@@ -95,7 +144,10 @@ class DenseRetriever:
         if write_cache and cache_path.exists():
             self.cache_path = cache_path
             logger.info("Cache dense hit: %s", cache_path.name)
-            cached = np.load(cache_path)
+            # mmap read-only: OS share pages giữa các shard processes (fix OOM
+            # 18/09: mỗi shard 1 bản copy embeddings + faiss copy riêng).
+            # An toàn vì nhánh cache không ghi in-place (renorm chỉ ở nhánh encode).
+            cached = np.load(cache_path, mmap_mode="r")
             self.embeddings = cached["embeddings"]
             logger.info("Đã nạp %d embeddings từ cache", len(self.embeddings))
         else:
@@ -186,42 +238,50 @@ class DenseRetriever:
                 self.index = None
         return self
 
-    def score_all(self, query: str, candidate_k: int) -> np.ndarray:
+    def _require_fit(self) -> None:
         if self.embeddings is None or self.chunk_document_indices is None:
             raise RuntimeError("DenseRetriever chưa được fit")
+
+    def _query_matrix(self, queries: list[str], batch_size: int) -> np.ndarray:
         model = self._load_model()
-        encode_kwargs: dict[str, Any] = {
-            "batch_size": 1,
-            "normalize_embeddings": True,
-            "show_progress_bar": False,
-            "convert_to_numpy": True,
-        }
         instruction = self.config.get("query_instruction")
-        if instruction:
-            encode_kwargs["prompt"] = instruction + "\nQuery: "
-        query_embedding = np.asarray(model.encode([query], **encode_kwargs), dtype=np.float32)
-        embed_dim = int(self.config.get("embed_dim", 0))
-        if embed_dim and embed_dim < query_embedding.shape[1]:
-            query_embedding = query_embedding[:, :embed_dim]
-            norms = np.linalg.norm(query_embedding, axis=1, keepdims=True)
-            query_embedding = query_embedding / np.maximum(norms, 1e-12)
-        chunk_k = min(len(self.embeddings), max(candidate_k * 8, candidate_k))
-        if self.index is not None:
-            scores, indices = self.index.search(query_embedding, chunk_k)
-            scores = scores[0]
-            indices = indices[0]
-        else:
-            all_scores = self.embeddings @ query_embedding[0]
-            indices = np.argpartition(-all_scores, chunk_k - 1)[:chunk_k]
-            indices = indices[np.argsort(-all_scores[indices])]
-            scores = all_scores[indices]
-        document_scores = np.zeros(self.num_documents, dtype=np.float32)
-        for score, chunk_index in zip(scores, indices):
-            if chunk_index < 0:
-                continue
-            document_index = int(self.chunk_document_indices[chunk_index])
-            document_scores[document_index] = max(document_scores[document_index], float(score))
-        return _minmax(document_scores)
+        matrix = _embed_queries(model, queries, instruction, batch_size)
+        return _trim_mrl(matrix, int(self.config.get("embed_dim", 0)))
+
+    def score_all(self, query: str, candidate_k: int) -> np.ndarray:
+        self._require_fit()
+        query_embedding = self._query_matrix([query], 1)[0]
+        return _scores_from_embedding(
+            self.embeddings,
+            self.index,
+            self.chunk_document_indices,
+            self.num_documents,
+            query_embedding,
+            candidate_k,
+        )
+
+    def score_all_batch(
+        self, queries: list[str], candidate_k: int, batch_size: int = 64
+    ) -> list[np.ndarray]:
+        """Encode N queries 1 lần rồi search từng câu (retrieve batch cross-question).
+
+        Kết quả từng câu đồng nhất bit với gọi `score_all` lẻ (cùng tail).
+        """
+        self._require_fit()
+        if not queries:
+            return []
+        matrix = self._query_matrix(queries, batch_size)
+        return [
+            _scores_from_embedding(
+                self.embeddings,
+                self.index,
+                self.chunk_document_indices,
+                self.num_documents,
+                row,
+                candidate_k,
+            )
+            for row in matrix
+        ]
 
     def chunk_scores(self, query: str) -> np.ndarray:
         """Điểm cosine RAW của TẤT CẢ chunks (trước pooling về doc).

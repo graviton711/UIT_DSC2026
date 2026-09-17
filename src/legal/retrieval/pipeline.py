@@ -22,8 +22,10 @@ class RetrievalPipeline:
             reranker=build_reranker(config.get("reranker"), project_path(config, ".")),
         )
 
-    def rank(self, query: str) -> list[RankedDocument]:
-        return self.hybrid.rank(query)
+    def rank(
+        self, query: str, dense_scores=None
+    ) -> list[RankedDocument]:
+        return self.hybrid.rank(query, dense_scores)
 
     def predict(self, questions: list[Question]) -> dict[str, list[RankedDocument]]:
         return self.hybrid.predict(questions)

@@ -64,13 +64,19 @@ class HybridRanker:
             "rerank": 0.0,
         }
 
-    def _retrieval_scores(self, query: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def _retrieval_scores(
+        self, query: str, dense_scores: np.ndarray | None = None
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         retrieval_config = self.config["retrieval"]
         started = time.perf_counter()
         word, char, references = self.lexical.score_all(query)
         metadata_scores = self.lexical.metadata_scores_all(query)
         dense = np.zeros(len(self.documents), dtype=np.float32)
-        if self.dense is not None:
+        if dense_scores is not None:
+            # Batch cross-question tính sẵn (score_all_batch) — cùng hợp đồng
+            # output score_all (doc scores đã minmax).
+            dense = dense_scores
+        elif self.dense is not None:
             dense = self.dense.score_all(query, int(retrieval_config.get("candidate_k", 250)))
         sparse_combined = (
             float(retrieval_config.get("word_weight", 0.55)) * word
@@ -82,14 +88,8 @@ class HybridRanker:
             dense_config = retrieval_config.get("dense", {})
             fusion = str(dense_config.get("fusion", "weighted"))
             if fusion == "rrf":
-                # Reciprocal Rank Fusion: cộng 1/(60+rank) theo HẠNG của từng
-                # retriever — gold mà MỘT retriever tin (hạng cao) vẫn được giữ
-                # dù retriever kia chấm thấp, khắc phục weighted-sum trừ lẫn
-                # (debug 200 câu: weighted-sum 30/70 ròng -2 câu).
                 combined = rrf_fuse(sparse_combined, dense)
             else:
-                # Weighted fusion: minmax từng luồng rồi blend theo dense.weight
-                # (debug 200 câu: hybrid 189 vs sparse 191 matches — hơi âm).
                 dense_weight = float(dense_config.get("weight", 0.7))
                 combined = (1.0 - dense_weight) * _minmax(sparse_combined) + dense_weight * _minmax(dense)
         else:
@@ -97,8 +97,12 @@ class HybridRanker:
         self._stage_times["score_all"] = time.perf_counter() - started
         return combined, word + char, dense, references, metadata_scores
 
-    def rank(self, query: str) -> list[RankedDocument]:
-        combined, lexical, dense, references, metadata_scores = self._retrieval_scores(query)
+    def rank(
+        self, query: str, dense_scores: np.ndarray | None = None
+    ) -> list[RankedDocument]:
+        combined, lexical, dense, references, metadata_scores = self._retrieval_scores(
+            query, dense_scores
+        )
         initial_order = np.argsort(-combined, kind="stable")
         final_scores = combined.copy()
         reranker_scores = np.zeros(len(self.documents), dtype=np.float32)
@@ -117,9 +121,6 @@ class HybridRanker:
                         raise RuntimeError(
                             "reranker.chunk_selection=dense cần retrieval.dense.enabled=true"
                         )
-                    # Dense chunks trùng khớp 1:1 lexical chunks (production dense
-                    # thừa kế chunking lexical qua resolve_dense_config). Lệch →
-                    # config đã khai báo dense.chunking riêng và mapping identity sai.
                     if len(self.dense.embeddings) != len(self.lexical.chunks):
                         raise RuntimeError(
                             f"dense chunks ({len(self.dense.embeddings)}) != lexical "
@@ -146,8 +147,6 @@ class HybridRanker:
                 scored = self.reranker.score(query, candidate_documents, candidate_retrieval)
             blend = float(self.reranker_config.get("retrieval_blend", 0.2))
             candidate_final = (1.0 - blend) * scored + blend * combined[candidate_indices]
-            # Every reranked candidate must remain above the un-reranked tail even when
-            # configured retrieval weights sum to more than one.
             final_scores[candidate_indices] = candidate_final + float(combined.max()) + 1e-3
             reranker_scores[candidate_indices] = scored
             self._stage_times["rerank"] = time.perf_counter() - rerank_started

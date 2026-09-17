@@ -35,6 +35,7 @@ from legal.retrieval.evaluation import (
 )
 from legal.retrieval.pipeline import RetrievalPipeline
 from legal.training import (
+    TRAIN_DEFAULTS,
     mine_training_pairs,
     prepare_sft_records,
     save_training_pairs,
@@ -277,7 +278,7 @@ def command_ir_train_transformer(args) -> None:
                 question.question_id
                 for question in load_questions(dev_path, require_labels=True)
             }
-            logger.info("Guard ListNet: %d câu dev cấm lọt train", len(forbidden_ids))
+            logger.info("Guard listwise: %d câu dev cấm lọt train", len(forbidden_ids))
 
     with stage(logger, "train transformer reranker"):
         if args.seed is not None:
@@ -293,37 +294,62 @@ def command_ir_train_transformer(args) -> None:
             pairs,
             output,
             seed=seed,
-            base_model=resolve(args.base_model, "training.base_model", "BAAI/bge-reranker-v2-m3"),
-            epochs=resolve(args.epochs, "training.epochs", 2.0),
-            max_length=resolve(args.max_length, "training.max_length", 768),
-            batch_size=resolve(args.batch_size, "training.batch_size", 1),
+            base_model=resolve(args.base_model, "training.base_model", TRAIN_DEFAULTS["base_model"]),
+            epochs=resolve(args.epochs, "training.epochs", TRAIN_DEFAULTS["epochs"]),
+            max_length=resolve(args.max_length, "training.max_length", TRAIN_DEFAULTS["max_length"]),
+            batch_size=resolve(args.batch_size, "training.batch_size", TRAIN_DEFAULTS["batch_size"]),
             gradient_accumulation_steps=resolve(
-                args.gradient_accumulation, "training.gradient_accumulation", 16
+                args.gradient_accumulation, "training.gradient_accumulation",
+                TRAIN_DEFAULTS["gradient_accumulation_steps"],
             ),
-            max_steps=resolve(args.max_steps, "training.max_steps", -1),
-            max_train_samples=resolve(args.max_train_samples, "training.max_train_samples", None),
-            resume=resolve_flag(args.resume, "training.resume", False),
-            save_steps=resolve(args.save_steps, "training.save_steps", None),
-            save_total_limit=resolve(args.save_total_limit, "training.save_total_limit", 2),
+            max_steps=resolve(args.max_steps, "training.max_steps", TRAIN_DEFAULTS["max_steps"]),
+            max_train_samples=resolve(
+                args.max_train_samples, "training.max_train_samples",
+                TRAIN_DEFAULTS["max_train_samples"],
+            ),
+            resume=resolve_flag(args.resume, "training.resume", TRAIN_DEFAULTS["resume"]),
+            save_steps=resolve(args.save_steps, "training.save_steps", TRAIN_DEFAULTS["save_steps"]),
+            save_total_limit=resolve(
+                args.save_total_limit, "training.save_total_limit",
+                TRAIN_DEFAULTS["save_total_limit"],
+            ),
             gradient_checkpointing=resolve_flag(
-                args.gradient_checkpointing, "training.gradient_checkpointing", False
-            ),
-            group_by_length=resolve_flag(
-                args.group_by_length, "training.group_by_length", False
+                args.gradient_checkpointing, "training.gradient_checkpointing",
+                TRAIN_DEFAULTS["gradient_checkpointing"],
             ),
             pos_per_question=resolve(
-                args.pos_per_question, "training.pos_per_question", None
+                args.pos_per_question, "training.pos_per_question",
+                TRAIN_DEFAULTS["pos_per_question"],
             ),
             neg_hard_per_question=resolve(
-                args.neg_hard_per_question, "training.neg_hard_per_question", None
+                args.neg_hard_per_question, "training.neg_hard_per_question",
+                TRAIN_DEFAULTS["neg_hard_per_question"],
             ),
             neg_random_per_question=resolve(
-                args.neg_random_per_question, "training.neg_random_per_question", None
+                args.neg_random_per_question, "training.neg_random_per_question",
+                TRAIN_DEFAULTS["neg_random_per_question"],
             ),
-            learning_rate=resolve(args.learning_rate, "training.learning_rate", 2e-4),
-            eval_fraction=resolve(args.eval_fraction, "training.eval_fraction", 0.05),
-            loss=resolve(args.loss, "training.loss", "bce"),
+            learning_rate=resolve(
+                args.learning_rate, "training.learning_rate", TRAIN_DEFAULTS["learning_rate"]
+            ),
+            eval_fraction=resolve(
+                args.eval_fraction, "training.eval_fraction", TRAIN_DEFAULTS["eval_fraction"]
+            ),
+            loss=resolve(args.loss, "training.loss", TRAIN_DEFAULTS["loss"]),
             forbidden_question_ids=forbidden_ids,
+            warmup_ratio=resolve(
+                args.warmup_ratio, "training.warmup_ratio", TRAIN_DEFAULTS["warmup_ratio"]
+            ),
+            weight_decay=resolve(
+                args.weight_decay, "training.weight_decay", TRAIN_DEFAULTS["weight_decay"]
+            ),
+            lr_scheduler_type=resolve(
+                args.lr_scheduler_type, "training.lr_scheduler_type",
+                TRAIN_DEFAULTS["lr_scheduler_type"],
+            ),
+            logging_steps=resolve(
+                args.logging_steps, "training.logging_steps", TRAIN_DEFAULTS["logging_steps"]
+            ),
         )
 
 
@@ -971,12 +997,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Bật gradient checkpointing (tốn ~20-35%% throughput; chỉ cần khi memory-bound)",
     )
     transformer.add_argument(
-        "--group-by-length",
-        action="store_true",
-        default=None,
-        help="Ghép batch theo độ dài token hóa (LengthGroupedSampler) — cắt waste của dynamic padding; samples/epoch không đổi",
-    )
-    transformer.add_argument(
         "--pos-per-question",
         type=int,
         help="Giữ tối đa N positive đầu tiên mỗi câu (coverage 100%% thay vì cắt ngang file)",
@@ -1003,9 +1023,29 @@ def build_parser() -> argparse.ArgumentParser:
     )
     transformer.add_argument(
         "--loss",
-        choices=("bce", "listnet"),
-        help="Objective reranker: bce pointwise (mặc định champion) | listnet listwise theo group câu",
+        choices=("bce", "listnet", "lambdaloss"),
+        help="Objective reranker: bce pointwise (mặc định champion) | listnet/listwise theo group câu | lambdaloss LambdaNDCG theo group câu",
     )
+    transformer.add_argument(
+        "--warmup-ratio",
+        type=float,
+        help="Tỉ lệ warmup trên tổng steps (mặc định 0.1)",
+    )
+    transformer.add_argument(
+        "--weight-decay",
+        type=float,
+        help="Weight decay AdamW (mặc định 0.01)",
+    )
+    transformer.add_argument(
+        "--lr-scheduler-type",
+        help="Lịch LR: cosine/linear/... (mặc định cosine)",
+    )
+    transformer.add_argument(
+        "--logging-steps",
+        type=int,
+        help="Log train mỗi N steps (mặc định 10)",
+    )
+
     transformer.set_defaults(func=command_ir_train_transformer, task="ir")
 
     index_dense = subparsers.add_parser(

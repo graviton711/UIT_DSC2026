@@ -22,7 +22,6 @@ def test_train_transformer_no_flags_defaults(tmp_path: Path) -> None:
     assert args.max_length is None  # command sẽ resolve về 768
     assert args.batch_size is None
     assert args.gradient_checkpointing is None
-    assert args.group_by_length is None
     assert args.max_steps is None
 
 
@@ -76,7 +75,6 @@ def test_train_transformer_resolves_nested_config_keys(monkeypatch) -> None:
     assert captured["batch_size"] == 8
     assert captured["max_steps"] == 2351
     assert captured["gradient_checkpointing"] is True
-    assert captured["group_by_length"] is True
     assert captured["seed"] == 2026  # fix 14/09: seed từ config, không default câm
 
 

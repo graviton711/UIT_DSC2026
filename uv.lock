@@ -1483,7 +1483,7 @@ requires-dist = [
     { name = "scikit-learn", marker = "extra == 'core'", specifier = "==1.9.0" },
     { name = "scipy", specifier = ">=1.13" },
     { name = "scipy", marker = "extra == 'core'", specifier = "==1.18.0" },
-    { name = "sentence-transformers", marker = "extra == 'ml'", specifier = ">=4.0" },
+    { name = "sentence-transformers", marker = "extra == 'ml'", specifier = "==5.6.1" },
     { name = "torch", marker = "extra == 'ml'", index = "https://download.pytorch.org/whl/cu128" },
     { name = "tqdm", specifier = ">=4.66" },
     { name = "tqdm", marker = "extra == 'core'", specifier = "==4.70.0" },

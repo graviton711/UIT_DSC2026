@@ -74,6 +74,10 @@ không trả văn bản nào, Precision của câu đó bằng 0.
 Ràng buộc bắt buộc: nếu bất kỳ câu hỏi nào có hơn 5 `document_id` trong `answer`, toàn
 bộ submission nhận Recall = 0 và Precision = 0.
 
+> Quy ước nội bộ (số nào dùng công thức gì, trên tập câu nào, số nào được so
+> với số nào): xem `docs/metric-conventions.md` — nguồn duy nhất, đọc trước
+> khi so sánh 2 con số bất kỳ.
+
 ## 5. Định dạng nộp bài
 
 `submission.json` phải là JSON Object; mỗi khóa là `question_id` và mỗi value có

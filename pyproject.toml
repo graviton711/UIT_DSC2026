@@ -34,7 +34,7 @@ ml = [
   "faiss-cpu>=1.9",
   "lightgbm>=4.7",
   "peft>=0.14",
-  "sentence-transformers>=4.0",
+  "sentence-transformers==5.6.1",
   # Kaggle runtime giữ torch image (2.10.0+cu128), không cài từ pyproject.toml.
   # Bỏ pin để tránh uv sync kéo version không tồn tại.
   "torch",

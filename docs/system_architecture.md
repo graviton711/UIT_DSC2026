@@ -145,7 +145,7 @@ Chung fingerprint từ `chunking.load_chunks` → artifact build trên Kaggle co
 | File | Trách nhiệm |
 |---|---|
 | `pairs.py` | `mine_training_pairs`/`save_training_pairs` (positive + hard-negative, train.json optional) |
-| `training/reranker.py` | `train_transformer_reranker` (LoRA, `--resume`/`save_steps`/`max_steps`, `--group-by-length` — ghép batch theo độ dài, gain 2.05x đo được; `_cap_pairs_per_question` cắt theo câu giữ 100% coverage) |
+| `training/reranker.py` | `train_transformer_reranker` — LoRA trên sentence-transformers `CrossEncoderTrainer` (pin `==5.6.1`); `--loss bce|lambdaloss|listnet`; `--resume`/`--save-steps`/`--max-steps`; `_cap_pairs_per_question` cắt theo câu giữ 100% coverage; DDP/fp16/GC native |
 | `sft.py` | `prepare_sft_records`, `train_generator` (LoRA, `--resume`/`save_steps`) |
 
 ## 5. Quyết định kiến trúc quan trọng

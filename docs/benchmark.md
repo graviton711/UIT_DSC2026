@@ -62,6 +62,7 @@ Dev 500 câu tách khỏi train (seed 2026). Tương quan dev→public giữ t�
 | **+ LTR-v3 cross features** | **2026-09-02** | **0.9295** | **0.2000** |
 | **full-v3-sạch + LTR-v3 dump mới** | **2026-09-02** | **0.9343** | **0.2010** |
 | full-v3 fresh + LTR tune-best (booster v24) | 2026-09-14 | 0.9307 | — |
+| BCE-v3 rerank-only (LTR đã gỡ 16/09, champion hiện tại) | 2026-09-18 | 0.9197 | — |
 
 ## 4. Audit miss + label noise
 
