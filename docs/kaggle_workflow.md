@@ -86,6 +86,9 @@ Mỗi lần `run <step>`:
 | `train-reranker-lambda` | T4×2 | data, out-pairs-v4 | *(diagnostic, thí nghiệm)* LambdaNDCG listwise trên pairs v4 qua ST `CrossEncoderTrainer` (`--loss lambdaloss`, `--epochs 1.0 --max-steps=-1` = 1 joint-epoch, DDP tự shard), output riêng → push `out-reranker-lambda` (không đè champion) |
 | `train-bce-v4` | T4×2 | data, out-pairs-v4 | *(gate parity ST)* BCE trên pairs v4 multi-pos qua ST `CrossEncoderTrainer` (chỉ đổi trainer vs champion), 1 epoch → push `out-reranker-st-bce` (output riêng) |
 | `eval-bce-v4` | T4×2 | data, out-candidates, out-reranker-st-bce | *(diagnostic)* Gate parity: chấm adapter BCE-v4 trên candidate window → `eval_report_st_bce.json` (không push). Đích ≈ 0.9127 |
+| `mine-pairs-v5` | CPU | data, out-index | *(inference-window)* Mirror đúng cửa sổ serve: top-40 doc RRF → mỗi doc top-`chunk_k` chunk theo chunk_selection inference → push `out-pairs-v5` (15 neg/câu, multi-pos). Fix 2 mismatch train/inference 17/09 |
+| `train-reranker-v5` | T4×2 | data, out-pairs-v5 | *(gate)* Train BCE trên pairs v5 → push `out-reranker-v5` (output riêng). Gate ≥ 0.9247 (+0.5 vs 0.9203) |
+| `eval-v5` | T4×2 | data, out-candidates, out-reranker-v5 | *(diagnostic)* Gate v5 → `eval_report_v5.json` (không push) |
 | `eval-lambda` | T4×2 | data, out-candidates, out-reranker-lambda | *(diagnostic)* Gate Lambda như `eval` nhưng trỏ adapter Lambda → `artifacts/eval_report_lambda.json` (không push). Adopt ⇔ recall ≥ 0.9177 |
 | `dump` | T4×2 | data, out-index, out-reranker, out-lexical | *(diagnostic)* Gate end-to-end + dump 6 scores×40/câu → `rankings_dev_full.json` (về qua pull-output, không push) |
 | `predict` | T4×2 | data, out-index, out-lexical, out-reranker | Submission rerank-only (LTR gỡ 16/09) |
@@ -129,7 +132,9 @@ Mỗi step produce intermediate artifact riêng, fault domain tách rõ:
 | `legalir-out-scores` | `reranker_scores.jsonl` (diagnostic 200/câu, DataParallel) — không chặn chain | `run score-zeroshot` riêng |
 | `legalir-out-pairs-v3` | `training_pairs_v3.jsonl` (doc-level 1 pos +5 hard) | kernel `mine-pairs-v3` |
 | `legalir-out-pairs-v4` | `training_pairs_v4.jsonl` (doc-level multi-pos +5 hard) | kernel `mine-pairs-v4` |
+| `legalir-out-pairs-v5` | `training_pairs_v5.jsonl` (inference-window: top-40 doc RRF → per-doc top-`chunk_k`, 15 neg/câu) | kernel `mine-pairs-v5` |
 | `legalir-out-reranker` | `models/reranker-lora/` (LoRA adapter champion) | kernel `train-reranker` |
+| `legalir-out-reranker-v5` | `models/reranker-v5/` (LoRA adapter v5) | kernel `train-reranker-v5` |
 | `legalir-out-reranker-lambda` | `models/reranker-lambda/` (LoRA adapter Lambda thí nghiệm) | kernel `train-reranker-lambda` |
 
 ### Lưu ý mount (bug 15/09)

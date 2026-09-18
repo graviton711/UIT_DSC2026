@@ -57,20 +57,58 @@ def _doc_maxpool_minmax(
     return _minmax(pooled)
 
 
+def _hybrid_candidate_doc_order(
+    sparse_combined: np.ndarray,
+    dense_doc_scores: np.ndarray,
+    documents: list[Document],
+    top_k: int,
+) -> list[str]:
+    """Top-K doc ids theo RRF hybrid, GIỮ THỨ TỰ hạng.
+
+    Dùng chung `rrf_fuse` với inference (fix 14/09). Trả list (không set) để
+    mining mirror serve được thứ tự doc trong window.
+    """
+    from legal.retrieval.ranking import rrf_fuse
+
+    rrf = rrf_fuse(sparse_combined, dense_doc_scores)
+    top_docs = np.argsort(-rrf, kind="stable")[: min(top_k, len(documents))]
+    return [documents[int(index)].document_id for index in top_docs]
+
+
 def _hybrid_candidate_doc_ids(
     sparse_combined: np.ndarray,
     dense_doc_scores: np.ndarray,
     documents: list[Document],
     top_k: int,
 ) -> set[str]:
-    """Top-K doc ids theo RRF hybrid — dùng chung `rrf_fuse` với inference
-    (fix 14/09: trước đây sao chép tay công thức, drift class).
-    """
-    from legal.retrieval.ranking import rrf_fuse
+    """Top-K doc ids theo RRF hybrid (set — cho đường lọc order cũ)."""
+    return set(_hybrid_candidate_doc_order(sparse_combined, dense_doc_scores, documents, top_k))
 
-    rrf = rrf_fuse(sparse_combined, dense_doc_scores)
-    top_docs = np.argsort(-rrf, kind="stable")[: min(top_k, len(documents))]
-    return {documents[int(index)].document_id for index in top_docs}
+
+def _inference_chunk_scores(
+    config: dict[str, Any],
+    pipeline: HybridRanker,
+    lexical: Any,
+    query: str,
+    sparse_scores: np.ndarray,
+) -> np.ndarray:
+    """Chunk score ĐÚNG như serve — đọc `reranker.chunk_selection` (ranking.py).
+
+    `dense`: điểm dense từng chunk (cần embeddings == lexical chunks, guard y
+    hệt `HybridRanker.rank`). `sparse` (mặc định): giữ điểm sparse.
+    """
+    selection = str(config.get("reranker", {}).get("chunk_selection", "sparse"))
+    if selection != "dense":
+        return sparse_scores
+    if pipeline.dense is None:
+        raise ValueError("chunk_selection=dense cần retrieval.dense.enabled=true")
+    if len(pipeline.dense.embeddings) != len(lexical.chunks):
+        raise ValueError(
+            f"dense chunks ({len(pipeline.dense.embeddings)}) != lexical "
+            f"chunks ({len(lexical.chunks)}) — chunk_selection=dense chỉ đúng khi "
+            "dense thừa kế chunking lexical"
+        )
+    return np.asarray(pipeline.dense.chunk_scores(query), dtype=np.float32)
 
 
 def mine_training_pairs(
@@ -87,6 +125,7 @@ def mine_training_pairs(
     exclude_question_ids: set[str] | None = None,
     use_hybrid_candidates: bool = False,
     hybrid_candidate_k: int | None = None,
+    inference_window: bool = False,
     score_source: str = "sparse",
     perc_pos: float = 0.95,
 ) -> list[dict[str, Any]]:
@@ -103,6 +142,12 @@ def mine_training_pairs(
 
     `use_hybrid_candidates=True`: cửa sổ candidate = chunks thuộc top-K
     DOCS theo RRF hybrid, chunk ordering vẫn sparse.
+
+    `inference_window=True` (mine v5): mirror ĐÚNG cửa sổ serve — top-K doc RRF
+    hybrid → mỗi doc top-`reranker.chunk_k` chunk theo CÙNG scorer serve
+    (`reranker.chunk_selection`: dense|sparse) → candidate list = đúng 200
+    chunk reranker gặp lúc inference. Cần `use_hybrid_candidates=True` + dense.
+    Negative lấy từ chính window này (thay vì sparse top-100 chỉ phủ ~6 doc).
     """
     retrieval_config = json.loads(json.dumps(config))
     retrieval_config["reranker"]["type"] = "none"
@@ -201,6 +246,11 @@ def mine_training_pairs(
             len(questions), hybrid_k,
             hybrid_qembs.shape, hybrid_doc_emb.shape,
         )
+    if inference_window and not use_hybrid_candidates:
+        raise ValueError(
+            "inference_window cần use_hybrid_candidates=True — window serve = "
+            "top-K doc RRF hybrid (không phải sparse top-N chunk)"
+        )
     chunk_n = chunk_n or int(config.get("reranker", {}).get("chunk_n", 100) or 100)
     dedup_per_doc = dedup_per_doc or int(
         config.get("reranker", {}).get("chunk_neg_dedup", 2) or 2
@@ -294,16 +344,47 @@ def mine_training_pairs(
                 hybrid_chunk_doc,
                 hybrid_num_docs,
             )
-            allowed_ids = _hybrid_candidate_doc_ids(
+            allowed_order = _hybrid_candidate_doc_order(
                 sparse_combined, dense_doc, documents, hybrid_k
             )
-            mask = np.fromiter(
-                (chunk_doc_ids[int(index)] in allowed_ids for index in order),
-                dtype=bool,
-                count=len(order),
-            )
-            order = order[mask]
-        top = order[: min(chunk_n, len(order))]
+            allowed_ids = set(allowed_order)
+            if inference_window:
+                # Mirror serve: mỗi doc trong window lấy top-`chunk_k` chunk theo
+                # ĐÚNG scorer inference (dense nếu chunk_selection=dense), xếp
+                # theo hạng doc RRF — candidate list = đúng cái reranker gặp.
+                select_scores = _inference_chunk_scores(
+                    config, pipeline, lexical, question.text, scores
+                )
+                serve_chunk_k = max(
+                    1, int(config.get("reranker", {}).get("chunk_k", 5) or 5)
+                )
+                picks: list[int] = []
+                for doc_id in allowed_order:
+                    doc_index = lexical.document_indices.get(doc_id)
+                    if doc_index is None:
+                        continue
+                    idxs = np.nonzero(chunk_doc_idx == doc_index)[0]
+                    if not len(idxs):
+                        continue
+                    take = min(serve_chunk_k, len(idxs))
+                    chosen = idxs[
+                        np.argpartition(-select_scores[idxs], take - 1)[:take]
+                    ]
+                    chosen = chosen[np.argsort(-select_scores[chosen])]
+                    picks.extend(int(index) for index in chosen)
+                order = np.asarray(picks, dtype=np.intp)
+            else:
+                mask = np.fromiter(
+                    (chunk_doc_ids[int(index)] in allowed_ids for index in order),
+                    dtype=bool,
+                    count=len(order),
+                )
+                order = order[mask]
+        top = (
+            order
+            if inference_window
+            else order[: min(chunk_n, len(order))]
+        )
         positive_chunks = [
             int(chunk_index)
             for chunk_index in top

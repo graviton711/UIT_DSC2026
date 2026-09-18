@@ -285,6 +285,55 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-candidates", "out-reranker-lambda"],
         None,
     ),
+    "mine-pairs-v5": (
+        # Mine v5 (19/09): mirror ĐÚNG cửa sổ serve — top-40 doc RRF hybrid →
+        # mỗi doc top-`chunk_k` chunk theo chunk_selection inference (dense).
+        # Fix 2 mismatch đo được 17/09: (1) train negative chỉ phủ ~6 doc /
+        # rank 2-5 (0% rank 21-40) vs inference 40 doc; (2) doc dense-only
+        # bị đưa header chunk (sparse all-zero → 5 chunk đầu) mà train chưa
+        # từng thấy. cap_pos/cap_hard để mặc định (None = giữ hết → multi-pos
+        # + toàn bộ 15 neg/câu). Output riêng — v3/v4 không đụng.
+        "ir",
+        (
+            "mine-negatives --config configs/production.yaml "
+            "--use-hybrid-candidates --inference-window "
+            "--negatives 15 --random 0 "
+            "--neg-min-rank 1 "
+            "--out artifacts/training_pairs_v5.jsonl"
+        ),
+        4,
+        False,
+        ["data", "out-index"],
+        "out-pairs-v5",
+    ),
+    "train-reranker-v5": (
+        # Train trên pairs v5 (inference-window mining) — adapter riêng.
+        # Gate: dev recall ≥ 0.9247 (+0.5 vs 0.9203 near-tie).
+        "ir",
+        (
+            "train-transformer --config configs/production.yaml --loss bce "
+            "--epochs 1.0 --max-steps=-1 "
+            "--pairs artifacts/training_pairs_v5.jsonl "
+            "--output artifacts/models/reranker-v5"
+        ),
+        10,
+        True,
+        ["data", "out-pairs-v5"],
+        "out-reranker-v5",
+    ),
+    "eval-v5": (
+        # Gate v5: chấm adapter v5 trên candidate window — như eval-bce-v4.
+        "ir",
+        (
+            "eval-rerank --config configs/production.yaml --sweep-blend --parallel 2 "
+            "--out artifacts/eval_report_v5.json "
+            "--override reranker.model_path=artifacts/models/reranker-v5"
+        ),
+        4,
+        True,
+        ["data", "out-candidates", "out-reranker-v5"],
+        None,
+    ),
     "eval-vn": (
         # Chấm reranker Việt Nam có sẵn (AITeamVN/Vietnamese_Reranker, seq-cls
         # chuẩn tương thích loader) trên candidate window — zero-shot, không
@@ -375,6 +424,10 @@ STEP_GROUPS: dict[str, str] = {
     "predict-lambda": "chain-lambda",
     "train-bce-v4": "chain-st",
     "eval-bce-v4": "chain-st",
+    # Mine v5 (inference-window): mine → train → eval, tự túc pairs.
+    "mine-pairs-v5": "chain-v5",
+    "train-reranker-v5": "chain-v5",
+    "eval-v5": "chain-v5",
     "prepare-sft": "qa",
     "train-generator": "qa",
     "predict-qa": "qa",
@@ -438,6 +491,15 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
         "legalir-out-reranker-st-bce",
         [ROOT / "artifacts" / "models" / "reranker-st-bce"],
     ),
+    # Mine v5 (inference-window): pairs v5 + adapter v5 — subdir riêng.
+    "out-pairs-v5": (
+        "legalir-out-pairs-v5",
+        [ROOT / "artifacts" / "training_pairs_v5.jsonl"],
+    ),
+    "out-reranker-v5": (
+        "legalir-out-reranker-v5",
+        [ROOT / "artifacts" / "models" / "reranker-v5"],
+    ),
     "out-qa-generator": ("legalir-out-qa-generator", [ROOT / "artifacts" / "models"]),
     "out-lexical": ("legalir-out-lexical", _lexical_caches()),
     "out-candidates": (
@@ -461,6 +523,8 @@ DATASET_TITLES: dict[str, str] = {
     "out-reranker": "LegalIR reranker full-v3 (LoRA)",
     "out-reranker-lambda": "LegalIR reranker Lambda (LoRA)",
     "out-reranker-st-bce": "LegalIR reranker BCE-v4 ST (LoRA)",
+    "out-pairs-v5": "LegalIR reranker training pairs v5 (inference-window)",
+    "out-reranker-v5": "LegalIR reranker v5 (LoRA)",
     "out-qa-generator": "LegalIR QA generator (LoRA Qwen3-1.7B)",
     "out-candidates": "LegalIR candidates top-40",
     "out-scores": "LegalIR reranker zero-shot scores",
@@ -473,6 +537,7 @@ DATASET_TITLES: dict[str, str] = {
 REQUIRED_OUTPUTS: dict[str, tuple[str, ...]] = {
     "mine-pairs-v3": ("artifacts/training_pairs_v3.jsonl",),
     "mine-pairs-v4": ("artifacts/training_pairs_v4.jsonl",),
+    "mine-pairs-v5": ("artifacts/training_pairs_v5.jsonl",),
     "train-reranker": ("artifacts/models/reranker-lora/adapter_config.json",),
     "train-reranker-lambda": ("artifacts/models/reranker-lambda/adapter_config.json",),
     "dump": ("artifacts/rankings_dev_full.json",),

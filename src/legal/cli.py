@@ -224,6 +224,7 @@ def command_ir_mine(args) -> None:
             hybrid_candidate_k=getattr(args, "hybrid_candidate_k", None),
             score_source=getattr(args, "mine_score_source", "sparse"),
             perc_pos=float(getattr(args, "perc_pos", 0.95)),
+            inference_window=bool(getattr(args, "inference_window", False)),
         )
     output = project_path(config, args.output or config.get("training", {}).get("pairs_path", "artifacts/training_pairs.jsonl"))
     save_training_pairs(output, records)
@@ -949,6 +950,14 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Số docs RRF top-K cho stage-aware mining (mặc định reranker.candidate_k=40)",
+    )
+    mine.add_argument(
+        "--inference-window",
+        action="store_true",
+        help="Mirror ĐÚNG cửa sổ serve: top-K doc RRF → mỗi doc top-`chunk_k` chunk "
+             "theo chunk_selection inference (cần --use-hybrid-candidates). "
+             "Mine v5: thay sparse top-N (chỉ phủ ~6 doc) bằng đúng 200 chunk "
+             "reranker gặp lúc inference.",
     )
     mine.add_argument(
         "--mine-score-source",
