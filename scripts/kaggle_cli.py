@@ -350,6 +350,21 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-candidates"],
         None,
     ),
+    "predict-no-rerank": (
+        # Diagnostic 19/09: predict retrieval-only (reranker type=none) trên
+        # test thật — so public với champion 0.9197 để xem LoRA cũ có kéo
+        # recall xuống không. Zip riêng, không đè submission champion.
+        "ir",
+        (
+            "predict --config configs/production.yaml --parallel 2 "
+            "--override reranker.type=none "
+            "--zip-output submissions/ir/submission_no_rerank.zip"
+        ),
+        8,
+        True,
+        ["data", "out-index", "out-lexical"],
+        None,
+    ),
     "eval-vn": (
         # Chấm reranker Việt Nam có sẵn (AITeamVN/Vietnamese_Reranker, seq-cls
         # chuẩn tương thích loader) trên candidate window — zero-shot, không
@@ -441,6 +456,7 @@ STEP_GROUPS: dict[str, str] = {
     "train-bce-v4": "chain-st",
     "eval-bce-v4": "chain-st",
     "eval-no-rerank": "diagnostic",
+    "predict-no-rerank": "diagnostic",
     # Mine v5 (inference-window): mine → train → eval, tự túc pairs.
     "mine-pairs-v5": "chain-v5",
     "train-reranker-v5": "chain-v5",
