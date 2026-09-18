@@ -37,6 +37,8 @@ import sys
 import time
 from pathlib import Path
 
+import numpy as np
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
@@ -82,11 +84,35 @@ def _retrieve_one(question, pipeline, lexical, by_id, doc_k, chunk_k, dense_vec=
 
     dense_vec: điểm dense doc-level tính sẵn (score_all_batch) — None thì rank
     tự tính lẻ (đường cũ, giữ nguyên hành vi).
+    Chunk selection mirror serve: đọc `reranker.chunk_selection` (sparse|dense)
+    — fix 19/09: trước đây hard-code sparse, eval/mine mirror lệch serve thật.
     """
+    """Retrieve 1 câu → (record candidates, ranked ids top-window).
+
+    dense_vec: điểm dense doc-level tính sẵn (score_all_batch) — None thì rank
+    tự tính lẻ (đường cũ, giữ nguyên hành vi).
+    Chunk selection mirror serve: đọc `reranker.chunk_selection` (sparse|dense)
+    — fix 19/09: trước đây hard-code sparse, eval/mine mirror lệch serve thật.
+    """
+    hybrid = pipeline.hybrid
     ranked = pipeline.rank(question.text, dense_vec)
     window_docs = ranked[:doc_k]
-    # Top chunk_k chunk/doc theo sparse (chunk_selection mặc định)
+    chunk_selection = str(
+        (hybrid.reranker_config or {}).get("chunk_selection", "sparse")
+    )
     chunk_scores = lexical.score_chunks(question.text)
+    if chunk_selection == "dense":
+        if hybrid.dense is None:
+            raise ValueError("chunk_selection=dense cần retrieval.dense.enabled=true")
+        if len(hybrid.dense.embeddings) != len(lexical.chunks):
+            raise RuntimeError(
+                f"dense chunks ({len(hybrid.dense.embeddings)}) != lexical "
+                f"chunks ({len(lexical.chunks)}) — chunk_selection=dense chỉ đúng khi "
+                "dense thừa kế chunking lexical (bỏ dense.chunking)"
+            )
+        chunk_scores = np.asarray(
+            hybrid.dense.chunk_scores(question.text), dtype=np.float32
+        )
     ordered_docs = [by_id[row.document_id] for row in window_docs]
     groups = lexical.best_chunk_indices(question.text, ordered_docs, k=chunk_k, scores=chunk_scores)
     docs = [

@@ -11,8 +11,8 @@ try:
     from transformers.utils import logging as _hf_logging
 
     _hf_logging.disable_progress_bar()
-except Exception:  # noqa: BLE001 — transformers chưa import được: env var lo phần còn lại
-    pass
+except ImportError:
+    pass  # Transformers chưa cài (unit test env): env var lo phần còn lại
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
