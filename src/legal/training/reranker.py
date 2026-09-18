@@ -17,6 +17,9 @@ import time
 from pathlib import Path
 from typing import Any
 
+# Tắt tqdm progress bar khi load model weights (spam log kernel 100+ dòng).
+os.environ.setdefault("TRANSFORMERS_TQDM_DISABLE", "1")
+
 logger = logging.getLogger("legal.training.reranker")
 
 #: Loss listwise theo group câu — dataset 1 row/câu `(query, docs[], labels[])`.

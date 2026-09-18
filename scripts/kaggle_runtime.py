@@ -12,6 +12,7 @@ Layout /kaggle:
 - /kaggle/working/output/           kết quả gom lại (local pull)
 """
 
+
 from __future__ import annotations
 
 import base64
@@ -25,6 +26,9 @@ import sys
 import time
 import zipfile
 from pathlib import Path
+
+# Tắt tqdm progress bar khi load model weights (spam log kernel 100+ dòng).
+os.environ.setdefault("TRANSFORMERS_TQDM_DISABLE", "1")
 
 # ==== GENERATED CONFIG — kaggle_cli.py replace các placeholder (json.dumps) ====
 B64_ZIP = __B64_ZIP__  # type: ignore  # noqa: F821

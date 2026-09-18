@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """reranker.near_tie — reorder cluster near-tie theo dense (offline sweep 19/09).
 
 Cluster = dãy điểm final chênh nhau < eps. Rule dense sort dense_score desc

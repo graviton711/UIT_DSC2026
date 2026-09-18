@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import time
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,9 @@ from legal.indexing.dense import DenseRetriever, resolve_dense_config
 from legal.indexing.sparse import LexicalRetriever, _minmax
 from legal.utils.logging import get_logger
 from legal.utils.models import Document, Question, RankedDocument
+
+# Tắt tqdm progress bar khi load model weights (spam log kernel 100+ dòng).
+os.environ.setdefault("TRANSFORMERS_TQDM_DISABLE", "1")
 
 
 def rrf_fuse(*streams: np.ndarray, k: float = 60.0) -> np.ndarray:
