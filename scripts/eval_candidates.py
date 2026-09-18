@@ -37,6 +37,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from legal.retrieval.evaluation import evaluate_rankings
+from legal.retrieval.ranking import rrf_fuse
 from legal.retrieval.rerank import build_reranker
 from legal.utils.config import load_config, project_path
 from legal.utils.data import load_questions
@@ -142,6 +143,32 @@ def _doc_window_order(doc_combined: dict[str, float]) -> dict[str, int]:
     return {document_id: index for index, document_id in enumerate(doc_combined)}
 
 
+def _rrf_rankings_at(
+    evaluated, doc_rerank_all, doc_combined_all, k: float
+) -> dict[str, list[str]]:
+    """RRF rank-fusion rerank × combined (mirrors ranking.py fusion=rrf)."""
+    import numpy as np
+
+    rankings: dict[str, list[str]] = {}
+    for question in evaluated:
+        qid = question.question_id
+        doc_rerank = doc_rerank_all[qid]
+        doc_combined = doc_combined_all[qid]
+        doc_ids = list(doc_combined)
+        rerank_vec = np.asarray(
+            [doc_rerank.get(document_id, 0.0) for document_id in doc_ids],
+            dtype=np.float32,
+        )
+        combined_vec = np.asarray(
+            [doc_combined[document_id] for document_id in doc_ids],
+            dtype=np.float32,
+        )
+        fused = rrf_fuse(rerank_vec, combined_vec, k=k)
+        order = np.argsort(-fused, kind="stable")
+        rankings[qid] = [doc_ids[index] for index in order]
+    return rankings
+
+
 def _rankings_at(
     evaluated, doc_rerank_all, doc_combined_all, dense_by_doc_all, blend_value: float, eps: float = 0.05
 ) -> dict[str, list[str]]:
@@ -164,8 +191,33 @@ def _rankings_at(
 def _write_report(
     doc_rerank_all, doc_combined_all, dense_by_doc_all, evaluated, *, top_k, blend,
     sweep_blend, out, questions_path, candidates_file,
-    n_candidates_questions, logger, near_tie_rankings,
+    n_candidates_questions, logger, fusion: str = "weighted", rrf_k: float = 60.0,
 ) -> None:
+    if fusion == "rrf":
+        metrics = evaluate_rankings(
+            evaluated,
+            _rrf_rankings_at(evaluated, doc_rerank_all, doc_combined_all, rrf_k),
+            top_k=top_k,
+        )
+        logger.info(
+            "fusion=rrf k=%.0f → recall@%d=%.4f precision=%.4f (%d câu)",
+            rrf_k, top_k, metrics["recall"], metrics["precision"], metrics["questions"],
+        )
+        report: dict = {
+            "questions_file": str(questions_path),
+            "candidates_file": str(candidates_file),
+            "n_candidates_questions": n_candidates_questions,
+            "n_evaluated": len(evaluated),
+            "top_k": top_k,
+            "fusion": "rrf",
+            "rrf_k": rrf_k,
+            "metrics": metrics,
+        }
+        out_path = ROOT / out
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        logger.info("Đã ghi %s", out_path)
+        return
     metrics = evaluate_rankings(
         evaluated,
         _rankings_at(evaluated, doc_rerank_all, doc_combined_all,
@@ -271,11 +323,14 @@ def _run_sharded_parent(args) -> None:
         raise SystemExit("Không có câu nào khớp giữa questions và candidates")
     top_k = args.top_k or int(config.get("output", {}).get("top_k", 5))
     blend = float(config.get("reranker", {}).get("retrieval_blend", 0.2))
+    fusion = str(config.get("reranker", {}).get("fusion", "weighted"))
+    rrf_k = float(config.get("reranker", {}).get("rrf_k", 60.0))
     _write_report(
         doc_rerank_all, doc_combined_all, dense_by_doc_all, evaluated,
         top_k=top_k, blend=blend, sweep_blend=args.sweep_blend, out=args.out,
         questions_path=questions_path, candidates_file=args.candidates,
-        n_candidates_questions=len(records), logger=logger, near_tie_rankings=None,
+        n_candidates_questions=len(records), logger=logger,
+        fusion=fusion, rrf_k=rrf_k,
     )
     logger.info("Đã gộp %d shards → %s", args.parallel, args.out)
 

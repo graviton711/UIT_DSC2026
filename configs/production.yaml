@@ -49,8 +49,13 @@ reranker:
   max_length: 2048
   chunk_k: 5
   retrieval_blend: 0.25
+  # Fusion tầng chấm: weighted (linear blend champion) | rrf (rank fusion
+  # rerank × combined — offline sweep 17/09: dev 0.9127 → 0.9353, +2.26).
+  # RRF dùng hạng nên bất biến thang đo; near_tie bị bỏ qua khi fusion=rrf.
+  fusion: rrf
+  rrf_k: 60
   near_tie:
-    rule: dense        # none|dense — reorder cluster chênh < eps theo dense_score (offline sweep +0.77 dev 19/09)
+    rule: none        # none|dense — chỉ áp dụng khi fusion=weighted
     eps: 0.05
 
 training:

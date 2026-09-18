@@ -69,6 +69,13 @@ class HybridRanker:
         # trong 74% miss). Mặc định tắt — bật bằng config, không đổi behavior
         # champion khi flag-off.
         self.near_tie = dict(self.reranker_config.get("near_tie", {}) or {})
+        # Fusion tầng chấm: weighted (linear blend, champion) | rrf (rank fusion
+        # rerank × combined). RRF dùng HẠNG nên bất biến thang đo — reranker bẹt
+        # ở đỉnh (0.9998 vs 0.9996 = nhiễu) không còn áp đảo; offline sweep
+        # 17/09: dev 0.9127 → 0.9353 (+2.26). RRF gộp near-tie luôn (dense bỏ
+        # phiếu bằng hạng) nên near_tie bị bỏ qua khi fusion=rrf.
+        self.fusion = str(self.reranker_config.get("fusion", "weighted"))
+        self.rrf_k = float(self.reranker_config.get("rrf_k", 60.0))
         self.documents_by_id = {document.document_id: document for document in documents}
         self._stage_times: dict[str, float] = {
             "score_all": 0.0,
@@ -156,9 +163,21 @@ class HybridRanker:
                     offset += len(group)
             else:
                 scored = self.reranker.score(query, candidate_documents, candidate_retrieval)
-            blend = float(self.reranker_config.get("retrieval_blend", 0.2))
-            candidate_final = (1.0 - blend) * scored + blend * combined[candidate_indices]
-            final_scores[candidate_indices] = candidate_final + float(combined.max()) + 1e-3
+            if self.fusion == "rrf":
+                # Rank fusion: hạng reranker + hạng combined trong cửa sổ
+                # candidate_k (rrf_fuse dùng chung với first-stage).
+                fused = rrf_fuse(
+                    scored,
+                    np.asarray(combined[candidate_indices], dtype=np.float32),
+                    k=self.rrf_k,
+                )
+                candidate_final = fused
+                offset = float(fused.max()) + float(combined.max()) + 1e-3
+            else:
+                blend = float(self.reranker_config.get("retrieval_blend", 0.2))
+                candidate_final = (1.0 - blend) * scored + blend * combined[candidate_indices]
+                offset = float(combined.max()) + 1e-3
+            final_scores[candidate_indices] = candidate_final + offset
             reranker_scores[candidate_indices] = scored
             self._stage_times["rerank"] = time.perf_counter() - rerank_started
         order = np.argsort(-final_scores, kind="stable")
@@ -187,6 +206,13 @@ class HybridRanker:
         """
         rule = str(self.near_tie.get("rule", "none"))
         if rule == "none" or len(ranked) < 2:
+            return ranked
+        if self.fusion == "rrf":
+            # RRF đã gộp near-tie bằng hạng (dense bỏ phiếu); eps của near_tie
+            # hiệu chỉnh cho thang linear blend → vô nghĩa ở thang RRF.
+            get_logger("retrieval").warning(
+                "near_tie bỏ qua khi reranker.fusion=rrf (RRF đã gộp near-tie bằng hạng)"
+            )
             return ranked
         if rule != "dense":
             get_logger("retrieval").warning(

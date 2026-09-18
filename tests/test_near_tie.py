@@ -25,6 +25,7 @@ def _ranked(doc_id: str, score: float, dense: float) -> RankedDocument:
 def _ranker(rule: str, eps: float) -> HybridRanker:
     ranker = HybridRanker.__new__(HybridRanker)
     ranker.near_tie = {"rule": rule, "eps": eps}
+    ranker.fusion = "weighted"
     return ranker
 
 
