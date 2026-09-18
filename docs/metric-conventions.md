@@ -53,3 +53,10 @@ Ghi chú tên (xong 18/09): `retrieve_candidates.py` log `window_hit_rate@K`
 - Training v3 1-pos/câu (gold thứ 2+ bị drop, không poison neg-pool);
   eval đã cho partial credit đúng. Training v4 multi-pos (giữ tất cả golds
   trong window, 18/09) — chain-lambda đọc v4, champion giữ v3.
+
+## 5. Drift dev↔public (đo 18/09)
+
+- Public ≈ dev **+ 1 điểm** hầu như mọi lần; 2 lần gần nhất **−1.17** (retrieval-only)
+  và **−0.79** (RRF fusion) — public khó hơn dev ở near-tie.
+- Khi đọc submission public: trừ nhầm 1 điểm trước khi so với dev.
+- Đầy đủ: [benchmark.md §1c](benchmark.md#1c-drift-devpublic-đo-1809--lịch-sử-submissions).

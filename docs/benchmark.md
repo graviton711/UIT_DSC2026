@@ -64,8 +64,9 @@ Dev 500 câu tách khỏi train (seed 2026). Tương quan dev→public giữ t�
 | full-v3 fresh + LTR tune-best (booster v24) | 2026-09-14 | 0.9307 | — |
 | BCE-v3 rerank-only (LTR đã gỡ 16/09, champion hiện tại) | 2026-09-18 | 0.9197 | — |
 | **RRF fusion (reranker×dense) rerank-only** | **2026-09-18** | **0.9258** | **0.1994** |
+| Retrieval-only (no reranker, RRF first-stage) | 2026-09-18 | 0.9030 | 0.1940 |
 
-> Dev 0.9337 → public 0.9258 (−0.79). Gain public +0.61 vs champion 0.9197. Precision 0.1994 (ngang LTR-v3).
+> Dev 0.9337 → public 0.9258 (−0.79). Gain public +0.61 vs champion 0.9197. Precision 0.1994 (ngang LTR-v3). Retrieval-only (no reranker) public 0.9030 — LoRA cũ kéo xuống −0.2 dev (0.9147→0.9127) nhưng vẫn cần: public +2.28 so retrieval-only.
 
 ## 4. Audit miss + label noise
 
@@ -99,6 +100,21 @@ Dev 500 câu tách khỏi train (seed 2026). Tương quan dev→public giữ t�
 | LTR tune 60 trials (14/09) | OOF-honest best 0.9387 (median 0.9257) → public 0.9307 | FAIL public (−0.36 vs 0.9343): best-of-60 lạc quan ~0.8, realized về vùng incumbent. Kill tune trên nền dev hiện tại |
 | **Near-tie resolve (cluster < ε theo dense)** | dev 0.9127 → **0.9203** | **PASS — +0.76**. Lever 0-GPU đầu tiên nhích tầng chấm từ khi gỡ LTR. Kernel eval 18/09: blend=0.00 (chỉ rerank) 0.9077 → 0.9183; sweep blend tối ưu 0.15–0.50 0.9203 |
 | **RRF fusion rerank × dense (thay linear blend)** | dev 0.9127 → **0.9337** | **PASS — +2.10**. Kernel eval 18/09 (`fusion=rrf, k=60`, candidate window có sẵn). Khớp offline sweep 0.9353 (Δ−0.16, biên corpus). RRF dùng HẠNG — bất biến thang đo reranker bẹt đỉnh; dense đồng ý gold 74% miss nay bỏ phiếu đúng. **Public 0.9258 (+0.61 vs 0.9197)** — dev→public thu nhỏ (+2.1→+0.6) vì public ít near-tie hơn dev |
+| **Retrieval-only (reranker type=none)** | dev 0.9147 | **PASS — LoRA cũ kéo xuống −0.2 dev nhưng public +2.28 so với no-reranker**. Dev layer-1 thuần RRF: 0.9147; public 0.9030 (drift −1.17). LoRA champion cũ kéo dev xuống (0.9147→0.9127) nhưng public vẫn cần nó (+2.28). Kết luận: giữ champion, train v5 trên pairs đúng serve |
+
+### 1c. Drift dev↔public (đo 18/09 — lịch sử submissions)
+
+| Submission | Dev | Public | Δ (public − dev) |
+|---|---|---|---|
+| sparse-only | 0.815 | 0.8153 | +0.00 |
+| micro LoRA | 0.8727 | 0.8782 | +0.55 |
+| micro chunk_k=3 | 0.9017 | 0.9157 | +1.40 |
+| micro chunk_k=5 | 0.9067 | 0.9222 | +1.55 |
+| champion LTR-v3 | 0.9127 (dev pre-LTR) | 0.9343 | +2.16 |
+| retrieval-only (no reranker) | 0.9147 | 0.9030 | **−1.17** |
+| RRF fusion (champion + fusion) | 0.9337 | 0.9258 | **−0.79** |
+
+Public ≈ dev + 1 điểm hầu như mọi lần (2 lần gần nhất là −1.17/−0.79 vì public khó hơn ở near-tie). Không phải bug — khi so sánh 2 số phải đọc cùng tập.
 | **BCE-v4 multi-pos (train ST)** | — | pending — kernel train chạy 19/09 (0 pos_weight=30359 bug → đã fix; đợi eval-bce-v4) |
 
 ## 7. Offline insight hunt — 17/09 (0 GPU, dump dev 500)
