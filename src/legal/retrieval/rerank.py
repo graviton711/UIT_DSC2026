@@ -1,7 +1,18 @@
 from __future__ import annotations
 
-# Tắt tqdm progress bar khi load model weights (spam log kernel 100+ dòng).
+# Tắt "Loading weights: X%..." khi Transformers materialize model (spam log
+# kernel 100+ dòng mỗi lần load). TRANSFORMERS_TQDM_DISABLE chỉ tắt tqdm
+# thường; còn thanh này do tqdm trong `modeling_utils` — chặn bằng
+# `transformers.utils.logging.disable_progress_bar()` ngay lúc import.
 import os as _os
+
+_os.environ.setdefault("TRANSFORMERS_TQDM_DISABLE", "1")
+try:
+    from transformers.utils import logging as _hf_logging
+
+    _hf_logging.disable_progress_bar()
+except Exception:  # noqa: BLE001 — transformers chưa import được: env var lo phần còn lại
+    pass
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any

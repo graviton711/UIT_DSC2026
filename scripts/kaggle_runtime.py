@@ -27,8 +27,16 @@ import time
 import zipfile
 from pathlib import Path
 
-# Tắt tqdm progress bar khi load model weights (spam log kernel 100+ dòng).
+# Tắt "Loading weights: X%..." khi Transformers materialize model (spam log
+# kernel 100+ dòng mỗi lần load). ENV var chỉ tắt tqdm thường; còn thanh
+# materialize do tqdm trong `modeling_utils` — chặn bằng disable_progress_bar.
 os.environ.setdefault("TRANSFORMERS_TQDM_DISABLE", "1")
+try:
+    from transformers.utils import logging as _hf_logging
+
+    _hf_logging.disable_progress_bar()
+except Exception:  # noqa: BLE001 — trên kernel chưa cài transformers ở import: env var lo phần còn lại
+    pass
 
 # ==== GENERATED CONFIG — kaggle_cli.py replace các placeholder (json.dumps) ====
 B64_ZIP = __B64_ZIP__  # type: ignore  # noqa: F821
