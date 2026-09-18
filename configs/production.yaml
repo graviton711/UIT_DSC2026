@@ -55,6 +55,10 @@ reranker:
   # RRF dùng hạng nên bất biến thang đo; near_tie bị bỏ qua khi fusion=rrf.
   fusion: rrf
   rrf_k: 60
+  # near_tie: chỉ áp dụng khi `fusion=weighted` (linear blend champion).
+  # Khi `fusion=rrf` (default từ 19/09): RRF gộp near-tie bằng HẠNG → eps của
+  # near_tie vô nghĩa trên thang RRF (ranking.py warn và bỏ qua).
+  # Giữ cấu hình để rollback fusion=weighted + near_tie=dense (dev 0.9203).
   near_tie:
     rule: none        # none|dense — chỉ áp dụng khi fusion=weighted
     eps: 0.05

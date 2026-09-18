@@ -63,9 +63,9 @@ Dev 500 câu tách khỏi train (seed 2026). Tương quan dev→public giữ t�
 | **full-v3-sạch + LTR-v3 dump mới** | **2026-09-02** | **0.9343** | **0.2010** |
 | full-v3 fresh + LTR tune-best (booster v24) | 2026-09-14 | 0.9307 | — |
 | BCE-v3 rerank-only (LTR đã gỡ 16/09, champion hiện tại) | 2026-09-18 | 0.9197 | — |
-| **RRF fusion (reranker×dense) rerank-only** | **2026-09-18** | **dev 0.9337** | — |
+| **RRF fusion (reranker×dense) rerank-only** | **2026-09-18** | **0.9258** | **0.1994** |
 
-> 0.9337 là dev (chưa submit public). Champion public hiện tại: 0.9197.
+> Dev 0.9337 → public 0.9258 (−0.79). Gain public +0.61 vs champion 0.9197. Precision 0.1994 (ngang LTR-v3).
 
 ## 4. Audit miss + label noise
 
@@ -98,7 +98,7 @@ Dev 500 câu tách khỏi train (seed 2026). Tương quan dev→public giữ t�
 | Stage-aware hybrid mining micro (14/09) | 0.9033 vs sparse-k3 0.9017 (+0.16) | FAIL gate +0.5 (cần ≥0.9062) nhưng direction dương — chưa kết luận, thiếu ô full+hybrid-train |
 | LTR tune 60 trials (14/09) | OOF-honest best 0.9387 (median 0.9257) → public 0.9307 | FAIL public (−0.36 vs 0.9343): best-of-60 lạc quan ~0.8, realized về vùng incumbent. Kill tune trên nền dev hiện tại |
 | **Near-tie resolve (cluster < ε theo dense)** | dev 0.9127 → **0.9203** | **PASS — +0.76**. Lever 0-GPU đầu tiên nhích tầng chấm từ khi gỡ LTR. Kernel eval 18/09: blend=0.00 (chỉ rerank) 0.9077 → 0.9183; sweep blend tối ưu 0.15–0.50 0.9203 |
-| **RRF fusion rerank × dense (thay linear blend)** | dev 0.9127 → **0.9337** | **PASS — +2.10**. Kernel eval 18/09 (`fusion=rrf, k=60`, candidate window có sẵn). Khớp offline sweep 0.9353 (Δ−0.16, biên corpus). RRF dùng HẠNG — bất biến thang đo reranker bẹt đỉnh; dense đồng ý gold 74% miss nay bỏ phiếu đúng |
+| **RRF fusion rerank × dense (thay linear blend)** | dev 0.9127 → **0.9337** | **PASS — +2.10**. Kernel eval 18/09 (`fusion=rrf, k=60`, candidate window có sẵn). Khớp offline sweep 0.9353 (Δ−0.16, biên corpus). RRF dùng HẠNG — bất biến thang đo reranker bẹt đỉnh; dense đồng ý gold 74% miss nay bỏ phiếu đúng. **Public 0.9258 (+0.61 vs 0.9197)** — dev→public thu nhỏ (+2.1→+0.6) vì public ít near-tie hơn dev |
 | **BCE-v4 multi-pos (train ST)** | — | pending — kernel train chạy 19/09 (0 pos_weight=30359 bug → đã fix; đợi eval-bce-v4) |
 
 ## 7. Offline insight hunt — 17/09 (0 GPU, dump dev 500)
@@ -213,7 +213,7 @@ Chốt `chunk_n = 100`: retained 96.4%, 11 positive chunks/câu cân bằng vớ
 
 ## 9. Roadmap (2026-09-19 — cập nhật sau offline insight hunt)
 
-Tái lập reproduce: stack hiện tại deterministic từ data hiện tại (mine lại SHA khớp). Champion 0.9343 thành lịch sử (corpus drift 17–26/08, pairs champion không tái tạo được — xem timeline 14/09). Baseline reproduce được: **public 0.9197**. Cách top-1 (0.96) +4.03.
+Tái lập reproduce: stack hiện tại deterministic từ data hiện tại (mine lại SHA khớp). Champion 0.9343 thành lịch sử (corpus drift 17–26/08, pairs champion không tái tạo được — xem timeline 14/09). Baseline reproduce được: **public 0.9258** (RRF fusion, 18/09). Cách top-1 (0.96) +3.42.
 
 **Lever thực còn lại (thứ tự ưu tiên — cập nhật sau offline insight hunt 17/09):**
 

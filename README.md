@@ -5,7 +5,7 @@ Pipeline dùng chung ~8.500 văn bản pháp luật:
 - **Task 1 — LegalIR:** truy xuất tối đa 5 `document_id`/câu hỏi; chấm **Recall** (chính) + Precision (phụ).
 - **Task 2 — LegalQA:** sinh câu trả lời tiếng Việt; chấm METEOR + ROUGE-L.
 
-Submission tốt nhất: **Task 1 public Recall 0.9343** (02/09, chain champion — KHÔNG còn reproduce được từ data hiện tại: corpus drift 17–26/08, xem timeline 14/09). Baseline reproduce được hiện tại: **public ≈0.930** (chain bên dưới).
+Submission tốt nhất: **Task 1 public Recall 0.9258** (18/09, RRF fusion rerank×dense rerank-only — champion hiện tại). Baseline reproduce được hiện tại: **public ≈0.919** (chain bên dưới). Champion lịch sử 0.9343 (02/09, chain champion — KHÔNG còn reproduce được từ data hiện tại: corpus drift 17–26/08, xem timeline 14/09).
 
 ## 1. Chuẩn bị dữ liệu
 
