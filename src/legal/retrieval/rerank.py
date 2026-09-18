@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+# Tắt tqdm progress bar khi load model weights (spam log kernel 100+ dòng).
+import os as _os
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
@@ -15,6 +17,8 @@ from legal.utils.text import (
     normalize_text,
     tokenize,
 )
+
+_os.environ.setdefault("TRANSFORMERS_TQDM_DISABLE", "1")
 
 FEATURE_NAMES = [
     "retrieval_score",
