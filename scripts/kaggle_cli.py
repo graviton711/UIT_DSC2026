@@ -334,6 +334,22 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-candidates", "out-reranker-v5"],
         None,
     ),
+    "eval-no-rerank": (
+        # Diagnostic 19/09: retrieval-only (reranker type=none) trên candidate
+        # window có sẵn — câu hỏi: LoRA champion cũ có đang KÉO recall xuống
+        # so với không dùng reranker không? Nếu retrieval-only ≈ RRF → adapter
+        # cũ hết giá trị → train v5 là điểm quyết định.
+        "ir",
+        (
+            "eval-rerank --config configs/production.yaml --parallel 2 "
+            "--out artifacts/eval_report_no_rerank.json "
+            "--override reranker.type=none"
+        ),
+        4,
+        True,
+        ["data", "out-candidates"],
+        None,
+    ),
     "eval-vn": (
         # Chấm reranker Việt Nam có sẵn (AITeamVN/Vietnamese_Reranker, seq-cls
         # chuẩn tương thích loader) trên candidate window — zero-shot, không
@@ -424,6 +440,7 @@ STEP_GROUPS: dict[str, str] = {
     "predict-lambda": "chain-lambda",
     "train-bce-v4": "chain-st",
     "eval-bce-v4": "chain-st",
+    "eval-no-rerank": "diagnostic",
     # Mine v5 (inference-window): mine → train → eval, tự túc pairs.
     "mine-pairs-v5": "chain-v5",
     "train-reranker-v5": "chain-v5",
