@@ -15,7 +15,39 @@ from legal.training.pairs import (
     _hybrid_candidate_doc_ids,
     _hybrid_candidate_doc_order,
     _inference_chunk_scores,
+    _inference_window_candidates,
 )
+
+
+def test_inference_window_candidates_per_doc_topk_in_doc_order():
+    # 2 doc × 3 chunk. doc-1 xếp trước doc-0 theo RRF; k=2 → top-2 chunk/doc.
+    chunk_doc_idx = np.array([0, 0, 0, 1, 1, 1], dtype=np.intp)
+    scores = np.array([0.1, 0.9, 0.5, 0.2, 0.8, 0.4], dtype=np.float32)
+    picks = _inference_window_candidates(
+        scores, chunk_doc_idx, ["doc-1", "doc-0"], {"doc-0": 0, "doc-1": 1}, 2
+    )
+    # doc-1: index 4 (0.8), 5 (0.4) | doc-0: index 1 (0.9), 2 (0.5)
+    assert picks == [4, 5, 1, 2]
+
+
+def test_inference_window_candidates_all_zero_takes_first_k():
+    # Doc lexically invisible (score 0 hết) → 5 chunk đầu — đúng hành vi serve
+    # cũ (đây là degeneracy mà chunk_selection=dense loại bỏ).
+    chunk_doc_idx = np.zeros(8, dtype=np.intp)
+    scores = np.zeros(8, dtype=np.float32)
+    picks = _inference_window_candidates(
+        scores, chunk_doc_idx, ["doc-0"], {"doc-0": 0}, 5
+    )
+    assert picks == [0, 1, 2, 3, 4]
+
+
+def test_inference_window_candidates_skips_unknown_and_empty_docs():
+    chunk_doc_idx = np.array([1, 1], dtype=np.intp)
+    scores = np.array([0.5, 0.9], dtype=np.float32)
+    picks = _inference_window_candidates(
+        scores, chunk_doc_idx, ["doc-missing", "doc-0", "doc-1"], {"doc-0": 0, "doc-1": 1}, 2
+    )
+    assert picks == [1, 0]  # doc-0 không có chunk → bỏ; doc-1 lấy cả 2 theo điểm
 
 
 def _docs(names):

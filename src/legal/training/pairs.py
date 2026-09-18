@@ -85,6 +85,34 @@ def _hybrid_candidate_doc_ids(
     return set(_hybrid_candidate_doc_order(sparse_combined, dense_doc_scores, documents, top_k))
 
 
+def _inference_window_candidates(
+    select_scores: np.ndarray,
+    chunk_doc_idx: np.ndarray,
+    doc_order: list[str],
+    document_indices: dict[str, int],
+    chunk_k: int,
+) -> list[int]:
+    """Candidate chunk của cửa sổ serve: mỗi doc top-`chunk_k` theo select_scores.
+
+    Mirror `LexicalRetriever.best_chunk_indices` (cùng argpartition + argsort)
+    nhưng chạy theo THỨ TỰ doc RRF → candidate list trùng khít cái reranker
+    gặp lúc inference. Doc không có chunk bị bỏ qua (serve cũng vậy).
+    """
+    picks: list[int] = []
+    for doc_id in doc_order:
+        doc_index = document_indices.get(doc_id)
+        if doc_index is None:
+            continue
+        idxs = np.nonzero(chunk_doc_idx == doc_index)[0]
+        if not len(idxs):
+            continue
+        take = min(max(1, chunk_k), len(idxs))
+        chosen = idxs[np.argpartition(-select_scores[idxs], take - 1)[:take]]
+        chosen = chosen[np.argsort(-select_scores[chosen])]
+        picks.extend(int(index) for index in chosen)
+    return picks
+
+
 def _inference_chunk_scores(
     config: dict[str, Any],
     pipeline: HybridRanker,
@@ -358,20 +386,13 @@ def mine_training_pairs(
                 serve_chunk_k = max(
                     1, int(config.get("reranker", {}).get("chunk_k", 5) or 5)
                 )
-                picks: list[int] = []
-                for doc_id in allowed_order:
-                    doc_index = lexical.document_indices.get(doc_id)
-                    if doc_index is None:
-                        continue
-                    idxs = np.nonzero(chunk_doc_idx == doc_index)[0]
-                    if not len(idxs):
-                        continue
-                    take = min(serve_chunk_k, len(idxs))
-                    chosen = idxs[
-                        np.argpartition(-select_scores[idxs], take - 1)[:take]
-                    ]
-                    chosen = chosen[np.argsort(-select_scores[chosen])]
-                    picks.extend(int(index) for index in chosen)
+                picks = _inference_window_candidates(
+                    select_scores,
+                    chunk_doc_idx,
+                    allowed_order,
+                    lexical.document_indices,
+                    serve_chunk_k,
+                )
                 order = np.asarray(picks, dtype=np.intp)
             else:
                 mask = np.fromiter(
