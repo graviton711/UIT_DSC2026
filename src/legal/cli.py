@@ -809,42 +809,6 @@ def command_qa_train_generator(args) -> None:
         )
 
 
-def command_ir_repair_adapter(args) -> None:
-    """Dựng lại adapter về đúng layout artifacts/models/<name> (1 lần, one-off).
-
-    Dùng khi dataset adapter mount/extract sai chỗ (vụ out-reranker-v5 v1:
-    file nằm sai tầng, eval crash Hub error): quét cây --search-root tìm
-    adapter_config.json (ưu tiên thư mục trùng tên --dst), copytree về --dst.
-    """
-    import shutil
-
-    config = load_config(args.config, args.override) if args.config else {}
-    dst = Path(args.dst)
-    if not dst.is_absolute():
-        base = project_path(config, ".") if config else Path.cwd()
-        dst = base / dst
-    search_root = Path(args.search_root) if args.search_root else (
-        project_path(config, "artifacts") if config else Path.cwd()
-    )
-    logger = _setup_logging(config)
-    hits = sorted(search_root.rglob("adapter_config.json")) if search_root.is_dir() else []
-    same = [p for p in hits if p.parent.name == dst.name]
-    pick = same[0] if same else (hits[0] if len(hits) == 1 else None)
-    if pick is None:
-        found = [str(p) for p in hits] or ["(không có)"]
-        raise SystemExit(
-            f"Không tìm thấy adapter cho {dst} (thấy: {found}) — "
-            "kiểm tra dataset adapter đã mount chưa"
-        )
-    if pick.parent != dst:
-        logger.info("Đặt adapter %s → %s", pick.parent, dst)
-        shutil.copytree(pick.parent, dst, dirs_exist_ok=True)
-    marker = dst / "adapter_config.json"
-    if not marker.is_file():
-        raise SystemExit(f"Repair thất bại — thiếu {marker}")
-    _print({"repaired_to": str(dst), "found_at": str(pick.parent)})
-
-
 def _add_common_args(
     parser: argparse.ArgumentParser,
     *,
@@ -1008,15 +972,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="PercPos threshold: bỏ negatives có reranker_score > perc_pos × max_gold (mặc định 0.95)",
     )
     mine.set_defaults(func=command_ir_mine, task="ir")
-
-    repair = subparsers.add_parser(
-        "repair-adapter-layout", help="(IR) Dựng adapter về đúng layout models/<name> (one-off)"
-    )
-    repair.add_argument("--config", required=False, default=None)
-    _add_override_argument(repair)
-    repair.add_argument("--dst", required=True, help="Đích, vd artifacts/models/reranker-v5")
-    repair.add_argument("--search-root", default=None, help="Gốc quét marker (mặc định artifacts/)")
-    repair.set_defaults(func=command_ir_repair_adapter, task="ir")
 
     transformer = subparsers.add_parser("train-transformer", help="(IR) Fine-tune LoRA reranker")
     # --config optional: chain production truyền (params trong ir_train.yaml);

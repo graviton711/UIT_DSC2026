@@ -75,6 +75,31 @@ def _hybrid_candidate_doc_ids(
     return set(_hybrid_candidate_doc_order(sparse_combined, dense_doc_scores, documents, top_k))
 
 
+def _load_shared_qembs(artifacts_dir, questions, model_name):
+    """Ma trận query embeddings do retrieve lưu (`qembs_train.npz`).
+
+    Khớp `question_id` đúng thứ tự + model — lệch là None (fallback encode
+    như cũ). All-or-nothing: không trộn nửa shared nửa encode (khó truy nguồn).
+    """
+    path = Path(artifacts_dir) / "qembs_train.npz"
+    if not path.is_file():
+        return None
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            ids = [str(x) for x in data["ids"]]
+            emb = np.asarray(data["embeddings"], dtype=np.float32)
+            model = str(data["model"])
+    except (OSError, KeyError, ValueError):
+        return None
+    if model != model_name:
+        return None
+    if ids != [q.question_id for q in questions]:
+        return None
+    if emb.ndim != 2 or emb.shape[0] != len(questions):
+        return None
+    return emb
+
+
 def _doc_chunk_slices(chunk_doc_idx: np.ndarray) -> dict[int, np.ndarray]:
     """chunk indices theo từng doc — sort 1 lần thay vì nonzero-scan mỗi câu.
 
@@ -253,39 +278,51 @@ def mine_training_pairs(
         dense_cache_dir.mkdir(parents=True, exist_ok=True)
         model_name = str(dense_cfg.get("model", "AITeamVN/Vietnamese_Embedding_v2"))
         qtexts = [q.text for q in questions]
-        qkey = hashlib.sha256(
-            (model_name + "\n" + "\n".join(qtexts)).encode("utf-8")
-        ).hexdigest()[:12]
-        qcache = dense_cache_dir / f"qembs_{qkey}.npz"
-        if qcache.exists():
-            hybrid_qembs = np.asarray(
-                np.load(qcache)["embeddings"], dtype=np.float32
-            )
+        shared = _load_shared_qembs(
+            project_path(config, "artifacts"), questions, model_name
+        )
+        if shared is not None:
+            hybrid_qembs = shared
             LOGGER.info(
-                "Query embeddings cache hit: %s (%d queries)",
-                qcache.name, len(hybrid_qembs),
+                "Query embeddings shared hit: qembs_train.npz (%d queries) — "
+                "khỏi encode lại",
+                len(hybrid_qembs),
             )
+            qcache = None
         else:
-            query_encoder = SentenceTransformer(model_name, trust_remote_code=True)
-            encode_kwargs: dict[str, Any] = {
-                # Batch lớn cho CPU vectorize (queries ngắn, ~67MB/batch) —
-                # masked pooling nên batch-size không đổi giá trị embeddings.
-                "batch_size": 256,
-                "normalize_embeddings": True,
-                "show_progress_bar": False,
-                "convert_to_numpy": True,
-            }
-            query_instruction = dense_cfg.get("query_instruction", "")
-            if query_instruction:
-                encode_kwargs["prompt"] = query_instruction + "\nQuery: "
-            hybrid_qembs = np.asarray(
-                query_encoder.encode(qtexts, **encode_kwargs), dtype=np.float32
-            )
-            np.savez(qcache, embeddings=hybrid_qembs)
-            LOGGER.info(
-                "Query embeddings cache miss — encoded %d queries → %s",
-                len(hybrid_qembs), qcache.name,
-            )
+            qkey = hashlib.sha256(
+                (model_name + "\n" + "\n".join(qtexts)).encode("utf-8")
+            ).hexdigest()[:12]
+            qcache = dense_cache_dir / f"qembs_{qkey}.npz"
+            if qcache.exists():
+                hybrid_qembs = np.asarray(
+                    np.load(qcache)["embeddings"], dtype=np.float32
+                )
+                LOGGER.info(
+                    "Query embeddings cache hit: %s (%d queries)",
+                    qcache.name, len(hybrid_qembs),
+                )
+            else:
+                query_encoder = SentenceTransformer(model_name, trust_remote_code=True)
+                encode_kwargs: dict[str, Any] = {
+                    # Batch lớn cho CPU vectorize (queries ngắn, ~67MB/batch) —
+                    # masked pooling nên batch-size không đổi giá trị embeddings.
+                    "batch_size": 256,
+                    "normalize_embeddings": True,
+                    "show_progress_bar": False,
+                    "convert_to_numpy": True,
+                }
+                query_instruction = dense_cfg.get("query_instruction", "")
+                if query_instruction:
+                    encode_kwargs["prompt"] = query_instruction + "\nQuery: "
+                hybrid_qembs = np.asarray(
+                    query_encoder.encode(qtexts, **encode_kwargs), dtype=np.float32
+                )
+                np.savez(qcache, embeddings=hybrid_qembs)
+                LOGGER.info(
+                    "Query embeddings cache miss — encoded %d queries → %s",
+                    len(hybrid_qembs), qcache.name,
+                )
         # MRL truncate như DenseRetriever.score_all.
         embed_dim = int(dense_cfg.get("embed_dim", 0))
         if embed_dim and embed_dim < hybrid_qembs.shape[1]:

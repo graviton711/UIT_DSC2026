@@ -18,6 +18,7 @@ from legal.training.pairs import (
     _hybrid_doc_hardness,
     _inference_chunk_scores,
     _inference_window_candidates,
+    _load_shared_qembs,
 )
 
 
@@ -29,6 +30,39 @@ def test_hybrid_doc_hardness_theo_hang_rrf():
     assert hardness == {"doc-a": 1.0, "doc-b": 0.5, "doc-c": 1.0 / 3}
     assert all(v > 0 for v in hardness.values())
     assert _hybrid_doc_hardness([]) == {}
+
+
+def _fake_questions(ids):
+    from types import SimpleNamespace
+
+    return [SimpleNamespace(question_id=i, text=f"câu {i}") for i in ids]
+
+
+def _write_qembs(path, ids, model="m"):
+    import numpy as np
+
+    mat = np.arange(len(ids) * 4, dtype=np.float32).reshape(len(ids), 4)
+    with open(path, "wb") as handle:
+        np.savez_compressed(
+            handle, ids=np.asarray(ids), embeddings=mat, model=np.asarray(model)
+        )
+    return mat
+
+
+def test_load_shared_qembs_hit(tmp_path):
+    qs = _fake_questions(["a", "b"])
+    mat = _write_qembs(tmp_path / "qembs_train.npz", ["a", "b"])
+    got = _load_shared_qembs(tmp_path, qs, "m")
+    assert got is not None and (got == mat).all()
+
+
+def test_load_shared_qembs_fallback(tmp_path):
+    qs = _fake_questions(["a", "b"])
+    assert _load_shared_qembs(tmp_path, qs, "m") is None  # thiếu file
+    _write_qembs(tmp_path / "qembs_train.npz", ["a", "b"], model="khac")
+    assert _load_shared_qembs(tmp_path, qs, "m") is None  # lệch model
+    _write_qembs(tmp_path / "qembs_train.npz", ["a", "c"])
+    assert _load_shared_qembs(tmp_path, qs, "m") is None  # lệch ids/thứ tự
 
 
 def test_doc_slices_khop_nonzero_scan():    # Precompute 1 lần thay 40 scan/câu — picks phải bit-identical.

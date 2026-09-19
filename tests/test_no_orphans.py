@@ -213,7 +213,7 @@ def test_chain_mounts_match_producers() -> None:
     """Khóa chain mounts: train ăn pairs do mine push, predict không lẫn adapter."""
     module = _load_cli()
     assert module.STEPS["train-reranker-v5"][4] == ["data", "out-pairs-v5"]
-    assert module.STEPS["mine-pairs-v5"][4] == ["data", "out-index"]
+    assert module.STEPS["mine-pairs-v5"][4] == ["data", "out-index", "out-qembs"]
     assert module.STEPS["predict-private"][4] == ["data", "out-index", "out-lexical", "out-reranker-v5"]
     assert module.STEPS["train-reranker-v6"][4] == ["data", "out-pairs-v6"]
     assert module.STEPS["predict-v6"][4] == ["data", "out-index", "out-lexical", "out-reranker-v6"]
@@ -235,10 +235,10 @@ def test_chain_mounts_match_producers() -> None:
     for name in chains["chain"] + chains["chain-v6"]:
         mounts = module.STEPS[name][4] or []
         push = module.STEPS[name][5]
+        pushes = [push] if isinstance(push, str) else list(push or [])
         for mount in mounts:
             if mount != "data":
-                assert mount in pushed or mount == push, (
+                assert mount in pushed or mount in pushes, (
                     f"step {name} mount {mount} chưa step nào push trước đó"
                 )
-        if isinstance(push, str):
-            pushed.add(push)
+        pushed.update(pushes)

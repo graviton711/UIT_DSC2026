@@ -81,12 +81,13 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         # Retrieve hybrid RRF top-40 docs × top-5 chunks (mirrors inference: rrf_fuse + MaxP chunk_k).
         # Window = đúng cửa sổ serve (40 docs × 5 chunk/doc → 200/câu) để zero-shot phơi điểm yếu reranker.
         # --parallel 2: shard câu hỏi 2 GPUs + batch dense-encode cross-question (deterministic-identical output).
+        # Push kèm out-qembs (ma trận query embeddings — mine tái dùng, khỏi encode lại).
         "ir",
         "retrieve-candidates --config configs/production.yaml --parallel 2",
         4,
         True,
         ["data", "out-index", "out-lexical"],
-        "out-candidates",
+        ["out-candidates", "out-qembs"],
     ),
     "mine-pairs-v3": (
         # Mine training pairs retrieval-based từ candidates — CPU.
@@ -217,7 +218,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ),
         4,
         False,
-        ["data", "out-index"],
+        ["data", "out-index", "out-qembs"],
         "out-pairs-v5",
     ),
     "train-reranker-v5": (
@@ -263,7 +264,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ),
         4,
         False,
-        ["data", "out-index"],
+        ["data", "out-index", "out-qembs"],
         "out-pairs-v6",
     ),
     "train-reranker-v6": (
@@ -444,6 +445,12 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
             ROOT / "artifacts" / "candidates_top40.meta.json",
         ],
     ),
+    "out-qembs": (
+        # Ma trận query embeddings train (28MB) — mine tái dùng, khỏi encode
+        # lại ~1000s CPU. Chung question set + model với retrieve (khớp ids).
+        "legalir-out-qembs",
+        [ROOT / "artifacts" / "qembs_train.npz"],
+    ),
     "out-scores": (
         "legalir-out-scores",
         [ROOT / "artifacts" / "reranker_scores.jsonl"],
@@ -465,6 +472,7 @@ DATASET_TITLES: dict[str, str] = {
     "out-qa-generator": "LegalIR QA generator (LoRA Qwen3-1.7B)",
     "out-lexical": "LegalIR lexical cache",
     "out-candidates": "LegalIR candidates top-40",
+    "out-qembs": "LegalIR query embeddings (train)",
     "out-scores": "LegalIR reranker zero-shot scores",
 }
 

@@ -128,6 +128,8 @@ Mỗi step produce intermediate artifact riêng, fault domain tách rõ:
 | `legalir-out-lexical` | lexical TF-IDF joblib production (local + kernel push cùng nội dung) | kernel `index-lexical` |
 | `legalir-out-index` | dense cache (FAISS npz) | kernel `index-dense` |
 | `legalir-out-candidates` | `candidates_top40.jsonl` (per câu: `docs` doc-level scores + `candidates` 40 doc × 5 chunk/doc → 200/câu, MaxP window) | kernel `retrieve-candidates` |
+| `legalir-out-qembs` | `qembs_train.npz` (ma trận query embeddings + ids + model, 28MB) — mine mount tái dùng, khỏi encode lại ~1000s CPU | kernel `retrieve-candidates` (push kèm) |
+| `legalir-out-qembs` | `qembs_train.npz` (ma trận query embeddings train + ids + model, 28MB) — mine tái dùng, khỏi encode lại ~1000s CPU | kernel `retrieve-candidates` (push kèm) |
 | `legalir-out-scores` | `reranker_scores.jsonl` (diagnostic 200/câu, DataParallel) — không chặn chain | `run score-zeroshot` riêng |
 | `legalir-out-pairs-v3` | `training_pairs_v3.jsonl` (1 pos +5 hard) | kernel `mine-pairs-v3` |
 | `legalir-out-pairs-v5` | `training_pairs_v5.jsonl` (inference-window, caps 1+5) | kernel `mine-pairs-v5` |

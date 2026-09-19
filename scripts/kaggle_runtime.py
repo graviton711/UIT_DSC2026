@@ -265,6 +265,13 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-scores → artifacts/reranker_scores.jsonl")
         else:
             LOGGER.warning("Không mount được legalir-out-scores — thiếu zero-shot scores")
+    if "out-qembs" in MOUNTS:
+        source = find_input("legalir-out-qembs")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-qembs → artifacts/qembs_train.npz (mine tái dùng)")
+        else:
+            LOGGER.warning("Không mount được legalir-out-qembs — mine encode lại từ đầu")
     if "out-reranker" in MOUNTS:
         source = find_input("legalir-out-reranker")
         if source is not None:
@@ -419,6 +426,7 @@ _MOUNT_SKIP: dict[str, tuple[str, ...]] = {
     # (dead mount) mới là rác.
     # out-reranker (champion cũ): gỡ 19/09 cùng adopt v5 — không step nào mount
     # (rollback thì mount tay).
+    "out-qembs": ("qembs_train.npz",),
     "out-qa-generator": ("models/qa-lora",),
 }
 
@@ -561,6 +569,7 @@ def push_dataset(name: str) -> None:
         "out-reranker-v6": "legalir-out-reranker-v6",
         "out-qa-generator": "legalir-out-qa-generator",
         "out-candidates": "legalir-out-candidates",
+        "out-qembs": "legalir-out-qembs",
         "out-scores": "legalir-out-scores",
     }[name]
     owner = _resolve_username()
@@ -630,6 +639,10 @@ def push_dataset(name: str) -> None:
         sources = [OUTPUT_DIR / "artifacts" / "reranker_scores.jsonl"]
         sources = [s for s in sources if s.is_file()]
         title = "LegalIR reranker zero-shot scores"
+    elif name == "out-qembs":
+        sources = [OUTPUT_DIR / "artifacts" / "qembs_train.npz"]
+        sources = [s for s in sources if s.is_file()]
+        title = "LegalIR query embeddings (train)"
     else:
         return
 

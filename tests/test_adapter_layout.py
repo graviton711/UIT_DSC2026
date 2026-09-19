@@ -1,11 +1,12 @@
-"""Layout chuẩn models/<adapter>/... + lệnh repair (bug eval-v5 19/09).
+"""Layout chuẩn models/<adapter>/... (bug eval-v5 19/09).
 
 Dataset out-reranker-v5 v1 stage dạng <adapter>/... (1 tầng) thay vì chuẩn cũ
 models/<adapter>/... (2 tầng) — extract ra sai chỗ mà không báo lỗi, eval crash
 200 dòng HFValidationError ở from_pretrained. Khóa lại:
 - push stage đúng chuẩn (ADAPTER_DATASETS + _stage_into),
-- lệnh repair-adapter-layout dựng lại dataset sai tầng,
 - build_reranker fail loud khi model_path local thiếu.
+(Lệnh repair-adapter-layout one-off đã xóa cùng parser sau khi v2 chuẩn —
+việc xong thì dọn, không giữ dead code.)
 """
 
 from __future__ import annotations
@@ -13,11 +14,9 @@ from __future__ import annotations
 import sys
 import types
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
-from legal.cli import build_parser, command_ir_repair_adapter
 from legal.retrieval.rerank import build_reranker
 
 RUNTIME = Path(__file__).resolve().parents[1] / "scripts" / "kaggle_runtime.py"
@@ -95,41 +94,6 @@ def test_stage_into_giu_layout_chuan_2_tang(tmp_path):
     assert not (staging / "reranker-v5").exists()
 
 
-def test_repair_dung_lai_layout_sai_tang(tmp_path, monkeypatch):
-    """Dataset v1 bung thành wrong/reranker-v5/... → repair đặt về dst."""
-    monkeypatch.chdir(tmp_path)
-    _fake_adapter(tmp_path / "search" / "wrong")
-    dst = tmp_path / "artifacts" / "models" / "reranker-v5"
-    args = SimpleNamespace(
-        config=None, override=[],
-        dst=str(dst), search_root=str(tmp_path / "search"),
-    )
-    command_ir_repair_adapter(args)
-    assert (dst / "adapter_config.json").is_file()
-
-
-def test_repair_dung_san_thi_noop(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    dst = _fake_adapter(tmp_path / "artifacts" / "models")
-    args = SimpleNamespace(
-        config=None, override=[],
-        dst=str(dst), search_root=str(tmp_path / "artifacts"),
-    )
-    command_ir_repair_adapter(args)
-    assert (dst / "adapter_config.json").is_file()
-
-
-def test_repair_thieu_marker_thi_exit(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / "search").mkdir()
-    args = SimpleNamespace(
-        config=None, override=[],
-        dst=str(tmp_path / "dst"), search_root=str(tmp_path / "search"),
-    )
-    with pytest.raises(SystemExit):
-        command_ir_repair_adapter(args)
-
-
 def test_build_reranker_thieu_local_fail_loud(tmp_path):
     """Đường local artifacts/... thiếu phải raise rõ — không rơi vào Hub."""
     with pytest.raises(FileNotFoundError, match="không tồn tại"):
@@ -137,11 +101,3 @@ def test_build_reranker_thieu_local_fail_loud(tmp_path):
             {"type": "transformer", "model_path": "artifacts/models/khong-co"},
             project_root=tmp_path,
         )
-
-
-def test_parser_repair_adapter_wiring():
-    args = build_parser().parse_args(
-        ["--task", "ir", "repair-adapter-layout", "--dst", "artifacts/models/reranker-v5"]
-    )
-    assert args.func is command_ir_repair_adapter
-    assert args.dst == "artifacts/models/reranker-v5"
