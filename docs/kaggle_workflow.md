@@ -24,7 +24,7 @@ python scripts/kaggle_cli.py run index-dense
 python scripts/kaggle_cli.py run retrieve-candidates
 python scripts/kaggle_cli.py run mine-pairs-v3
 python scripts/kaggle_cli.py run train-reranker
-python scripts/kaggle_cli.py run predict
+python scripts/kaggle_cli.py run predict-private   # vòng private (19/09) — test_questions = private-official.json, zip riêng
 
 # Diagnostic tùy chọn (không chặn chain):
 python scripts/kaggle_cli.py run eval              # chấm reranker trên candidates có sẵn + quét blend
@@ -33,7 +33,7 @@ python scripts/kaggle_cli.py run score-zeroshot    # đo confusion/re-rerank tr�
 
 # Cách 2: chain tự động (fire-and-forget)
 python scripts/kaggle_cli.py run-chain
-python scripts/kaggle_cli.py run-chain --from retrieve-candidates --to predict
+python scripts/kaggle_cli.py run-chain --from retrieve-candidates --to predict-private
 ```
 
 ## Track Lambda (thí nghiệm — chưa vào chain chính)
@@ -89,9 +89,11 @@ Mỗi lần `run <step>`:
 | `mine-pairs-v5` | CPU | data, out-index | *(inference-window)* Mirror đúng cửa sổ serve: top-40 doc RRF → mỗi doc top-`chunk_k` chunk theo chunk_selection inference → push `out-pairs-v5` (15 neg/câu, multi-pos). Fix 2 mismatch train/inference 17/09 |
 | `train-reranker-v5` | T4×2 | data, out-pairs-v5 | *(gate)* Train BCE trên pairs v5 → push `out-reranker-v5` (output riêng). Gate ≥ 0.9247 (+0.5 vs 0.9203) |
 | `eval-v5` | T4×2 | data, out-candidates, out-reranker-v5 | *(diagnostic)* Gate v5 → `eval_report_v5.json` (không push) |
+| `predict-v5` | T4×2 | data, out-index, out-lexical, out-reranker-v5 | Submission v5 (chạy sau khi eval pass gate) → `submissions/ir/submission_v5.zip` (không đè bản private champion) |
 | `eval-lambda` | T4×2 | data, out-candidates, out-reranker-lambda | *(diagnostic)* Gate Lambda như `eval` nhưng trỏ adapter Lambda → `artifacts/eval_report_lambda.json` (không push). Adopt ⇔ recall ≥ 0.9177 |
 | `dump` | T4×2 | data, out-index, out-reranker, out-lexical | *(diagnostic)* Gate end-to-end + dump 6 scores×40/câu → `rankings_dev_full.json` (về qua pull-output, không push) |
-| `predict` | T4×2 | data, out-index, out-lexical, out-reranker | Submission rerank-only (LTR gỡ 16/09) |
+| `predict` | T4×2 | data, out-index, out-lexical, out-reranker | *(diagnostic từ 19/09 — chạy tay cho public)* Submission rerank-only (LTR gỡ 16/09) |
+| `predict-private` | T4×2 | data, out-index, out-lexical, out-reranker | *(chain chính từ 19/09)* Submission vòng private → `submissions/ir/submission_private.zip` (không đè bản public) |
 | `predict-lambda` | T4×2 | data, out-index, out-lexical, out-reranker-lambda | Submission Lambda → `submissions/ir/submission_lambda.zip` (không đè champion) |
 | `eval-vn` | T4×2 | data, out-candidates | *(diagnostic)* Chấm zero-shot `AITeamVN/Vietnamese_Reranker` (seq-cls chuẩn, tải từ Hub) → `artifacts/eval_report_vn.json` |
 | `predict-vn` | T4×2 | data, out-index, out-lexical | Submission VN → `submissions/ir/submission_vn.zip` (chỉ khi eval-vn hứa hẹn) |

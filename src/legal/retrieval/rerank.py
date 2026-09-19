@@ -186,7 +186,17 @@ def build_reranker(
         return None
     if reranker_type == "transformer":
         local_model = _resolve_path(config["model_path"], project_root)
-        model_path = local_model if local_model.exists() else config["model_path"]
+        if local_model.exists():
+            model_path = local_model
+        else:
+            raw = str(config["model_path"])
+            if raw.startswith(("artifacts/", "artifacts\\", "models/", "./", "../")) or Path(raw).is_absolute():
+                raise FileNotFoundError(
+                    f"reranker.model_path không tồn tại: {local_model} — "
+                    "dataset adapter mount/extract sai layout? (vụ eval-v5 19/09: "
+                    "zip bung sai tầng nhưng không báo lỗi)"
+                )
+            model_path = config["model_path"]  # Hub id — để transformers tự tải
         return TransformerReranker(
             model_path,
             batch_size=int(config.get("batch_size", 4)),

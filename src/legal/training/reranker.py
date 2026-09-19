@@ -388,5 +388,3 @@ def train_transformer_reranker(
         logger.info("Đã save adapter vào %s", output_path)
     else:
         logger.info("Rank phụ — bỏ qua save adapter (rank 0 đã ghi)")
-
-        return False

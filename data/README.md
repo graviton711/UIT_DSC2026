@@ -5,7 +5,7 @@ Kho văn bản pháp luật đặt riêng cho từng task:
 ```text
 legalir/train.json
 legalir/public_test/public-official.json
-legalir/private-official.json
+legalir/private_test/private-official.json
 legalir/selected_contexts/
 legalqa/train.json
 legalqa/public_test/public-official.json

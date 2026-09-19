@@ -17,7 +17,8 @@ cmd: run <step> [--push-only] | run-chain [--chain NAME] [--from X --to Y] | pus
 Step chia nhóm theo `STEP_GROUPS` (chain chạy qua `run-chain`; qa/diagnostic
 chạy tay `run <step>`). Chain chính thức (data → submission, T4×2):
 index-lexical → index-dense → retrieve-candidates → mine-pairs-v3 → train-reranker →
-predict. (rerank-only; dump/eval diagnostic chạy tay khi cần số/gate)
+predict-private. (vòng private 19/09; predict public về diagnostic;
+rerank-only; dump/eval diagnostic chạy tay khi cần số/gate)
 Chain Lambda riêng (thí nghiệm): train-reranker-lambda → eval-lambda → predict-lambda.
 Chi tiết: docs/kaggle_workflow.md.
 """
@@ -170,8 +171,24 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         # Submission rerank-only (LTR gỡ 16/09): adapter reranker-lora 1 epoch,
         # dev pre-LTR 0.9127 đo trên dump tươi.
         # Config production.yaml — dùng chung local.
+        # Vòng private (19/09): step này về diagnostic (chạy tay cho public);
+        # chain chính dùng predict-private.
         "ir",
         "predict --config configs/production.yaml --parallel 2",
+        8,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker"],
+        None,
+    ),
+    "predict-private": (
+        # Submission vòng private (19/09): test_questions trong
+        # production.yaml đã trỏ private_test/private-official.json (2080 câu).
+        # Zip riêng — không đè submission.zip public. Mount y hệt predict.
+        "ir",
+        (
+            "predict --config configs/production.yaml --parallel 2 "
+            "--zip-output submissions/ir/submission_private.zip"
+        ),
         8,
         True,
         ["data", "out-index", "out-lexical", "out-reranker"],
@@ -334,6 +351,22 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-candidates", "out-reranker-v5"],
         None,
     ),
+    "predict-v5": (
+        # Submission v5 (chạy sau khi eval-v5 pass gate): adapter reranker-v5
+        # qua --override (không đụng config champion); zip riêng, không đè
+        # submission_private.zip. Chỉ mount out-reranker-v5 — cấm mount
+        # out-reranker (trộn 2 track là sai âm thầm).
+        "ir",
+        (
+            "predict --config configs/production.yaml --parallel 2 "
+            "--override reranker.model_path=artifacts/models/reranker-v5 "
+            "--zip-output submissions/ir/submission_v5.zip"
+        ),
+        8,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-v5"],
+        None,
+    ),
     "eval-no-rerank": (
         # Diagnostic 19/09: retrieval-only (reranker type=none) trên candidate
         # window có sẵn — câu hỏi: LoRA champion cũ có đang KÉO recall xuống
@@ -443,7 +476,7 @@ STEP_GROUPS: dict[str, str] = {
     "retrieve-candidates": "chain",
     "mine-pairs-v3": "chain",
     "train-reranker": "chain",
-    "predict": "chain",
+    "predict-private": "chain",
     # Chain Lambda riêng (thí nghiệm): train → eval gate → predict-lambda.
     # Tách khỏi chain chính để run-chain mặc định không đổi. Chain ListNet cũ
     # nghỉ 17/09 (chuyển thẳng Lambda mạnh hơn) — loss listnet giữ trong code
@@ -461,11 +494,13 @@ STEP_GROUPS: dict[str, str] = {
     "mine-pairs-v5": "chain-v5",
     "train-reranker-v5": "chain-v5",
     "eval-v5": "chain-v5",
+    "predict-v5": "chain-v5",
     "prepare-sft": "qa",
     "train-generator": "qa",
     "predict-qa": "qa",
     "dump": "diagnostic",
     "eval": "diagnostic",
+    "predict": "diagnostic",
     "eval-vn": "diagnostic",
     "predict-vn": "diagnostic",
     "score-zeroshot": "diagnostic",
@@ -556,9 +591,10 @@ DATASET_TITLES: dict[str, str] = {
     "out-reranker": "LegalIR reranker full-v3 (LoRA)",
     "out-reranker-lambda": "LegalIR reranker Lambda (LoRA)",
     "out-reranker-st-bce": "LegalIR reranker BCE-v4 ST (LoRA)",
-    "out-pairs-v5": "LegalIR reranker training pairs v5 (inference-window)",
+    "out-pairs-v5": "LegalIR pairs v5 (inference-window)",
     "out-reranker-v5": "LegalIR reranker v5 (LoRA)",
     "out-qa-generator": "LegalIR QA generator (LoRA Qwen3-1.7B)",
+    "out-lexical": "LegalIR lexical cache",
     "out-candidates": "LegalIR candidates top-40",
     "out-scores": "LegalIR reranker zero-shot scores",
 }
@@ -919,6 +955,15 @@ def _push_step(
     """Check mounts + push kernel cho 1 step (dùng chung cho run và run-chain)."""
     module, args, _, use_gpu, mounts, push_dataset = STEPS[step]
     push_datasets = [push_dataset] if isinstance(push_dataset, str) else list(push_dataset) if push_dataset else None
+    # Fail-fast title 6-50 (bug 19/09: title v5 dài 53 chars — mine xong 1.75h
+    # rồi kernel mới rớt ở push_dataset, chain đứng luôn).
+    for target in push_datasets or []:
+        title = DATASET_TITLES.get(target, f"LegalIR {target}")
+        if not 6 <= len(title) <= 50:
+            die(
+                f"Dataset title của '{target}' dài {len(title)} ký tự "
+                f"(giới hạn 6-50): {title!r} — sửa DATASET_TITLES trước khi đốt GPU"
+            )
     # Không ngoại lệ mount-missing (tách 16/09 gỡ _BOOTSTRAP_STEPS): producer
     # đầu (dump) không mount gì nó push; thiếu mount là thiếu input thật.
     missing = _check_mounts(mounts or [], set())

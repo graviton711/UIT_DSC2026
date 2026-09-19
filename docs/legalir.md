@@ -28,7 +28,7 @@
 | --- | --- |
 | `train.json` | Tập dữ liệu huấn luyện cho các đội phát triển phương pháp. |
 | `public_test/public-official.json` | Tập dữ liệu dùng trong giai đoạn Public Test theo cấu hình chính thức. |
-| `private-official.json` | Tập dữ liệu chính thức của Private Test (chờ BTC phát hành). |
+| `private_test/private-official.json` | Tập dữ liệu chính thức của Private Test (2.080 câu — vòng hiện tại). |
 | `selected_contexts/selected-contexts/*.json` | Kho văn bản được chọn, đã giải nén từ `selected-contexts.zip`; gồm nhiều tệp `context_*.json`. |
 
 ## 3. Ví dụ cấu trúc một văn bản

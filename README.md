@@ -14,6 +14,7 @@ Kéo dữ liệu BTC vào đúng cấu trúc (chi tiết: [data/README.md](data/
 ```text
 data/legalir/train.json                                # 7.000 câu hỏi train (BTC)
 data/legalir/public_test/public-official.json          # 1.000 câu public test (BTC)
+data/legalir/private_test/private-official.json         # 2.080 câu private test (BTC) — predict vòng hiện tại
 data/legalir/selected_contexts/selected-contexts/      # corpus ~8.500 văn bản — giải nén
 data/legalqa/                                          # task 2, cấu trúc tương tự
   (selected_contexts/ là thư mục giải nén từ selected-contexts.zip,

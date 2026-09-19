@@ -235,12 +235,13 @@ Tái lập reproduce: stack hiện tại deterministic từ data hiện tại (m
 
 | # | Lever | Chi phí | Target | Bằng chứng mới 17/09 |
 |---|---|---|---|---|
-| 1 | **RRF fusion rerank × dense** (thay linear blend) | 0 GPU, ~30' code | 27 miss rank_6_20 — **+2.26 offline (0.9353)** | §7e: dense đưa gold vào top-5 38.9% miss, final/rerank 0% |
-| 2 | **Metadata vào input reranker** (prepend số hiệu/năm/loại VB vào passage) | retrain ~2h | 19/27 ca "query không đủ tin hiệu" — metadata là signal duy nhất còn lại | §7g: 70% miss, query không phân biệt được bằng cặp query–chunk |
-| 3 | **v7 iterative mining** (self-mining từ blocker thật) | ~10h | 22 miss rank_6_20 | §7c: mine hiện tại chưa từng sinh near-tie (0 neg > pos) |
-| 4 | **Embedder legal-specific** (CATI-AI-vietnamese-legal-v3) | re-index ~30' + retrain | 9 outside — trần first-stage 0.9723 | — |
-| 5 | **BM25 backbone** | Rẻ | 9 outside — chunk 350-3500 chars | — |
-| 6 | **Multi-pos listwise (LambdaNDCG trên pairs v4)** | ~2h | Multi-gold 2.13 điểm (14/30 câu mất gold phụ) | §7a: multi-gold là ổ bệnh lớn thứ 2 |
+| 1 | **mine v5 + train v5 (inference-window, dense chunks)** | ~2h GPU | 22 miss rank_6_20 — pairs đúng serve (caps 1+5 champion, 1 biến duy nhất) | §7a/§7c: mine cũ 0% neg rank 21–40, dense-only đưa header |
+| 2 | **RRF fusion rerank × dense** (thay linear blend) | 0 GPU, ~30' code | 27 miss rank_6_20 — **+2.26 offline (0.9353)** | §7e: dense đưa gold vào top-5 38.9% miss, final/rerank 0% |
+| 3 | **Metadata vào input reranker** (prepend số hiệu/năm/loại VB vào passage) | retrain ~2h | 19/27 ca "query không đủ tin hiệu" — metadata là signal duy nhất còn lại | §7g: 70% miss, query không phân biệt được bằng cặp query–chunk |
+| 4 | **v7 iterative mining** (self-mining từ blocker thật) | ~10h | 22 miss rank_6_20 | §7c: mine hiện tại chưa từng sinh near-tie (0 neg > pos) |
+| 5 | **Embedder legal-specific** (CATI-AI-vietnamese-legal-v3) | re-index ~30' + retrain | 9 outside — trần first-stage 0.9723 | — |
+| 6 | **BM25 backbone** | Rẻ | 9 outside — chunk 350-3500 chars | — |
+| 7 | **Multi-pos listwise (LambdaNDCG trên pairs v4)** | ~2h | Multi-gold 2.13 điểm (14/30 câu mất gold phụ) | §7a: multi-gold là ổ bệnh lớn thứ 2 |
 
 **Đã loại (kèm bằng chứng):** chunk_selection=dense + LTR-v2, rank-features LTR, hard-negative v4/v5, **full 2 epochs (13/09, overfit)**, **dense-consensus positives (13/09, micro -0.34)**, **AITeamVN/Vietnamese_Reranker zero-shot (13/09, 0.8153 < bge 0.8453)**, **LLM pointwise probe (13/09, rescue MISS 4/24, scorer bão hòa 1.00 → dòng LLM đóng sổ toàn tập)**, **stage-aware hybrid micro-LoRA (14/09, +0.16 dưới gate)**, **LTR tune 60 trials (14/09, OOF best 0.9387 → public 0.9307: selection bias best-of-60 ≈ +0.8, chỉ adopt lại khi best vượt median + margin trên phân phối data mới)**, FP16+FlashAttention-2, dynamic top-k, query expansion, LLM judge zero-shot, swap-reranker zero-shot, candidate_k 40→80, model ≥ 4B, **family/type diversity selection (17/09, −2.00…−15.33)**, **sibling boost multi-gold (17/09, ±0)**, **near-tie reorder theo year/title/lexical/reference (17/09, ±0 hoặc −)**.
 

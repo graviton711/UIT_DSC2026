@@ -508,6 +508,52 @@ def _lexical_cache_sources() -> list[Path]:
     return ordered[:1]
 
 
+# Dataset adapter 1-track-1: stage theo CHUẨN models/<adapter>/... (khớp
+# out-reranker: dataset root chứa models/reranker-lora/...). Mount vào
+# PROJECT_DIR/artifacts khôi phục đúng CLI path artifacts/models/<adapter>.
+# KHÔNG push cả models/ (bundle adapter track khác + rác local đi theo dataset).
+ADAPTER_DATASETS: dict[str, str] = {
+    "out-reranker": "reranker-lora",
+    "out-reranker-lambda": "reranker-lambda",
+    "out-reranker-st-bce": "reranker-st-bce",
+    "out-reranker-v5": "reranker-v5",
+}
+
+
+def _stage_into(
+    staging: Path,
+    sources: list[Path],
+    stage_map: list[tuple[Path, str]],
+) -> None:
+    """Copy nguồn vào staging — stage_map giữ layout chuẩn (models/<adapter>/...)."""
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True)
+    for source in sources:
+        destination = staging / source.name
+        if source.is_dir():
+            shutil.copytree(source, destination, dirs_exist_ok=True)
+        else:
+            shutil.copy2(source, destination)
+    for src, rel in stage_map:
+        destination = staging / rel
+        if destination.exists():
+            shutil.rmtree(destination) if destination.is_dir() else destination.unlink()
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(src, destination, dirs_exist_ok=True)
+
+
+def _adapter_stage(name: str) -> tuple[Path, str] | None:
+    """(nguồn adapter local, đường dẫn staging) theo chuẩn models/<adapter>/..."""
+    adapter = ADAPTER_DATASETS.get(name)
+    if adapter is None:
+        return None
+    src = OUTPUT_DIR / "artifacts" / "models" / adapter
+    if not src.is_dir():
+        return None
+    return src, f"models/{adapter}"
+
+
 def push_dataset(name: str) -> None:
     """Push sản phẩm task này lên Kaggle dataset (dùng credentials .env)."""
     import json as json_mod
@@ -536,6 +582,14 @@ def push_dataset(name: str) -> None:
 
     dataset_full = f"{owner}/{slug}"
 
+    # (nguồn, đường dẫn tương đối trong staging) — cho dataset cần layout khác
+    # tên nguồn local (adapter 1-track-1 stage thành models/<adapter>/...).
+    sources: list[Path] = []
+    stage_map: list[tuple[Path, str]] = []
+    staged = _adapter_stage(name)
+    if staged is not None:
+        stage_map.append(staged)
+
     # Xác định nội dung cần push
     if name == "out-index":
         sources = [OUTPUT_DIR / "artifacts" / d for d in ("dense_cache",)]
@@ -550,32 +604,21 @@ def push_dataset(name: str) -> None:
         sources = [s for s in sources if s.is_file()]
         title = "LegalIR reranker training pairs v4 (multi-pos)"
     elif name == "out-reranker":
-        # Keep the dataset layout `models/reranker-lora/...`; mounting it into
-        # PROJECT_DIR/artifacts restores the CLI path
-        # `artifacts/models/reranker-lora` used by predict-ir-rerank.
-        sources = [OUTPUT_DIR / "artifacts" / "models"]
-        sources = [s for s in sources if s.is_dir()]
+        # 1-track-1 theo chuẩn models/<adapter>/... (xem ADAPTER_DATASETS) —
+        # chỉ stage reranker-lora, không bundle cả models/ local.
         title = "LegalIR reranker full-v3 (LoRA)"
     elif name == "out-reranker-lambda":
-        # Chỉ subdir adapter Lambda — TUYỆT ĐỐI không đẩy cả models/
-        # (kẻo lẫn adapter champion).
-        sources = [OUTPUT_DIR / "artifacts" / "models" / "reranker-lambda"]
-        sources = [s for s in sources if s.is_dir()]
+        # 1-track-1 theo chuẩn models/<adapter>/... (xem ADAPTER_DATASETS).
         title = "LegalIR reranker Lambda (LoRA)"
     elif name == "out-reranker-st-bce":
-        # Subdir adapter BCE-v4 (gate parity pipeline ST) — không đẩy cả models/
-        # (kẻo lẫn adapter champion như bug out-reranker).
-        sources = [OUTPUT_DIR / "artifacts" / "models" / "reranker-st-bce"]
-        sources = [s for s in sources if s.is_dir()]
+        # 1-track-1 theo chuẩn models/<adapter>/... (xem ADAPTER_DATASETS).
         title = "LegalIR reranker BCE-v4 ST (LoRA)"
     elif name == "out-pairs-v5":
         sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v5.jsonl"]
         sources = [s for s in sources if s.is_file()]
-        title = "LegalIR reranker training pairs v5 (inference-window)"
+        title = "LegalIR pairs v5 (inference-window)"
     elif name == "out-reranker-v5":
-        # Subdir adapter v5 — không đẩy cả models/ (kẻo lẫn champion).
-        sources = [OUTPUT_DIR / "artifacts" / "models" / "reranker-v5"]
-        sources = [s for s in sources if s.is_dir()]
+        # 1-track-1 theo chuẩn models/<adapter>/... (xem ADAPTER_DATASETS).
         title = "LegalIR reranker v5 (LoRA)"
     elif name == "out-qa-generator":
         # Keep the dataset layout `models/qa-lora/...`; mounting it into
@@ -599,21 +642,13 @@ def push_dataset(name: str) -> None:
     else:
         return
 
-    if not sources:
+    if not sources and not stage_map:
         LOGGER.warning("Không có nội dung %s để push", name)
         return
 
     # Tạo staging
     staging = WORKING_DIR / "dataset-staging"
-    if staging.exists():
-        shutil.rmtree(staging)
-    staging.mkdir(parents=True)
-    for source in sources:
-        destination = staging / source.name
-        if source.is_dir():
-            shutil.copytree(source, destination, dirs_exist_ok=True)
-        else:
-            shutil.copy2(source, destination)
+    _stage_into(staging, sources, stage_map)
     # Guard vụ 13/09: Kaggle bắt title 6-50 ký tự — fail sớm ở local
     # thay vì cháy kernel 45' rồi mới rớt lúc push.
     if not 6 <= len(title) <= 50:

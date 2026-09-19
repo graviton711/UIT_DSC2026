@@ -334,6 +334,8 @@ def mine_training_pairs(
     records: list[dict[str, Any]] = []
     recall_at_40_hits = 0
     recall_at_40_total = 0
+    window_kept = 0
+    window_total = 0
     for processed, question in enumerate(questions, start=1):
         if processed % 500 == 0 or processed == len(questions):
             LOGGER.info("mine: %d/%d câu", processed, len(questions))
@@ -412,7 +414,10 @@ def mine_training_pairs(
             if chunk_doc_ids[int(chunk_index)] in positive_ids
         ]
         if not positive_chunks:
+            window_total += 1
             continue
+        window_total += 1
+        window_kept += 1
         # --- Reranker scoring ---
         reranker_scores: np.ndarray | None = None
         s_pos_max = 0.0
@@ -560,6 +565,13 @@ def mine_training_pairs(
         "Recall@40 (sparse, chunk→doc max-pool): %d/%d = %.1f%%",
         recall_at_40_hits, recall_at_40_total, recall_pct,
     )
+    if use_hybrid_candidates:
+        kept_pct = 100.0 * window_kept / window_total if window_total else 0.0
+        LOGGER.info(
+            "Window hybrid/inference giữ gold: %d/%d = %.1f%% "
+            "(câu không gold trong window bị skip)",
+            window_kept, window_total, kept_pct,
+        )
     return records
 
 

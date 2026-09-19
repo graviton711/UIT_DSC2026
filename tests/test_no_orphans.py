@@ -83,6 +83,36 @@ def test_datasets_all_referenced_or_retired() -> None:
         )
 
 
+def test_dataset_titles_fit_kaggle_limit() -> None:
+    """Title dataset 6-50 ký tự cả 2 phía (cli + kernel).
+
+    Bug 19/09: title v5 dài 53 chars — mine xong 1.75h rồi kernel mới rớt ở
+    `push_dataset`, chain đứng luôn (train/eval không được push tiếp).
+    """
+    module = _load_cli()
+    for name in sorted(module.DATASETS):
+        title = module.DATASET_TITLES.get(name, f"LegalIR {name}")
+        assert 6 <= len(title) <= 50, (
+            f"dataset {name} title dài {len(title)} ký tự: {title!r}"
+        )
+    runtime_text = _text_of("kaggle_runtime.py")
+    for title in sorted(set(re.findall(r'title = "([^"]+)"', runtime_text))):
+        assert 6 <= len(title) <= 50, (
+            f"kaggle_runtime title dài {len(title)} ký tự: {title!r}"
+        )
+    # Mirror 1:1 cli↔kernel (lệch 1 chữ là dataset push 2 title khác nhau).
+    branch_titles = dict(re.findall(
+        r'elif name == "([a-z0-9-]+)":(?:[^e]|e(?!lif))*?title = "([^"]+)"',
+        runtime_text,
+    ))
+    for name in sorted(module.DATASETS):
+        if name in branch_titles:
+            assert module.DATASET_TITLES.get(name) == branch_titles[name], (
+                f"dataset {name}: cli {module.DATASET_TITLES.get(name)!r} != "
+                f"kernel {branch_titles[name]!r}"
+            )
+
+
 def test_step_groups_consistent_with_steps() -> None:
     """STEP_GROUPS phải phủ đúng STEPS — không thừa key, không sót step."""
     module = _load_cli()
@@ -139,6 +169,9 @@ def test_chain_mounts_match_producers() -> None:
     assert module.STEPS["train-reranker"][4] == ["data", "out-pairs-v3"]
     assert module.STEPS["mine-pairs-v3"][4] == ["data", "out-candidates"]
     assert module.STEPS["predict-lambda"][4] == ["data", "out-index", "out-lexical", "out-reranker-lambda"]
+    assert module.STEPS["predict-private"][4] == ["data", "out-index", "out-lexical", "out-reranker"]
+    assert module.STEPS["predict-v5"][4] == ["data", "out-index", "out-lexical", "out-reranker-v5"]
+    assert "out-reranker" not in module.STEPS["predict-v5"][4]
     # Hai track không mount chéo adapter nhau (trộn là sai âm thầm).
     assert "out-reranker-lambda" not in module.STEPS["predict"][4]
     assert "out-reranker" not in module.STEPS["predict-lambda"][4]

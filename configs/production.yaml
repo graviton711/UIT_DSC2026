@@ -18,7 +18,7 @@ data:
   documents: data/legalir/selected_contexts
   train_questions: data/legalir/train.json        # mine trên FULL train.json 7.000 câu, thứ tự gốc (đúng protocol mine gốc 17/08); dev loại ở tầng pairs qua training.exclude_dev
   dev_questions: data/legalir/dev_500.json        # gate + dump rankings + exclude_dev của mine
-  test_questions: data/legalir/public_test/public-official.json
+  test_questions: data/legalir/private_test/private-official.json
 
 retrieval:
   word_weight: 0.55

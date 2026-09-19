@@ -98,6 +98,7 @@ PRODUCTION_ARTIFACTS = {
     "data/legalir/train_rest.json",
     "data/legalir/dev_500.json",
     "data/legalir/public_test/public-official.json",
+    "data/legalir/private_test/private-official.json",
 }
 
 # Input data mà bước đó thực sự đọc — smoke phải trỏ fixture (nếu step dùng).
