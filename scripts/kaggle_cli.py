@@ -439,7 +439,10 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
     "out-lexical": ("legalir-out-lexical", _lexical_caches()),
     "out-candidates": (
         "legalir-out-candidates",
-        [ROOT / "artifacts" / "candidates_top40.jsonl"],
+        [
+            ROOT / "artifacts" / "candidates_top40.jsonl",
+            ROOT / "artifacts" / "candidates_top40.meta.json",
+        ],
     ),
     "out-scores": (
         "legalir-out-scores",

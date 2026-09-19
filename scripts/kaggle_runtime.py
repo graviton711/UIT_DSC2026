@@ -621,6 +621,9 @@ def push_dataset(name: str) -> None:
         title = "LegalIR lexical cache"
     elif name == "out-candidates":
         sources = [OUTPUT_DIR / "artifacts" / "candidates_top40.jsonl"]
+        meta = OUTPUT_DIR / "artifacts" / "candidates_top40.meta.json"
+        if meta.is_file():
+            sources = [*sources, meta]
         sources = [s for s in sources if s.is_file()]
         title = "LegalIR candidates top-40"
     elif name == "out-scores":

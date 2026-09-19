@@ -37,7 +37,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from legal.retrieval.evaluation import evaluate_rankings
-from legal.retrieval.ranking import rrf_fuse
+from legal.retrieval.ranking import candidates_fingerprint, rrf_fuse
 from legal.retrieval.rerank import build_reranker
 from legal.utils.config import load_config, project_path
 from legal.utils.data import load_questions
@@ -54,6 +54,28 @@ def _load_records(path: Path) -> dict[str, dict]:
                 record = json.loads(line)
                 records[record["question_id"]] = record
     return records
+
+
+def _check_candidates_meta(candidates_path, config, logger) -> None:
+    """Fail loud nếu candidates file build bằng config khác (đo số rác im lặng).
+
+    Sidecar .meta.json ghi lúc retrieve; file cũ (trước sidecar) chỉ warn.
+    """
+    meta_path = Path(str(candidates_path)).with_suffix(".meta.json")
+    if not meta_path.is_file():
+        logger.warning("Thiếu sidecar %s (file cũ) — bỏ qua check fingerprint", meta_path.name)
+        return
+    expected = candidates_fingerprint(config)
+    actual = json.loads(meta_path.read_text(encoding="utf-8"))
+    mismatched = sorted(
+        key for key, want in expected.items() if actual.get(key) != want
+    )
+    if mismatched:
+        raise SystemExit(
+            "Candidates file build bằng config khác "
+            f"({', '.join(f'{k}: file={actual.get(k)!r} config={expected[k]!r}' for k in mismatched)}) "
+            "— chạy lại retrieve-candidates trước khi eval"
+        )
 
 
 def _score_questions(questions, records, reranker, logger, tag=""):
@@ -304,6 +326,7 @@ def _run_sharded_parent(args) -> None:
     if args.max_questions:
         questions = questions[: args.max_questions]
     records = _load_records(ROOT / args.candidates)
+    _check_candidates_meta(ROOT / args.candidates, config, logger)
     merged: dict[str, dict] = {}
     for part in parts:
         merged.update(json.loads(part.read_text(encoding="utf-8"))["questions"])
@@ -379,6 +402,7 @@ def main() -> None:
 
     candidates_path = ROOT / args.candidates
     records = _load_records(candidates_path)
+    _check_candidates_meta(candidates_path, config, logger)
     logger.info("Loaded %d câu từ %s", len(records), candidates_path)
 
     reranker = build_reranker(config.get("reranker"), project_path(config, "."))

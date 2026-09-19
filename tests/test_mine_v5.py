@@ -31,8 +31,7 @@ def test_hybrid_doc_hardness_theo_hang_rrf():
     assert _hybrid_doc_hardness([]) == {}
 
 
-def test_doc_slices_khop_nonzero_scan():
-    # Precompute 1 lần thay 40 scan/câu — picks phải bit-identical.
+def test_doc_slices_khop_nonzero_scan():    # Precompute 1 lần thay 40 scan/câu — picks phải bit-identical.
     rng = np.random.default_rng(2026)
     chunk_doc_idx = rng.integers(0, 40, size=2000)
     scores = rng.random(2000).astype(np.float32)
@@ -131,3 +130,29 @@ def test_inference_chunk_scores_dense_mismatch_lengths():
     with pytest.raises(ValueError, match="dense chunks"):
         _inference_chunk_scores({"reranker": {"chunk_selection": "dense"}}, _FakePipeline(), _FakeLexical(), "q",
                                 np.zeros(3, dtype=np.float32))
+
+
+def test_mine_dense_mirror_serve_truncation():
+    """Mine dùng chung _scores_from_embedding với serve (top-k truncate).
+
+    Bug 19/09: mine matmul full còn serve chỉ xét top-2000 chunks (FAISS) —
+    doc ngoài top bị serve cho 0 điểm nhưng mine cho điểm thật → lệch RRF top-40.
+    """
+    from legal.indexing.dense import _scores_from_embedding
+
+    rng = np.random.default_rng(7)
+    n_chunks, dim, n_docs = 500, 16, 50
+    emb = rng.random((n_chunks, dim)).astype(np.float32)
+    cdi = np.repeat(np.arange(n_docs), n_chunks // n_docs)
+    q = rng.random(dim).astype(np.float32)
+    # candidate_k nhỏ để ép truncate: chỉ top chunks được điểm, còn lại 0
+    got = _scores_from_embedding(emb, None, cdi, n_docs, q, candidate_k=4)
+    full = emb @ q
+    top_docs = {int(cdi[i]) for i in np.argsort(-full)[: 4 * 8]}
+    # Doc ngoài top-k chunks: serve cho 0 (truncate), mine cũ cho điểm thật.
+    for d in range(n_docs):
+        if d not in top_docs:
+            assert got[d] == 0.0
+    # minmax về [0,1], max = 1
+    assert got.max() <= 1.0 + 1e-6 and got.min() >= 0.0
+    assert abs(float(got.max()) - 1.0) < 1e-6

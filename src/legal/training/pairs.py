@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 
+from legal.indexing.dense import _scores_from_embedding
 from legal.retrieval.ranking import HybridRanker
 from legal.utils.config import project_path, require_seed
 from legal.utils.io import write_jsonl
@@ -44,17 +45,6 @@ def _negative_chunk_candidates(
         seen_per_doc[document_id] = seen + 1
         candidates.append(int(chunk_index))
     return candidates
-
-
-def _doc_maxpool_minmax(
-    values: np.ndarray, chunk_doc_idx: np.ndarray, num_docs: int
-) -> np.ndarray:
-    """Max-pool chunk→doc + minmax — cùng công thức `_pool_chunks` + `_minmax`."""
-    from legal.indexing.sparse import _minmax
-
-    pooled = np.zeros(num_docs, dtype=np.float32)
-    np.maximum.at(pooled, chunk_doc_idx, np.asarray(values, dtype=np.float32))
-    return _minmax(pooled)
 
 
 def _hybrid_candidate_doc_order(
@@ -422,10 +412,13 @@ def mine_training_pairs(
                 + float(rcfg.get("reference_weight", 0.10)) * references
                 + float(rcfg.get("metadata_weight", 0.10)) * metadata_scores
             )
-            dense_doc = _doc_maxpool_minmax(
-                hybrid_doc_emb @ hybrid_qembs[qi],
+            dense_doc = _scores_from_embedding(
+                hybrid_doc_emb,
+                pipeline.dense.index,
                 hybrid_chunk_doc,
                 hybrid_num_docs,
+                hybrid_qembs[qi],
+                int(config.get("retrieval", {}).get("candidate_k", 250)),
             )
             allowed_order = _hybrid_candidate_doc_order(
                 sparse_combined, dense_doc, documents, hybrid_k

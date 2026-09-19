@@ -13,87 +13,20 @@ try:
     _hf_logging.disable_progress_bar()
 except ImportError:
     pass  # Transformers chưa cài (unit test env): env var lo phần còn lại
-from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from legal.chunking.metadata import metadata_match_score
 from legal.chunking.passage import best_passage
 from legal.utils.models import Document
-from legal.utils.text import (
-    _score_references,
-    extract_references,
-    normalize_text,
-    tokenize,
-)
 
 _os.environ.setdefault("TRANSFORMERS_TQDM_DISABLE", "1")
-
-FEATURE_NAMES = [
-    "retrieval_score",
-    "reference_score",
-    "metadata_match",
-    "token_recall",
-    "token_jaccard",
-    "title_recall",
-    "sequence_ratio",
-    "document_number_exact",
-    "article_exact",
-    "year_overlap",
-    "log_length",
-]
-
-_DOC_FEATURE_CACHE: dict[str, tuple] = {}
-
-
-def _doc_static_features(document: Document) -> tuple:
-    """Phần feature KHÔNG phụ thuộc query — cache theo document_id.
-
-    pair_features được gọi ~20K lần trên ~6K docs unique (mỗi dump):
-    extract_references quét toàn văn 3 lần/call (2 lần qua searchable property
-    join lại mỗi lần truy cập) là chi phí chủ đạo. Memoization thuần — kết
-    quả giống hệt. Không cache token set toàn văn (RAM quá lớn cho 6K docs).
-    """
-    cached = _DOC_FEATURE_CACHE.get(document.document_id)
-    if cached is None:
-        searchable = document.searchable_text
-        cached = (
-            frozenset(tokenize(document.title)),
-            extract_references(searchable),
-            normalize_text(document.title),
-            np.log1p(len(document.content)) / 12.0,
-        )
-        _DOC_FEATURE_CACHE[document.document_id] = cached
-    return cached
 
 
 def _sigmoid(values: np.ndarray) -> np.ndarray:
     values = np.clip(np.asarray(values, dtype=np.float32), -30, 30)
     return 1.0 / (1.0 + np.exp(-values))
-
-
-def pair_features(query: str, document: Document, retrieval_score: float = 0.0) -> np.ndarray:
-    query_tokens = set(tokenize(query))
-    document_tokens = set(tokenize(document.searchable_text))
-    title_tokens, doc_refs, normalized_title, log_length = _doc_static_features(document)
-    intersection = query_tokens & document_tokens
-    query_refs = extract_references(query)
-    values = [
-        float(retrieval_score),
-        _score_references(query_refs, doc_refs),
-        metadata_match_score(query, document.metadata),
-        len(intersection) / max(1, len(query_tokens)),
-        len(intersection) / max(1, len(query_tokens | document_tokens)),
-        len(query_tokens & title_tokens) / max(1, len(query_tokens)),
-        SequenceMatcher(None, normalize_text(query), normalized_title).ratio(),
-        float(bool(query_refs["numbers"]) and query_refs["numbers"] <= doc_refs["numbers"]),
-        float(bool(query_refs["articles"]) and bool(query_refs["articles"] & doc_refs["articles"])),
-        len(query_refs["years"] & doc_refs["years"]) / max(1, len(query_refs["years"])),
-        log_length,
-    ]
-    return np.asarray(values, dtype=np.float32)
 
 
 class TransformerReranker:

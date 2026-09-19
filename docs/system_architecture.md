@@ -117,7 +117,7 @@ Chung fingerprint từ `chunking.load_chunks` → artifact build trên Kaggle co
 | File | Trách nhiệm |
 |---|---|
 | `ranking.py` | `HybridRanker` — blend lexical+dense+reference+metadata, offset bảo toàn thứ tự candidate; nhận reranker qua DI (LTR gỡ 16/09 — rerank-only) |
-| `rerank.py` | `pair_features` (11 đặc trưng) + `FEATURE_NAMES`, `TransformerReranker` (LoRA fine-tuned — production), `build_reranker` |
+| `rerank.py` | `TransformerReranker` (LoRA fine-tuned — production), `build_reranker` |
 | `evaluation.py` | `evaluate_rankings` — Recall/Precision top_k 1-5 (metric chính thức IR); `rankings_to_submission`, `create_submission_files`, `validate_submission` (nguồn duy nhất — `submission.py` chỉ là shim re-export) |
 | `submission.py` | `rankings_to_submission`, `create_submission_files`, `validate_submission` (3-5 doc/câu) |
 

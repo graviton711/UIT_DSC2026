@@ -33,6 +33,22 @@ def rrf_fuse(*streams: np.ndarray, k: float = 60.0) -> np.ndarray:
     return fused
 
 
+def candidates_fingerprint(config: dict) -> dict:
+    """Fingerprint cửa sổ candidate — 1 nguồn duy nhất cho retrieve (ghi
+    sidecar) và eval (assert khớp). Lệch chunk_selection/chunk_k/candidate_k/
+    dense model mà chấm là đo số rác im lặng (vụ chunk sparse/dense 19/09)."""
+    retrieval = config.get("retrieval", {})
+    reranker = config.get("reranker", {})
+    dense = retrieval.get("dense", {})
+    return {
+        "chunk_selection": str(reranker.get("chunk_selection", "sparse")),
+        "chunk_k": int(reranker.get("chunk_k", 5)),
+        "candidate_k": int(reranker.get("candidate_k", 40)),
+        "dense_model": str(dense.get("model", "")),
+        "dense_fusion": str(dense.get("fusion", "weighted")),
+    }
+
+
 class HybridRanker:
     """Shared ranking engine: combine lexical, dense and legal-reference scores.
 

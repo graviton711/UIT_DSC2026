@@ -49,7 +49,7 @@ reranker:
   max_length: 2048
   chunk_k: 5
   chunk_selection: dense   # sparse|dense — chọn chunk/doc cho reranker. sparse: doc dense-only lấy 5 chunk đầu (header, không có đáp án) → rerank phá giá trị dense (74% miss 17/09). dense đã đo +0.6 dev (02/09)
-  retrieval_blend: 0.25
+  retrieval_blend: 0.25  # CHẾT dưới fusion=rrf (chỉ dùng khi rollback weighted) — eval --sweep-blend cũng bỏ qua
   # Fusion tầng chấm: weighted (linear blend champion) | rrf (rank fusion
   # rerank × combined — offline sweep 17/09: dev 0.9127 → 0.9353, +2.26).
   # RRF dùng hạng nên bất biến thang đo; near_tie bị bỏ qua khi fusion=rrf.

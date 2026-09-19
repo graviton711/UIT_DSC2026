@@ -27,6 +27,9 @@ Output:
       - candidates: 40 doc × chunk_k chunk với chunk_index, chunk_text,
         sparse_score, document_id, doc_rank, chunk_rank_in_doc
     + Recall@K doc-window logged (đúng candidate set, không phải pool toàn corpus)
+    + sidecar candidates_top40.meta.json — fingerprint (chunk_selection,
+      chunk_k, candidate_k, dense model/fusion) để eval fail loud khi file
+      build bằng config khác (vụ đo số rác im lặng trước fix chunk_selection).
 """
 
 from __future__ import annotations
@@ -43,6 +46,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from legal.retrieval.pipeline import RetrievalPipeline
+from legal.retrieval.ranking import candidates_fingerprint
 from legal.utils.config import load_config, project_path
 from legal.utils.data import load_documents, load_questions
 from legal.utils.logging import get_logger, setup_logging
@@ -183,6 +187,13 @@ def _write_record(handle, record) -> None:
     handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
+def _write_candidates_meta(out_path, config, logger, n_questions: int) -> None:
+    meta_path = Path(str(out_path)).with_suffix(".meta.json")
+    payload = {**candidates_fingerprint(config), "n_questions": n_questions}
+    meta_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    logger.info("Đã ghi fingerprint %s", meta_path)
+
+
 def _merge_parts_to_file(parts, out_path) -> int:
     """Gộp part JSONL các shards, interleave round-robin về đúng thứ tự câu gốc
     (shard s giữ questions[s::N]). Stream từng dòng — KHÔNG giữ records trong
@@ -271,6 +282,7 @@ def _run_sharded_parent(args) -> None:
         raise SystemExit(f"Gộp thiếu: {merged}/{len(questions)} records (shard ghi dở?)")
     _cleanup_parts(parts, logger)
     logger.info("Đã gộp %d shards → %d questions → %s", args.parallel, merged, out_path)
+    _write_candidates_meta(out_path, config, logger, merged)
     relevant_sets = {q.question_id: set(q.positive_document_ids) for q in questions}
     rankings_all = _read_rankings(out_path)
     doc_k = int(config.get("reranker", {}).get("candidate_k", 40))
@@ -407,6 +419,7 @@ def main() -> None:
         doc_k * chunk_k, doc_k, chunk_k,
     )
     logger.info("Đã ghi %d questions → %s", done, out_path)
+    _write_candidates_meta(out_path, config, logger, done)
 
 
 if __name__ == "__main__":
