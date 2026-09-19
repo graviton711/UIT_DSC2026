@@ -44,12 +44,12 @@ def test_six_config_files_exist() -> None:
 
 
 def test_production_bit_identical_to_champion_chain() -> None:
-    """production.yaml sections khớp số liệu chain 0.9343 (ir_champion cũ)."""
+    """production.yaml sections khớp chain hiện tại (adopt v5 19/09)."""
     config = load_config(ROOT / "configs/production.yaml")
     reranker = config["reranker"]
     dense = config["retrieval"]["dense"]
     assert reranker["type"] == "transformer"
-    assert reranker["model_path"] == "artifacts/models/reranker-lora"
+    assert reranker["model_path"] == "artifacts/models/reranker-v5"
     assert reranker["candidate_k"] == 40
     assert reranker["batch_size"] == 64
     assert reranker["max_length"] == 2048

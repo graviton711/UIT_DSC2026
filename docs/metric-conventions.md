@@ -54,9 +54,18 @@ Ghi chú tên (xong 18/09): `retrieve_candidates.py` log `window_hit_rate@K`
   eval đã cho partial credit đúng. Training v4 multi-pos (giữ tất cả golds
   trong window, 18/09) — chain-lambda đọc v4, champion giữ v3.
 
-## 5. Drift dev↔public (đo 18/09)
+## 5. Drift dev↔public (đo 18/09, bổ sung private 19/09)
 
 - Public ≈ dev **+ 1 điểm** hầu như mọi lần; 2 lần gần nhất **−1.17** (retrieval-only)
-  và **−0.79** (RRF fusion) — public khó hơn dev ở near-tie.
+  và **−0.79** (RRF fusion) — public khó hơn dev ở near-tie. Private v5: **−0.96**
+  (dev 0.9407 → private 0.9311), cùng pattern.
 - Khi đọc submission public: trừ nhầm 1 điểm trước khi so với dev.
 - Đầy đủ: [benchmark.md §1c](benchmark.md#1c-drift-devpublic-đo-1809--lịch-sử-submissions).
+
+## 6. Baseline chính thức (quy ước adopt 19/09)
+
+- **Baseline = số reproduce được cao nhất, không phải số cao nhất từng đo.**
+  0.9343 (02/09) là lịch sử (corpus drift, không tái tạo) — chỉ reference, cấm so.
+- Baseline hiện tại: **private 0.9311** (adapter v5 + RRF, 19/09).
+- Bản cải tiến chỉ adopt khi hơn baseline trên cùng protocol (dev gate + số test):
+  dev McNemar p < 0.05 và test không thua (trừ drift ±1 điểm đã biết).

@@ -65,6 +65,7 @@ Dev 500 câu tách khỏi train (seed 2026). Tương quan dev→public giữ t�
 | BCE-v3 rerank-only (LTR đã gỡ 16/09, champion hiện tại) | 2026-09-18 | 0.9197 | — |
 | **RRF fusion (reranker×dense) rerank-only** | **2026-09-18** | **0.9258** | **0.1994** |
 | Retrieval-only (no reranker, RRF first-stage) | 2026-09-18 | 0.9030 | 0.1940 |
+| **v5 (inference-window + dense chunks, RRF) — private** | **2026-09-19** | **0.9311** | **0.1993** |
 
 > Dev 0.9337 → public 0.9258 (−0.79). Gain public +0.61 vs champion 0.9197. Precision 0.1994 (ngang LTR-v3). Retrieval-only (no reranker) public 0.9030 — LoRA cũ kéo xuống −0.2 dev (0.9147→0.9127) nhưng vẫn cần: public +2.28 so retrieval-only.
 
@@ -101,6 +102,7 @@ Dev 500 câu tách khỏi train (seed 2026). Tương quan dev→public giữ t�
 | **Near-tie resolve (cluster < ε theo dense)** | dev 0.9127 → **0.9203** | **PASS — +0.76**. Lever 0-GPU đầu tiên nhích tầng chấm từ khi gỡ LTR. Kernel eval 18/09: blend=0.00 (chỉ rerank) 0.9077 → 0.9183; sweep blend tối ưu 0.15–0.50 0.9203 |
 | **RRF fusion rerank × dense (thay linear blend)** | dev 0.9127 → **0.9337** | **PASS — +2.10**. Kernel eval 18/09 (`fusion=rrf, k=60`, candidate window có sẵn). Khớp offline sweep 0.9353 (Δ−0.16, biên corpus). RRF dùng HẠNG — bất biến thang đo reranker bẹt đỉnh; dense đồng ý gold 74% miss nay bỏ phiếu đúng. **Public 0.9258 (+0.61 vs 0.9197)** — dev→public thu nhỏ (+2.1→+0.6) vì public ít near-tie hơn dev |
 | **Retrieval-only (reranker type=none)** | dev 0.9147 | **PASS — LoRA cũ kéo xuống −0.2 dev nhưng public +2.28 so với no-reranker**. Dev layer-1 thuần RRF: 0.9147; public 0.9030 (drift −1.17). LoRA champion cũ kéo dev xuống (0.9147→0.9127) nhưng public vẫn cần nó (+2.28). Kết luận: giữ champion, train v5 trên pairs đúng serve |
+| **Train v5 (inference-window, dense chunks)** | dev **0.9407** | **PASS gate (+0.7 vs 0.9337)**. Kernel eval 19/09 (RRF k=60, adapter reranker-v5): miss-Q 37, fix 18 / regression 4 / still 33 so với champion. In-window missing golds 21 = buried 16 + competitive 5 (toàn near-tie, median gap 0.0042). Buried 27→16: chunk đúng + window đúng đóng 11 ca Bucket C. Tái tính độc lập từ partials khớp 0.9407 tuyệt đối. |
 
 ### 1c. Drift dev↔public (đo 18/09 — lịch sử submissions)
 
@@ -113,6 +115,7 @@ Dev 500 câu tách khỏi train (seed 2026). Tương quan dev→public giữ t�
 | champion LTR-v3 | 0.9127 (dev pre-LTR) | 0.9343 | +2.16 |
 | retrieval-only (no reranker) | 0.9147 | 0.9030 | **−1.17** |
 | RRF fusion (champion + fusion) | 0.9337 | 0.9258 | **−0.79** |
+| v5 (adapter mới + fusion) | 0.9407 | 0.9311 (private 2080) | **−0.96** |
 
 Public ≈ dev + 1 điểm hầu như mọi lần (2 lần gần nhất là −1.17/−0.79 vì public khó hơn ở near-tie). Không phải bug — khi so sánh 2 số phải đọc cùng tập.
 | **BCE-v4 multi-pos (train ST)** | — | pending — kernel train chạy 19/09 (0 pos_weight=30359 bug → đã fix; đợi eval-bce-v4) |
@@ -229,13 +232,13 @@ Chốt `chunk_n = 100`: retained 96.4%, 11 positive chunks/câu cân bằng vớ
 
 ## 9. Roadmap (2026-09-19 — cập nhật sau offline insight hunt)
 
-Tái lập reproduce: stack hiện tại deterministic từ data hiện tại (mine lại SHA khớp). Champion 0.9343 thành lịch sử (corpus drift 17–26/08, pairs champion không tái tạo được — xem timeline 14/09). Baseline reproduce được: **public 0.9258** (RRF fusion, 18/09). Cách top-1 (0.96) +3.42.
+Tái lập reproduce: stack hiện tại deterministic từ data hiện tại (mine lại SHA khớp). Champion 0.9343 thành lịch sử (corpus drift 17–26/08, pairs champion không tái tạo được — xem timeline 14/09). Baseline reproduce được (adopt 19/09): **private 0.9311** (adapter v5 + RRF fusion, dev 0.9407). Cách top-1 (0.96) +2.89.
 
 **Lever thực còn lại (thứ tự ưu tiên — cập nhật sau offline insight hunt 17/09):**
 
 | # | Lever | Chi phí | Target | Bằng chứng mới 17/09 |
 |---|---|---|---|---|
-| 1 | **mine v5 + train v5 (inference-window, dense chunks)** | ~2h GPU | 22 miss rank_6_20 — pairs đúng serve (caps 1+5 champion, 1 biến duy nhất) | §7a/§7c: mine cũ 0% neg rank 21–40, dense-only đưa header |
+| 1 | **mine v5 + train v5 (inference-window, dense chunks) — XONG 19/09, ADOPT** | ~2h GPU | dev 0.9407 (+0.7), private 0.9311 — baseline mới | eval-v5 pass gate; miss-Q 37 (fix 18/regress 4), buried 27→16 |
 | 2 | **RRF fusion rerank × dense** (thay linear blend) | 0 GPU, ~30' code | 27 miss rank_6_20 — **+2.26 offline (0.9353)** | §7e: dense đưa gold vào top-5 38.9% miss, final/rerank 0% |
 | 3 | **Metadata vào input reranker** (prepend số hiệu/năm/loại VB vào passage) | retrain ~2h | 19/27 ca "query không đủ tin hiệu" — metadata là signal duy nhất còn lại | §7g: 70% miss, query không phân biệt được bằng cặp query–chunk |
 | 4 | **v7 iterative mining** (self-mining từ blocker thật) | ~10h | 22 miss rank_6_20 | §7c: mine hiện tại chưa từng sinh near-tie (0 neg > pos) |

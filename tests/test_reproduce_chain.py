@@ -91,6 +91,7 @@ def test_production_configs_exist(config_name: str) -> None:
 PRODUCTION_ARTIFACTS = {
     "artifacts/training_pairs_v3.jsonl",
     "artifacts/models/reranker-lora",
+    "artifacts/models/reranker-v5",
     "artifacts/rankings_dev_full.json",
     "submissions/ir/submission.zip",
     "data/legalir/documents.json",
