@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -98,8 +99,20 @@ class DenseRetriever:
         except ImportError as exc:
             raise RuntimeError("Cài extra ML bằng: uv sync --extra ml") from exc
         model_name = self.config["model"]
+        logger = get_logger("indexing")
+        started = time.perf_counter()
+        logger.info(
+            "Dense model init: model=%s, max_length=%d",
+            model_name,
+            int(self.config.get("max_length", 32768)),
+        )
         self.model = SentenceTransformer(model_name, trust_remote_code=True)
         self.model.max_seq_length = int(self.config.get("max_length", 32768))
+        logger.info(
+            "Dense model ready sau %.1fs (device=%s)",
+            time.perf_counter() - started,
+            getattr(self.model, "device", "unknown"),
+        )
         return self.model
 
     def fit(self, documents: list[Document]) -> DenseRetriever:
@@ -165,7 +178,13 @@ class DenseRetriever:
                     )
                     from sentence_transformers import SentenceTransformer
 
+                    model_started = time.perf_counter()
+                    logger.info("Dense multi-GPU materialize weights trên CPU: %s", model_name)
                     st_cpu = SentenceTransformer(model_name, trust_remote_code=True, device="cpu")
+                    logger.info(
+                        "Dense multi-GPU weights ready sau %.1fs",
+                        time.perf_counter() - model_started,
+                    )
                     st_cpu.max_seq_length = max_length
                     st_cpu.half()
                     pool = st_cpu.start_multi_process_pool(

@@ -35,6 +35,21 @@ def _cap_pairs_per_question(
     = hard (liên quan vừa phải), score == 0 = random (không liên quan hoàn
     toàn). Thứ tự rows xuất ra không quan trọng (Trainer shuffle).
     """
+    d1_rows = [row for row in rows if row.get("pair_contract")]
+    if d1_rows:
+        if len(d1_rows) != len(rows):
+            raise ValueError("Không được trộn D1 contracted pairs với legacy pairs")
+        from legal.training.d1_self_mining import validate_d1_pair_rows
+
+        validate_d1_pair_rows(rows)
+        requested = (pos_per_question, neg_hard_per_question, neg_random_per_question)
+        if requested not in ((None, None, None), (1, 5, 0)):
+            raise ValueError(
+                "D1 pair contract khóa exact 1:5; trainer cap không được reselect "
+                f"(nhận {requested})"
+            )
+        # Preserve exact document, passage, and selection order byte-for-byte.
+        return rows
     if pos_per_question is None and neg_hard_per_question is None and neg_random_per_question is None:
         return rows
     by_question: dict[str, list[dict[str, Any]]] = {}
@@ -114,7 +129,8 @@ def train_transformer_reranker(
     neg_hard_per_question: int | None = None,
     neg_random_per_question: int | None = None,
     group_by_length: bool = False,
-) -> None:
+    reset_seed_before_model_init: bool = False,
+) -> dict[str, float]:
     try:
         import torch
         from datasets import Dataset
@@ -125,6 +141,7 @@ def train_transformer_reranker(
             DataCollatorWithPadding,
             Trainer,
             TrainingArguments,
+            set_seed,
         )
     except ImportError as exc:
         raise RuntimeError("Cài extra ML bằng: uv sync --extra ml") from exc
@@ -139,11 +156,21 @@ def train_transformer_reranker(
     rows = _cap_pairs_per_question(
         rows, pos_per_question, neg_hard_per_question, neg_random_per_question
     )
+    if max_train_samples is not None and any(row.get("pair_contract") for row in rows):
+        raise ValueError(
+            "max_train_samples có thể cắt giữa D1 group; hãy materialize population nhỏ "
+            "trước khi train"
+        )
     if max_train_samples is not None:
         rows = rows[:max_train_samples]
         if not rows:
             raise ValueError("max_train_samples phải lớn hơn 0")
     logger.info("Nạp %d reranker training pairs", len(rows))
+    if reset_seed_before_model_init:
+        # D1 paired pilots must start both arms from the same base/LoRA RNG
+        # state. Keep this opt-in so the established production path does not
+        # silently change initialization semantics.
+        set_seed(seed)
     tokenizer = AutoTokenizer.from_pretrained(base_model, trust_remote_code=True)
     model = AutoModelForSequenceClassification.from_pretrained(
         base_model, num_labels=1, trust_remote_code=True
@@ -258,3 +285,8 @@ def train_transformer_reranker(
         tokenizer.save_pretrained(str(output_dir))
     else:
         logger.info("Rank phụ — bỏ qua save adapter (rank 0 đã ghi)")
+    return {
+        str(key): float(value)
+        for key, value in train_result.metrics.items()
+        if isinstance(value, (int, float))
+    }

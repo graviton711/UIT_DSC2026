@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -8,8 +9,65 @@ import numpy as np
 
 from legal.indexing.dense import DenseRetriever, resolve_dense_config
 from legal.indexing.sparse import LexicalRetriever, _minmax
-from legal.utils.logging import get_logger
+from legal.utils.logging import get_logger, log_progress
 from legal.utils.models import Document, Question, RankedDocument
+
+
+@dataclass(frozen=True)
+class RetrievalScoreBundle:
+    """All first-stage channels from the exact serving computation."""
+
+    combined: np.ndarray
+    sparse_combined: np.ndarray
+    lexical: np.ndarray
+    dense: np.ndarray
+    references: np.ndarray
+    metadata: np.ndarray
+    fusion: str
+
+
+def stable_descending_ranks(scores: np.ndarray) -> np.ndarray:
+    """Return one-based ranks with the same stable tie handling as serving."""
+
+    values = np.asarray(scores)
+    order = np.argsort(-values, kind="stable")
+    ranks = np.empty(len(values), dtype=np.int64)
+    ranks[order] = np.arange(1, len(values) + 1, dtype=np.int64)
+    return ranks
+
+
+def blend_reranker_scores(
+    reranker_scores: np.ndarray,
+    retrieval_scores: np.ndarray,
+    blend: float,
+) -> np.ndarray:
+    """Shared pre-LTR serving blend for inference and D1 manifests."""
+
+    reranker_values = np.asarray(reranker_scores, dtype=np.float32)
+    retrieval_values = np.asarray(retrieval_scores, dtype=np.float32)
+    if reranker_values.shape != retrieval_values.shape:
+        raise ValueError(
+            "reranker_scores và retrieval_scores phải có cùng shape: "
+            f"{reranker_values.shape} != {retrieval_values.shape}"
+        )
+    if not 0.0 <= float(blend) <= 1.0:
+        raise ValueError(f"retrieval blend phải nằm trong [0, 1], nhận {blend}")
+    return (1.0 - float(blend)) * reranker_values + float(blend) * retrieval_values
+
+
+def rrf_fuse(*streams: np.ndarray, k: float = 60.0) -> np.ndarray:
+    """Reciprocal Rank Fusion dùng chung inference + mining (fix 14/09).
+
+    Cùng công thức từng nằm rời ở `_retrieval_scores` và
+    `_hybrid_candidate_doc_ids` (bản sao tay — drift class). k=60 chuẩn:
+    gold mà MỘT retriever tin (hạng cao) vẫn được giữ dù retriever kia
+    chấm thấp.
+    """
+    fused = np.zeros(len(streams[0]), dtype=np.float32)
+    for scores in streams:
+        ranks = stable_descending_ranks(scores).astype(np.float32)
+        fused += 1.0 / (k + ranks)
+    return fused
 
 
 class HybridRanker:
@@ -44,7 +102,8 @@ class HybridRanker:
         self.documents_by_id = {document.document_id: document for document in documents}
         self.ltr = None
         ltr_model = self.reranker_config.get("ltr_model")
-        if ltr_model:
+        reranker_type = self.reranker_config.get("type", "none")
+        if ltr_model and reranker_type != "none":
             # Import muộn — tránh kéo lightgbm vào các pipeline không dùng LTR.
             from legal.retrieval.ltr import LTRRescorer
             from legal.utils.config import project_path
@@ -59,7 +118,9 @@ class HybridRanker:
             "ltr": 0.0,
         }
 
-    def _retrieval_scores(self, query: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def retrieval_score_bundle(self, query: str) -> RetrievalScoreBundle:
+        """Compute first-stage scores once and expose exact serving provenance."""
+
         retrieval_config = self.config["retrieval"]
         started = time.perf_counter()
         word, char, references = self.lexical.score_all(query)
@@ -73,6 +134,7 @@ class HybridRanker:
             + float(retrieval_config.get("reference_weight", 0.10)) * references
             + float(retrieval_config.get("metadata_weight", 0.10)) * metadata_scores
         )
+        fusion = "sparse"
         if self.dense is not None:
             dense_config = retrieval_config.get("dense", {})
             fusion = str(dense_config.get("fusion", "weighted"))
@@ -81,13 +143,7 @@ class HybridRanker:
                 # retriever — gold mà MỘT retriever tin (hạng cao) vẫn được giữ
                 # dù retriever kia chấm thấp, khắc phục weighted-sum trừ lẫn
                 # (debug 200 câu: weighted-sum 30/70 ròng -2 câu).
-                rrf = np.zeros(len(self.documents), dtype=np.float32)
-                for scores in (sparse_combined, dense):
-                    order = np.argsort(-scores, kind="stable")
-                    ranks = np.empty(len(scores), dtype=np.float32)
-                    ranks[order] = np.arange(1, len(scores) + 1, dtype=np.float32)
-                    rrf += 1.0 / (60.0 + ranks)
-                combined = rrf
+                combined = rrf_fuse(sparse_combined, dense)
             else:
                 # Weighted fusion: minmax từng luồng rồi blend theo dense.weight
                 # (debug 200 câu: hybrid 189 vs sparse 191 matches — hơi âm).
@@ -96,10 +152,37 @@ class HybridRanker:
         else:
             combined = sparse_combined
         self._stage_times["score_all"] = time.perf_counter() - started
-        return combined, word + char, dense, references, metadata_scores
+        return RetrievalScoreBundle(
+            combined=np.asarray(combined, dtype=np.float32),
+            sparse_combined=np.asarray(sparse_combined, dtype=np.float32),
+            lexical=np.asarray(word + char, dtype=np.float32),
+            dense=np.asarray(dense, dtype=np.float32),
+            references=np.asarray(references, dtype=np.float32),
+            metadata=np.asarray(metadata_scores, dtype=np.float32),
+            fusion=fusion,
+        )
+
+    def _retrieval_scores(
+        self, query: str
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Backward-compatible tuple view used by older callers/tests."""
+
+        bundle = self.retrieval_score_bundle(query)
+        return (
+            bundle.combined,
+            bundle.lexical,
+            bundle.dense,
+            bundle.references,
+            bundle.metadata,
+        )
 
     def rank(self, query: str) -> list[RankedDocument]:
-        combined, lexical, dense, references, metadata_scores = self._retrieval_scores(query)
+        bundle = self.retrieval_score_bundle(query)
+        combined = bundle.combined
+        lexical = bundle.lexical
+        dense = bundle.dense
+        references = bundle.references
+        metadata_scores = bundle.metadata
         initial_order = np.argsort(-combined, kind="stable")
         final_scores = combined.copy()
         reranker_scores = np.zeros(len(self.documents), dtype=np.float32)
@@ -146,7 +229,9 @@ class HybridRanker:
             else:
                 scored = self.reranker.score(query, candidate_documents, candidate_retrieval)
             blend = float(self.reranker_config.get("retrieval_blend", 0.2))
-            candidate_final = (1.0 - blend) * scored + blend * combined[candidate_indices]
+            candidate_final = blend_reranker_scores(
+                scored, combined[candidate_indices], blend
+            )
             # Every reranked candidate must remain above the un-reranked tail even when
             # configured retrieval weights sum to more than one.
             final_scores[candidate_indices] = candidate_final + float(combined.max()) + 1e-3
@@ -193,18 +278,19 @@ class HybridRanker:
         total = len(questions)
         for index, question in enumerate(questions, start=1):
             results[question.question_id] = self.rank(question.text)
-            if index % 10 == 0:
-                per_question = (time.perf_counter() - started) / index
-                remaining_minutes = per_question * (total - index) / 60
-                logger.info(
-                    "predict: %d/%d (tb %.1fs/câu, score_all %.2fs + rerank %.1fs, "
-                    "còn ~%.0f phút)",
+            if index == 1 or index % 10 == 0 or index == total:
+                log_progress(
+                    logger,
+                    "predict",
                     index,
                     total,
-                    per_question,
-                    self._stage_times["score_all"],
-                    self._stage_times["rerank"],
-                    remaining_minutes,
+                    started,
+                    extra=(
+                        f"question_id={question.question_id}, "
+                        f"score_all={self._stage_times['score_all']:.2f}s, "
+                        f"rerank={self._stage_times['rerank']:.2f}s, "
+                        f"ltr={self._stage_times['ltr']:.2f}s"
+                    ),
                 )
         logger.info("Predict xong %d câu sau %.1fs", total, time.perf_counter() - started)
         return results

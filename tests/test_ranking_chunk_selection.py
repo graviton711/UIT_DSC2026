@@ -6,12 +6,14 @@ Dense chunks trùng khớp 1:1 lexical chunks (dense thừa kế chunking lexica
 
 from __future__ import annotations
 
+import logging
+
 import numpy as np
 import pytest
 
 from legal.indexing.dense import DenseRetriever
 from legal.retrieval.ranking import HybridRanker
-from legal.utils.models import Document
+from legal.utils.models import Document, Question
 
 
 def _documents() -> list[Document]:
@@ -89,3 +91,15 @@ def test_sparse_rank_smoke(tmp_path) -> None:
     ranked = ranker.rank("prueba một")
     assert len(ranked) == 2
     assert {row.document_id for row in ranked[:2]} == {"1/2021/QH15", "2/2021/ND-CP"}
+
+
+def test_full_predict_logs_first_and_final_query_progress(tmp_path, caplog) -> None:
+    ranker = _ranker(None, tmp_path)
+    questions = [Question("q1", "prueba một"), Question("q2", "prueba hai")]
+    with caplog.at_level(logging.INFO, logger="legal.retrieval"):
+        ranker.predict(questions)
+    messages = "\n".join(record.message for record in caplog.records)
+    assert "predict: 1/2 (50.0%" in messages
+    assert "predict: 2/2 (100.0%" in messages
+    assert "question_id=q2" in messages
+    assert "rerank=" in messages

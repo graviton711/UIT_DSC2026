@@ -72,3 +72,5 @@ Thumbs.db
 # Smoke submissions — tái l?p b?t k? lúc nào b?ng scripts/smoke_reproduce.py
 submissions/ir/submission_smoke.json
 submissions/ir/submission_smoke.zip
+
+.codex/skills/

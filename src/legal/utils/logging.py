@@ -45,6 +45,45 @@ def get_logger(name: str) -> logging.Logger:
     return logging.getLogger(f"legal.{name}")
 
 
+def log_progress(
+    logger: logging.Logger,
+    label: str,
+    current: int,
+    total: int,
+    started: float,
+    *,
+    extra: str | None = None,
+) -> None:
+    """Log one structured heartbeat with elapsed time, throughput, and ETA.
+
+    Callers choose the cadence (normally the first item, every ten items, and
+    the final item). Centralizing the format keeps long Kaggle phases readable
+    without tying this helper to a particular model or pipeline.
+    """
+
+    elapsed = max(0.0, time.perf_counter() - started)
+    safe_total = max(0, int(total))
+    safe_current = max(0, int(current))
+    if safe_total:
+        safe_current = min(safe_current, safe_total)
+    rate = safe_current / elapsed if elapsed > 0.0 and safe_current > 0 else 0.0
+    remaining = max(0, safe_total - safe_current)
+    eta_seconds = remaining / rate if rate > 0.0 else 0.0
+    percent = 100.0 * safe_current / safe_total if safe_total else 100.0
+    suffix = f", {extra}" if extra else ""
+    logger.info(
+        "%s: %d/%d (%.1f%%, elapsed=%.1fs, rate=%.3f/s, ETA=%.1fmin%s)",
+        label,
+        safe_current,
+        safe_total,
+        percent,
+        elapsed,
+        rate,
+        eta_seconds / 60.0,
+        suffix,
+    )
+
+
 @contextmanager
 def stage(logger: logging.Logger, message: str) -> Iterator[None]:
     """Log bắt đầu và thời gian hoàn thành của một stage trong pipeline."""

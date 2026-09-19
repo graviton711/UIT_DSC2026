@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import time
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
@@ -9,6 +11,7 @@ import numpy as np
 
 from legal.chunking.metadata import metadata_match_score
 from legal.chunking.passage import best_passage
+from legal.utils.logging import get_logger, log_progress
 from legal.utils.models import Document
 from legal.utils.text import (
     _score_references,
@@ -32,6 +35,15 @@ FEATURE_NAMES = [
 ]
 
 _DOC_FEATURE_CACHE: dict[str, tuple] = {}
+LOGGER = get_logger("reranker")
+
+
+@dataclass(frozen=True)
+class PassageScoreBatch:
+    """Raw and sigmoid scores for passages in their original input order."""
+
+    raw_logits: np.ndarray
+    sigmoid_scores: np.ndarray
 
 
 def _doc_static_features(document: Document) -> tuple:
@@ -109,11 +121,28 @@ class TransformerReranker:
         self.batch_size = batch_size
         self.max_length = max_length
         model_path = str(model_path)
+        started = time.perf_counter()
+        LOGGER.info(
+            "Reranker init: model=%s, batch_size=%d, max_length=%d, cuda=%s, gpus=%d",
+            model_path,
+            batch_size,
+            max_length,
+            torch.cuda.is_available(),
+            torch.cuda.device_count() if torch.cuda.is_available() else 0,
+        )
+        tokenizer_started = time.perf_counter()
         self.tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+        LOGGER.info("Reranker tokenizer ready sau %.1fs", time.perf_counter() - tokenizer_started)
         load_kwargs: dict[str, Any] = {}
         if torch.cuda.is_available():
             load_kwargs["torch_dtype"] = torch.float16
         adapter_config = Path(model_path) / "adapter_config.json"
+        weights_started = time.perf_counter()
+        LOGGER.info(
+            "Reranker materialize weights: source=%s, peft_adapter=%s",
+            model_path,
+            adapter_config.exists(),
+        )
         if adapter_config.exists():
             try:
                 from peft import AutoPeftModelForSequenceClassification
@@ -126,9 +155,23 @@ class TransformerReranker:
             self.model = AutoModelForSequenceClassification.from_pretrained(
                 model_path, trust_remote_code=True, **load_kwargs
             )
+        LOGGER.info("Reranker weights materialized sau %.1fs", time.perf_counter() - weights_started)
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        move_started = time.perf_counter()
+        LOGGER.info("Reranker move model -> %s", self.device)
         self.model.to(self.device)
         self.model.eval()
+        memory = ""
+        if torch.cuda.is_available():
+            allocated = torch.cuda.memory_allocated(self.device) / (1024**3)
+            reserved = torch.cuda.memory_reserved(self.device) / (1024**3)
+            memory = f", cuda_allocated={allocated:.2f}GiB, cuda_reserved={reserved:.2f}GiB"
+        LOGGER.info(
+            "Reranker ready sau %.1fs (move=%.1fs%s)",
+            time.perf_counter() - started,
+            time.perf_counter() - move_started,
+            memory,
+        )
 
     def score(
         self, query: str, documents: list[Document], retrieval_scores: list[float]
@@ -141,9 +184,35 @@ class TransformerReranker:
         """Score các passage/chunk đã được chọn sẵn (bởi sparse index)."""
         return self._score_passages(query, passages)
 
+    def score_chunks_raw(self, query: str, passages: list[str]) -> np.ndarray:
+        """Return unmodified model logits in the supplied passage order.
+
+        D1 mining needs the latent score rather than a value reconstructed from
+        clipped sigmoid probabilities. Exceptions intentionally propagate so a
+        challenger can never fall back to sparse scores.
+        """
+
+        return self._score_passages_raw(query, passages)
+
+    def score_chunks_with_logits(
+        self, query: str, passages: list[str]
+    ) -> PassageScoreBatch:
+        """Return raw logits and legacy sigmoid scores from one model pass."""
+
+        raw_logits = self._score_passages_raw(query, passages)
+        return PassageScoreBatch(raw_logits=raw_logits, sigmoid_scores=_sigmoid(raw_logits))
+
     def _score_passages(self, query: str, passages: list[str]) -> np.ndarray:
-        scores: list[float] = []
-        for start in range(0, len(passages), self.batch_size):
+        return _sigmoid(self._score_passages_raw(query, passages))
+
+    def _score_passages_raw(self, query: str, passages: list[str]) -> np.ndarray:
+        logits_out: list[float] = []
+        total_batches = (len(passages) + self.batch_size - 1) // self.batch_size
+        started = time.perf_counter()
+        last_heartbeat = started
+        for batch_index, start in enumerate(
+            range(0, len(passages), self.batch_size), start=1
+        ):
             batch_passages = passages[start : start + self.batch_size]
             queries = [query] * len(batch_passages)
             encoded = self.tokenizer(
@@ -156,8 +225,19 @@ class TransformerReranker:
             ).to(self.device)
             with self.torch.inference_mode():
                 logits = self.model(**encoded).logits.reshape(-1).float().cpu().numpy()
-            scores.extend(_sigmoid(logits).tolist())
-        return np.asarray(scores, dtype=np.float32)
+            logits_out.extend(np.asarray(logits, dtype=np.float32).tolist())
+            now = time.perf_counter()
+            if now - last_heartbeat >= 60.0:
+                log_progress(
+                    LOGGER,
+                    "reranker batches",
+                    batch_index,
+                    total_batches,
+                    started,
+                    extra=f"passages={len(logits_out)}/{len(passages)}, device={self.device}",
+                )
+                last_heartbeat = now
+        return np.asarray(logits_out, dtype=np.float32)
 
 
 def _resolve_path(value: str | Path, project_root: str | Path | None) -> Path:

@@ -11,19 +11,24 @@ Chạy lệnh trên Kaggle VM T4 bằng `kaggle kernels push` (kernel_type=scrip
 Ctrl+C: kernel vẫn chạy ngầm. State ở `kaggle/.run-state.json`; chạy lại
 `run <step>` → poll tiếp (không push kernel mới), xóa state sau complete.
 
-Chain tự động từ reranker:
-`run-chain train-reranker --delay-seconds 30|60 [--run-id ID]`.
-Lệnh này chỉ gọi lại các step hiện có theo đúng thứ tự; các lệnh `run <step>`
-đơn lẻ không thay đổi.
-
 Chạy: `python scripts/kaggle_cli.py <cmd>` (Windows) hoặc `./scripts/kaggle.sh <cmd>`
-cmd: run <step> | resume | push-dataset <name> | pull-output | status | clear-state
+cmd: run <step> [--push-only] | run-chain [--from X --to Y] | run-d1-chain |
+     run-d1-semihard-chain | run-d2-chain |
+     push-dataset <name> | pull-output | status | clear-state
+
+Step chia 3 nhóm theo `STEP_GROUPS` (production chain chạy qua `run-chain`;
+qa/diagnostic chạy tay `run <step>`, trừ D1 isolated qua `run-d1-chain`).
+Chain chính thức (data → submission, T4×2):
+index-lexical → index-dense → retrieve-candidates → mine-pairs-v3 → train-reranker →
+eval-...-full (gate 1 + dump) → train-ltr → predict-ir-chunk-sparse-ltr-cross-full.
+Chi tiết: docs/kaggle_workflow.md.
 """
 
 from __future__ import annotations
 
 import base64
 import gzip
+import hashlib
 import io
 import json
 import os
@@ -41,6 +46,14 @@ from legal.utils.logging import get_logger, setup_logging
 
 logger = get_logger("kaggle")
 
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
 KAGGLE_DIR = ROOT / "kaggle"
 KERNEL_DIR = KAGGLE_DIR / "kernel"
 OUTPUT_DIR = KAGGLE_DIR / "output"
@@ -51,97 +64,19 @@ RUNTIME = Path(__file__).resolve().parent / "kaggle_runtime.py"
 KERNEL_SLUG_NAME = "legalir-runner"
 GPU = os.getenv("KAGGLE_GPU", "NvidiaTeslaT4")
 POLL_INTERVAL = 60
-CANCELLED_KERNEL_STATUSES = ("cancel_acknowledged", "cancelled", "canceled")
+KERNEL_OUTPUT_TIMEOUT = 600
 
 # module, args, timeout_h, use_gpu, mounts, push_dataset_name — args chạy nguyên vẹn như local.
 STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
-    "evaluate-sparse": (
+    "index-lexical": (
+        # Fit TF-IDF lexical index cho corpus. Bỏ qua nếu cache đã tồn tại.
+        # Push out-lexical (cache TF-IDF) cho các step sau mount.
         "ir",
-        "evaluate --config configs/legacy_sparse.yaml --override reranker.type=none",
-        3,
-        False,
-        ["data"],
-        None,
-    ),
-    "evaluate-sparse-candidates": (
-        "ir",
-        (
-            "evaluate-candidates --config configs/legacy_sparse.yaml "
-            "--override reranker.type=none "
-            "--cutoffs 5,10,20,30,40,50,60,80,100,150,250"
-        ),
-        3,
-        False,
-        ["data"],
-        None,
-    ),
-    "eval-candidates-dev": (
-        # Đo candidate Recall@K dev 500 — sparse-only vs hybrid RRF trong 1
-        # process (lexical/dense nạp 1 lần, script eval_candidates_dev.py).
-        # Trả lời: sparse-only @40 dev thật; trần cứu first-stage = 1-hybrid@40;
-        # vạch mục tiêu hybrid@80 (chỉ để so — không nâng candidate_k).
-        "ir",
-        "eval-candidates-dev --questions data/legalir/dev_500.json",
-        2,
-        True,
-        ["data", "out-index", "out-lexical"],
-        None,
-    ),
-    "mine-reranker-pairs": (
-        "ir",
-        "mine-negatives --config configs/legacy_sparse.yaml --output artifacts/training_pairs.jsonl",
+        "index-lexical --config configs/production.yaml",
         4,
         False,
         ["data"],
-        "out-pairs",
-    ),
-    "sweep-chunk-n": (
-        "ir",
-        "mine-negatives --config configs/legacy_sparse.yaml --sweep --max-questions 1000",
-        1,
-        False,
-        ["data"],
-        None,
-    ),
-    "benchmark-reranker": (
-        "ir",
-        (
-            "train-transformer --pairs artifacts/training_pairs.jsonl "
-            "--output artifacts/benchmarks/reranker-2048-b8 "
-            "--epochs 1 --max-length 2048 --batch-size 8 "
-            "--gradient-accumulation 2 --max-train-samples 1024 "
-            "--gradient-checkpointing --max-steps 30 --save-total-limit 1"
-        ),
-        1,
-        True,
-        ["out-pairs"],
-        None,
-    ),
-    "benchmark-reranker-b16": (
-        "ir",
-        (
-            "train-transformer --pairs artifacts/training_pairs.jsonl "
-            "--output artifacts/benchmarks/reranker-2048-b16 "
-            "--epochs 1 --max-length 2048 --batch-size 16 "
-            "--gradient-accumulation 1 --max-train-samples 1024 "
-            "--gradient-checkpointing --max-steps 30 --save-total-limit 1"
-        ),
-        1,
-        True,
-        ["out-pairs"],
-        None,
-    ),
-    "llm-fixer-smoke": (
-        # Smoke LLM fixer: 3 câu miss (157372 vintage / 50608 sibling /
-        # 115494 khung-con) + 2 control, Qwen3-1.7B thinking, 2 lượt đảo
-        # thứ tự — quyết định sống/chết lever trước khi chi tier-1 (~1h).
-        # out-rankings cung cấp dump + oof orders (champion 0.9343).
-        "ir",
-        "llm-fixer-smoke --k 20",
-        2,
-        True,
-        ["data", "out-rankings"],
-        None,
+        "out-lexical",
     ),
     "index-dense": (
         # Section production (retrieval.dense) — model/maxlen/batch khớp bộ
@@ -150,43 +85,33 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         "index-dense --config configs/production.yaml",
         3,
         True,
-        ["data"],
+        ["data", "out-lexical"],
         "out-index",
     ),
-    "index-dense-smoke": (
+    "retrieve-candidates": (
+        # Retrieve hybrid RRF top-40 docs × top-5 chunks (mirrors inference: rrf_fuse + MaxP chunk_k).
+        # Window = đúng cửa sổ serve (40 docs × 5 chunk/doc → 200/câu) để zero-shot phơi điểm yếu reranker.
         "ir",
-        (
-            "index-dense --config configs/legacy_sparse.yaml "
-            "--override retrieval.dense.enabled=true "
-            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
-            "--override retrieval.dense.weight=0.7 "
-            "--override retrieval.dense.max_length=512 "
-            "--override retrieval.dense.batch_size=64 "
-            "--limit 5000 --skip-store"
-        ),
-        3,
+        "retrieve-candidates --config configs/production.yaml",
+        4,
         True,
-        ["data"],
-        None,
+        ["data", "out-index", "out-lexical"],
+        "out-candidates",
     ),
-    "benchmark-reranker-b16-prod": (
+    "mine-pairs-v3": (
+        # Mine training pairs retrieval-based từ candidates — CPU.
+        # Không cần reranker scores (score-zeroshot chỉ là diagnostic tùy chọn).
         "ir",
-        (
-            "train-transformer --pairs artifacts/training_pairs_v3.jsonl "
-            "--output artifacts/benchmarks/reranker-b16-prod "
-            "--epochs 1 --max-length 2048 --batch-size 16 "
-            "--gradient-accumulation 1 --max-train-samples 1024 "
-            "--gradient-checkpointing --group-by-length --max-steps 30 "
-            "--save-total-limit 1"
-        ),
-        1,
-        True,
-        ["data", "out-pairs-v3"],
-        None,
+        "mine-pairs --config configs/production.yaml",
+        4,
+        False,
+        ["data", "out-candidates"],
+        "out-pairs-v3",
     ),
     "train-reranker": (
         # Hyperparams sống trong configs/production.yaml (dùng chung local) —
         # 2,351 steps = 1 epoch pairs v3 không dev; runtime 2.13h đo được.
+        # Mount out-pairs-v3 do step `mine-pairs-v3` push.
         "ir",
         "train-transformer --config configs/production.yaml",
         10,
@@ -194,536 +119,37 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-pairs-v3"],
         "out-reranker",
     ),
-    "train-reranker-micro": (
-        "ir",
-        (
-            "train-transformer --pairs artifacts/training_pairs_v3.jsonl "
-            "--output artifacts/models/reranker-lora-micro --max-length 2048 "
-            "--gradient-checkpointing --max-steps 844 --batch-size 16 "
-            "--gradient-accumulation 1 --save-steps 400 "
-            "--pos-per-question 1 --neg-hard-per-question 5 --neg-random-per-question 0"
-        ),
-        8,
-        True,
-        ["data", "out-pairs-v3"],
-        "out-reranker-micro",
-    ),
-    "eval-ir-reranker-dev": (
-        "ir",
-        (
-            "evaluate --config configs/legacy_sparse.yaml "
-            "--override reranker.type=transformer "
-            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
-            "--override reranker.candidate_k=40 "
-            "--override reranker.batch_size=4 "
-            "--override reranker.max_length=2048 "
-            "--override reranker.retrieval_blend=0.25 "
-            "--questions data/legalir/dev_500.json"
-        ),
-        3,
-        True,
-        ["data", "out-reranker-micro"],
-        None,
-    ),
-    "eval-ir-reranker-dev-maxp": (
-        "ir",
-        (
-            "evaluate --config configs/legacy_sparse.yaml "
-            "--override reranker.type=transformer "
-            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
-            "--override reranker.candidate_k=40 "
-            "--override reranker.batch_size=4 "
-            "--override reranker.max_length=2048 "
-            "--override reranker.retrieval_blend=0.25 "
-            "--override reranker.chunk_k=3 "
-            "--questions data/legalir/dev_500.json"
-        ),
-        3,
-        True,
-        ["data", "out-reranker-micro"],
-        None,
-    ),
-    "eval-ir-reranker-dev-maxp-hybrid": (
-        "ir",
-        (
-            "evaluate --config configs/legacy_hybrid.yaml "
-            "--override reranker.type=transformer "
-            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
-            "--override reranker.candidate_k=40 "
-            "--override reranker.batch_size=16 "
-            "--override reranker.max_length=2048 "
-            "--override reranker.retrieval_blend=0.25 "
-            "--override reranker.chunk_k=3 "
-            "--override retrieval.dense.enabled=true "
-            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
-            "--override retrieval.dense.fusion=rrf "
-            "--override retrieval.dense.max_length=512 "
-            "--parallel 2 "
-            "--questions data/legalir/dev_500.json"
-        ),
-        3,
-        True,
-        ["data", "out-index", "out-lexical", "out-reranker-micro"],
-        None,
-    ),
-    "eval-ir-reranker-dev-maxp-hybrid-smoke": (
-        "ir",
-        (
-            "evaluate --config configs/legacy_hybrid.yaml "
-            "--override reranker.type=transformer "
-            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
-            "--override reranker.candidate_k=40 "
-            "--override reranker.batch_size=16 "
-            "--override reranker.max_length=2048 "
-            "--override reranker.retrieval_blend=0.25 "
-            "--override reranker.chunk_k=3 "
-            "--override retrieval.dense.enabled=true "
-            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
-            "--override retrieval.dense.fusion=rrf "
-            "--override retrieval.dense.max_length=512 "
-            "--parallel 2 --max-questions 8 "
-            "--questions data/legalir/dev_500.json"
-        ),
-        3,
-        True,
-        ["data", "out-index", "out-lexical", "out-reranker-micro"],
-        None,
-    ),
-    "debug-dense-fusion": (
-        "ir",
-        (
-            "debug-dense-fusion --config configs/legacy_sparse.yaml "
-            "--override reranker.type=transformer "
-            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
-            "--override reranker.candidate_k=40 "
-            "--override reranker.batch_size=16 "
-            "--override reranker.max_length=2048 "
-            "--override reranker.retrieval_blend=0.25 "
-            "--override reranker.chunk_k=3 "
-            "--override retrieval.dense.enabled=true "
-            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
-            "--override retrieval.dense.weight=0.7 "
-            "--override retrieval.dense.max_length=512 "
-            "--questions data/legalir/dev_500.json "
-            "--num-questions 200 "
-            "--output artifacts/debug_dense_fusion.txt"
-        ),
-        3,
-        True,
-        ["data", "out-index", "out-lexical", "out-reranker-micro"],
-        None,
-    ),
-    "audit-ir-dev": (
-        "ir",
-        (
-            "audit --config configs/legacy_sparse.yaml "
-            "--override reranker.type=transformer "
-            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
-            "--override reranker.candidate_k=40 "
-            "--override reranker.batch_size=4 "
-            "--override reranker.max_length=2048 "
-            "--override reranker.retrieval_blend=0.25 "
-            "--questions data/legalir/dev_500.json "
-            "--output artifacts/audit "
-            "--sample-non-gold 30 --sample-gold-chunks 50"
-        ),
-        3,
-        True,
-        ["data", "out-reranker-micro"],
-        None,
-    ),
-    "audit-ir-reranker-dev-maxp-hybrid": (
-        "ir",
-        (
-            "audit --config configs/legacy_hybrid.yaml "
-            "--override reranker.type=transformer "
-            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
-            "--override reranker.candidate_k=40 "
-            "--override reranker.batch_size=16 "
-            "--override reranker.max_length=2048 "
-            "--override reranker.retrieval_blend=0.25 "
-            "--override reranker.chunk_k=3 "
-            "--override retrieval.dense.enabled=true "
-            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
-            "--override retrieval.dense.fusion=rrf "
-            "--override retrieval.dense.max_length=512 "
-            "--questions data/legalir/dev_500.json "
-            "--output artifacts/audit_maxp_hybrid "
-            "--sample-non-gold 30 --sample-gold-chunks 50"
-        ),
-        3,
-        True,
-        ["data", "out-index", "out-lexical", "out-reranker-micro"],
-        None,
-    ),
-    "audit-ir-dev-ltr": (
-        # Re-audit dev 500 dưới ĐÚNG config submission 0.9277 (chunk_k=5 + LTR)
-        # — bản đồ miss còn lại (outside / rank_6_20 / rank_21_40) thay số
-        # pre-LTR 26/08 đã stale, quyết định lever kế (scorer vs candidates).
-        "ir",
-        (
-            "audit --config configs/legacy_hybrid.yaml "
-            "--override reranker.type=transformer "
-            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
-            "--override reranker.candidate_k=40 "
-            "--override reranker.batch_size=16 "
-            "--override reranker.max_length=2048 "
-            "--override reranker.retrieval_blend=0.25 "
-            "--override reranker.chunk_k=5 "
-            "--override reranker.ltr_model=artifacts/ltr_rerank.txt "
-            "--override retrieval.dense.enabled=true "
-            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
-            "--override retrieval.dense.fusion=rrf "
-            "--override retrieval.dense.max_length=512 "
-            "--questions data/legalir/dev_500.json "
-            "--output artifacts/audit_ltr "
-            "--sample-non-gold 30 --sample-gold-chunks 50"
-        ),
-        3,
-        True,
-        ["data", "out-index", "out-lexical", "out-reranker-micro", "out-rankings"],
-        None,
-    ),
-    "bench-dense-pool": (
-        "ir",
-        (
-            "bench-dense-pool --config configs/legacy_sparse.yaml "
-            "--questions data/legalir/dev_500.json "
-            "--model AITeamVN/Vietnamese_Embedding_v2 "
-            "--top-chunks 200 --batch-size 64 --max-seq 512 "
-            "--output artifacts/bench_dense.json"
-        ),
-        3,
-        True,
-        ["data"],
-        None,
-    ),
-    "predict-ir-sparse": (
-        "ir",
-        "predict --config configs/legacy_sparse.yaml --override reranker.type=none",
-        3,
-        False,
-        ["data"],
-        None,
-    ),
-    "predict-ir": (
-        "ir",
-        "predict --config configs/legacy_hybrid.yaml --override reranker.type=none",
-        8,
-        True,
-        ["data", "out-index", "out-lexical"],
-        None,
-    ),
-    "predict-ir-rerank": (
-        "ir",
-        (
-            "predict --config configs/legacy_sparse.yaml "
-            "--override reranker.type=transformer "
-            "--override reranker.model_path=artifacts/models/reranker-lora "
-            "--override reranker.candidate_k=40 "
-            "--override reranker.batch_size=4 "
-            "--override reranker.max_length=2048 "
-            "--override reranker.retrieval_blend=0.25"
-        ),
-        8,
-        True,
-        ["data", "out-reranker"],
-        None,
-    ),
-    "predict-ir-rerank-micro": (
-        "ir",
-        (
-            "predict --config configs/legacy_sparse.yaml "
-            "--override reranker.type=transformer "
-            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
-            "--override reranker.candidate_k=40 "
-            "--override reranker.batch_size=4 "
-            "--override reranker.max_length=2048 "
-            "--override reranker.retrieval_blend=0.25"
-        ),
-        8,
-        True,
-        ["data", "out-reranker-micro"],
-        None,
-    ),
-    "predict-ir-rerank-micro-maxp": (
-        "ir",
-        (
-            "predict --config configs/legacy_sparse.yaml "
-            "--override reranker.type=transformer "
-            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
-            "--override reranker.candidate_k=40 "
-            "--override reranker.batch_size=16 "
-            "--override reranker.max_length=2048 "
-            "--override reranker.retrieval_blend=0.25 "
-            "--override reranker.chunk_k=3 "
-            "--parallel 2"
-        ),
-        8,
-        True,
-        ["data", "out-index", "out-lexical", "out-reranker-micro"],
-        None,
-    ),
-    "predict-ir-rerank-micro-maxp-chunkk5": (
-        "ir",
-        (
-            "predict --config configs/legacy_sparse.yaml "
-            "--override reranker.type=transformer "
-            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
-            "--override reranker.candidate_k=40 "
-            "--override reranker.batch_size=16 "
-            "--override reranker.max_length=2048 "
-            "--override reranker.retrieval_blend=0.25 "
-            "--override reranker.chunk_k=5 "
-            "--parallel 2"
-        ),
-        8,
-        True,
-        ["data", "out-index", "out-lexical", "out-reranker-micro"],
-        None,
-    ),
-    "eval-ir-reranker-dev-maxp-hybrid-chunkk5": (
-        "ir",
-        (
-            "evaluate --config configs/legacy_hybrid.yaml "
-            "--override reranker.type=transformer "
-            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
-            "--override reranker.candidate_k=40 "
-            "--override reranker.batch_size=16 "
-            "--override reranker.max_length=2048 "
-            "--override reranker.retrieval_blend=0.25 "
-            "--override reranker.chunk_k=5 "
-            "--override retrieval.dense.enabled=true "
-            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
-            "--override retrieval.dense.fusion=rrf "
-            "--override retrieval.dense.max_length=512 "
-            "--parallel 2 "
-            "--questions data/legalir/dev_500.json"
-        ),
-        3,
-        True,
-        ["data", "out-index", "out-lexical", "out-reranker-micro"],
-        None,
-    ),
     "eval-ir-reranker-dev-maxp-hybrid-chunkk5-full": (
-        # Gate 1 cho full-v3-sạch (2,351 steps = 1 epoch): config production (reranker)
-        # (adapter reranker-lora + chunk_k=5 + dense rrf — mirrors mốc 0.9067).
-        # --rankings-out ghi dump 6 scores×40 candidates cùng kernel (bài học
-        # 02/09: đừng sót kernel dump riêng) — tên file RIÊNG, không đè
-        # rankings_dev_full.json (dump champion v3) nếu gate FAIL.
+        # Gate 1 + dump champion trong cùng kernel (config production = adapter
+        # full-v3): eval dev 500 pre-LTR + dump 6 scores×40 candidates với TÊN
+        # CHUẨN rankings_dev_full.json — dump luôn sinh bởi adapter full-v3,
+        # khớp phân phối predict (bài học 02/09: dump micro + predict full là
+        # lệch phân phối). Tự push out-rankings cho train-ltr.
         "ir",
         (
             "evaluate --config configs/production.yaml "
-            "--rankings-out artifacts/rankings_dev_full_v3full.json "
-            "--parallel 2 "
-            "--questions data/legalir/dev_500.json"
-        ),
-        3,
-        True,
-        ["data", "out-index", "out-lexical", "out-reranker"],
-        None,
-    ),
-    "dump-rankings-dev": (
-        # Dump rankings ĐẦY ĐỦ 6 scores/doc cho 500 câu dev (config tốt nhất
-        # chunk_k=5) → push out-rankings — đầu vào cho step train-ltr.
-        "ir",
-        (
-            "evaluate --config configs/legacy_hybrid.yaml "
-            "--override reranker.type=transformer "
-            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
-            "--override reranker.candidate_k=40 "
-            "--override reranker.batch_size=16 "
-            "--override reranker.max_length=2048 "
-            "--override reranker.retrieval_blend=0.25 "
-            "--override reranker.chunk_k=5 "
-            "--override retrieval.dense.enabled=true "
-            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
-            "--override retrieval.dense.fusion=rrf "
-            "--override retrieval.dense.max_length=512 "
-            "--parallel 2 "
             "--rankings-out artifacts/rankings_dev_full.json "
+            "--parallel 2 "
             "--questions data/legalir/dev_500.json"
         ),
         3,
         True,
-        ["data", "out-index", "out-lexical", "out-reranker-micro"],
+        # out-lexical: cache TF-IDF — skip fit ~10-12'/shard.
+        # out-rankings: mount để push pass-through full content (fix 14/09 —
+        # không mount thì push version mới LÀM RƠI booster/oof của train-ltr).
+        ["data", "out-index", "out-reranker", "out-lexical", "out-rankings"],
         "out-rankings",
     ),
-    "dump-rankings-dev-chunk-dense": (
-        # Dump rankings 500 câu dev dưới chunk_selection=dense (eval ĐẠT gate
-        # +0.6: 0.9127 vs 0.9067) — đầu vào train LTR v2 (booster mới).
-        # KHÔNG push out-rankings: dataset đó do local push-dataset quản —
-        # kernel thiếu ltr_rerank.txt (booster train local SAU dump).
-        # KHÔNG --max-questions (dump phải đủ 500 — v35 Smoke dump 8 câu đè
-        # production dump local, restore từ backup *_sparse).
-        "ir",
-        (
-            "evaluate --config configs/legacy_hybrid.yaml "
-            "--override reranker.type=transformer "
-            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
-            "--override reranker.candidate_k=40 "
-            "--override reranker.batch_size=16 "
-            "--override reranker.max_length=2048 "
-            "--override reranker.retrieval_blend=0.25 "
-            "--override reranker.chunk_k=5 "
-            "--override reranker.chunk_selection=dense "
-            "--override retrieval.dense.enabled=true "
-            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
-            "--override retrieval.dense.fusion=rrf "
-            "--override retrieval.dense.max_length=512 "
-            "--parallel 2 "
-            "--rankings-out artifacts/rankings_dev_full.json "
-            "--questions data/legalir/dev_500.json"
-        ),
-        3,
-        True,
-        ["data", "out-index", "out-lexical", "out-reranker-micro"],
-        None,
-    ),
     "train-ltr": (
-        # LTR combiner - LightGBM OOF 5-fold tr�n rankings dump (CPU kernel,
-        # kh�ng t?n quota GPU). In gain paired vs baseline ngay cu?i log.
-        # Params trong configs/production.yaml (dùng chung local).
+        # LTR combiner - LightGBM OOF 5-fold trên rankings dump (CPU kernel,
+        # không tốn quota GPU). Push out-rankings (bao gồm booster mới)
+        # để predict-ir-chunk-sparse-ltr-cross-full mount.
         "ir",
         "train-ltr --config configs/production.yaml",
         3,
         False,
         ["data", "out-rankings"],
-        None,
-    ),
-    "eval-ir-reranker-dev-maxp-chunkk5-ltr-smoke": (
-        # Smoke LTR: 8 câu, không push — kiểm chứng nạp booster + rescore
-        # head-40 chạy trơn trước khi chi 3h kernel eval full.
-        "ir",
-        (
-            "evaluate --config configs/legacy_hybrid.yaml "
-            "--override reranker.type=transformer "
-            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
-            "--override reranker.candidate_k=40 "
-            "--override reranker.batch_size=16 "
-            "--override reranker.max_length=2048 "
-            "--override reranker.retrieval_blend=0.25 "
-            "--override reranker.chunk_k=5 "
-            "--override reranker.ltr_model=artifacts/ltr_rerank.txt "
-            "--override retrieval.dense.enabled=true "
-            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
-            "--override retrieval.dense.fusion=rrf "
-            "--override retrieval.dense.max_length=512 "
-            "--parallel 2 "
-            "--max-questions 8 "
-            "--questions data/legalir/dev_500.json"
-        ),
-        3,
-        True,
-        ["data", "out-index", "out-lexical", "out-reranker-micro", "out-rankings"],
-        None,
-    ),
-    "eval-ir-reranker-dev-maxp-chunkk5-ltr": (
-        # Eval dev 500 câu với LTR combiner — so paired với eval chunkk5
-        # (0.9067) cùng config dump (dense rrf bật, reranker-lora-micro).
-        "ir",
-        (
-            "evaluate --config configs/legacy_hybrid.yaml "
-            "--override reranker.type=transformer "
-            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
-            "--override reranker.candidate_k=40 "
-            "--override reranker.batch_size=16 "
-            "--override reranker.max_length=2048 "
-            "--override reranker.retrieval_blend=0.25 "
-            "--override reranker.chunk_k=5 "
-            "--override reranker.ltr_model=artifacts/ltr_rerank.txt "
-            "--override retrieval.dense.enabled=true "
-            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
-            "--override retrieval.dense.fusion=rrf "
-            "--override retrieval.dense.max_length=512 "
-            "--parallel 2 "
-            "--questions data/legalir/dev_500.json"
-        ),
-        3,
-        True,
-        ["data", "out-index", "out-lexical", "out-reranker-micro", "out-rankings"],
-        None,
-    ),
-    "eval-ir-chunk-dense": (
-        # MaxP chọn top-k passage/doc theo DENSE thay vì sparse
-        # (reranker.chunk_selection=dense) — đánh bucket C (chunk-selection
-        # failure ~30% blockers). Dense chunks trùng khớp 1:1 lexical chunks
-        # (production dense thừa kế chunking lexical) → mapping identity.
-        # Mirror eval chunkk5 (0.9067) — paired, KHÔNG LTR.
-        "ir",
-        (
-            "evaluate --config configs/legacy_hybrid.yaml "
-            "--override reranker.type=transformer "
-            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
-            "--override reranker.candidate_k=40 "
-            "--override reranker.batch_size=16 "
-            "--override reranker.max_length=2048 "
-            "--override reranker.retrieval_blend=0.25 "
-            "--override reranker.chunk_k=5 "
-            "--override reranker.chunk_selection=dense "
-            "--override retrieval.dense.enabled=true "
-            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
-            "--override retrieval.dense.fusion=rrf "
-            "--override retrieval.dense.max_length=512 "
-            "--parallel 2 "
-            "--questions data/legalir/dev_500.json"
-        ),
-        3,
-        True,
-        ["data", "out-index", "out-lexical", "out-reranker-micro"],
-        None,
-    ),
-    "predict-ir-rerank-micro-maxp-chunkk5-ltr": (
-        # Predict test với LTR combiner — bật dense rrf để ĐÚNG phân phối lúc
-        # train (dense_score phải biến thiên như trong rankings dump, nếu tắt
-        # dense thì dense_score all-zero → model rơi nhầm nhánh "dense thấp").
-        "ir",
-        (
-            "predict --config configs/legacy_hybrid.yaml "
-            "--override reranker.type=transformer "
-            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
-            "--override reranker.candidate_k=40 "
-            "--override reranker.batch_size=16 "
-            "--override reranker.max_length=2048 "
-            "--override reranker.retrieval_blend=0.25 "
-            "--override reranker.chunk_k=5 "
-            "--override reranker.ltr_model=artifacts/ltr_rerank.txt "
-            "--override retrieval.dense.enabled=true "
-            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
-            "--override retrieval.dense.fusion=rrf "
-            "--override retrieval.dense.max_length=512 "
-            "--parallel 2"
-        ),
-        8,
-        True,
-        ["data", "out-index", "out-lexical", "out-reranker-micro", "out-rankings"],
-        None,
-    ),
-    "predict-ir-chunk-sparse-ltr-cross": (
-        # Predict test với booster v3 (6 cross-candidate hierarchy features,
-        # OOF 0.9477 dev — +0.71 vs v1) — pipeline giữ nguyên sparse-selection,
-        # chỉ đổi booster. out-rankings mới phải chứa ltr_rerank_cross_sparse.txt.
-        "ir",
-        (
-            "predict --config configs/legacy_hybrid.yaml "
-            "--override reranker.type=transformer "
-            "--override reranker.model_path=artifacts/models/reranker-lora-micro "
-            "--override reranker.candidate_k=40 "
-            "--override reranker.batch_size=16 "
-            "--override reranker.max_length=2048 "
-            "--override reranker.retrieval_blend=0.25 "
-            "--override reranker.chunk_k=5 "
-            "--override reranker.ltr_model=artifacts/ltr_rerank_cross_sparse.txt "
-            "--override retrieval.dense.enabled=true "
-            "--override retrieval.dense.model=AITeamVN/Vietnamese_Embedding_v2 "
-            "--override retrieval.dense.fusion=rrf "
-            "--override retrieval.dense.max_length=512 "
-            "--parallel 2"
-        ),
-        8,
-        True,
-        ["data", "out-index", "out-lexical", "out-reranker-micro", "out-rankings"],
-        None,
+        "out-rankings",
     ),
     "predict-ir-chunk-sparse-ltr-cross-full": (
         # Submission full-v3-sạch: adapter reranker-lora (1 epoch, dev pre-LTR
@@ -737,12 +163,144 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-index", "out-lexical", "out-reranker", "out-rankings"],
         None,
     ),
+    "prepare-sft": (
+        # CPU — chuẩn bị SFT JSONL từ train.json cho LoRA generator.
+        # Output: artifacts/task2/sft.jsonl (không push dataset, đủ cho
+        # train-generator chạy tiếp trong cùng kernel hoặc step sau).
+        "qa",
+        "prepare-sft --config configs/qa.yaml",
+        1,
+        False,
+        ["data"],
+        None,
+    ),
+    "train-generator": (
+        # T4 — fine-tune LoRA Qwen3-1.7B generator trên SFT JSONL.
+        # Input: artifacts/task2/sft.jsonl (từ prepare-sft).
+        # Output: artifacts/models/qa-lora/ → push out-qa-generator.
+        "qa",
+        "train-generator --config configs/qa.yaml",
+        8,
+        True,
+        ["data"],
+        "out-qa-generator",
+    ),
     "predict-qa": (
+        # T4 — predict Task 2, tạo submission.zip.
+        # Input: data + model (từ out-qa-generator mount hoặc local).
         "qa",
         "predict --config configs/qa.yaml",
         8,
         True,
-        ["data"],
+        ["data", "out-qa-generator"],
+        None,
+    ),
+    "score-zeroshot": (
+        # Zero-shot bge-reranker-v2-m3 score on candidates — GPU T4.
+        # Dùng DataParallel khi 2×T4 (tăng ~1.7× throughput với 200/câu).
+        # Mount out-lexical để DataParallel engine không cần extra logic shard.
+        "ir",
+        "score-zeroshot --config configs/production.yaml",
+        4,
+        True,
+        ["data", "out-candidates"],
+        "out-scores",
+    ),
+    "d1-mini-train": (
+        # Isolated D1-v2 experiment. Local no-GPU preflight must pass before
+        # this step can be launched. Inside the step, Phase A must pass before
+        # paired D0/D1-v2 400-step training. No production artifact is mutated.
+        "ir",
+        (
+            "d1-mini-train --config configs/production.yaml "
+            "--run-id v2-rc-safeband-mini --mini-train-queries 512 "
+            "--shadow-queries 512 --max-steps 400"
+        ),
+        5,
+        True,
+        ["data", "out-index", "out-lexical"],
+        None,
+    ),
+    "d1-semihard-mini": (
+        # Paired D0 vs frozen uniform ranks 6--40 semi-hard policy.  The local
+        # 300-label audit is a launch preflight only and is never mounted into
+        # the trainer or used as training data.
+        "ir",
+        (
+            "d1-semihard-mini --config configs/production.yaml "
+            "--run-id sh6-40-mini --mini-train-queries 512 "
+            "--shadow-queries 256 --max-steps 0"
+        ),
+        5,
+        True,
+        ["data", "out-index", "out-lexical"],
+        None,
+    ),
+    "d2-grouped-mini": (
+        # D2 objective-only ablation.  Consumes the exact frozen D1-C v40
+        # pairs/shadow candidates, trains fresh grouped-BCE and grouped-LCE
+        # arms, then evaluates both.  No retrieval or mining is repeated.
+        "ir",
+        (
+            "d2-grouped-mini --config configs/production.yaml "
+            "--input-root artifacts/d2_inputs --run-id grouped-objective-mini"
+        ),
+        5,
+        True,
+        ["d1-c-v40"],
+        None,
+    ),
+    "d1-pool80-score": (
+        # Exploratory score-only D1-v3 diagnostic. Reuses the exact v36 D0
+        # adapter/query population, doubles only candidate_k, and cannot train.
+        "ir",
+        (
+            "d1-pool80-score --config configs/production.yaml "
+            "--run-id pool80-score --candidate-k 80"
+        ),
+        4,
+        True,
+        ["data", "out-index", "out-lexical", "d1-v36"],
+        None,
+    ),
+    
+    "audit-ir-dev-ltr": (
+        # Re-audit dev 500 dưới ĐÚNG pipeline production (adapter full-v3 + LTR
+        # booster) — bản đồ miss còn lại (outside / rank_6_20 / rank_21_40) để
+        # quyết định lever kế tiếp. Config production.yaml dùng chung local.
+        "ir",
+        (
+            "audit --config configs/production.yaml "
+            "--questions data/legalir/dev_500.json "
+            "--output artifacts/audit_ltr "
+            "--sample-non-gold 30 --sample-gold-chunks 50"
+        ),
+        3,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker", "out-rankings"],
+        None,
+    ),
+    "train-ltr-tune": (
+        # One-shot tune + final (CPU): random search 60 trials hyperparams
+        # (objective/rounds/lr/leaves/min_data/fractions/reg) trên OOF-honest,
+        # adopt gate +0.3 & lost<=6. Fail → giữ booster cũ, chỉ ghi tune report.
+        # Đậu → drop-in booster + fold models ensemble (dormant) + params json.
+        "ir",
+        "tune-ltr --config configs/production.yaml --trials 60",
+        3,
+        False,
+        ["data", "out-rankings"],
+        "out-rankings",
+    ),
+    "check-ensemble-oof": (
+        # Kiểm chứng ensemble (CPU, push None — chỉ đọc): repeated-CV seeds
+        # mới với best params + fold-agreement trên folds đã ship. Chạy sau
+        # clear-state để không tranh tracking (predict manual pull).
+        "ir",
+        "check-ensemble-oof --config configs/production.yaml",
+        3,
+        False,
+        ["data", "out-rankings"],
         None,
     ),
     "migrate-datasets": (
@@ -757,82 +315,190 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     ),
 }
 
+# Vong doi tung step: chain = run-chain chay; qa = Task 2; diagnostic = chay tay.
+STEP_GROUPS: dict[str, str] = {
+    "index-lexical": "chain",
+    "index-dense": "chain",
+    "retrieve-candidates": "chain",
+    "mine-pairs-v3": "chain",
+    "train-reranker": "chain",
+    "eval-ir-reranker-dev-maxp-hybrid-chunkk5-full": "chain",
+    "train-ltr": "chain",
+    "predict-ir-chunk-sparse-ltr-cross-full": "chain",
+    "prepare-sft": "qa",
+    "train-generator": "qa",
+    "predict-qa": "qa",
+    "score-zeroshot": "diagnostic",
+    "d1-mini-train": "diagnostic",
+    "d1-semihard-mini": "diagnostic",
+    "d2-grouped-mini": "diagnostic",
+    "d1-pool80-score": "diagnostic",
+    
+    "audit-ir-dev-ltr": "diagnostic",
+    "train-ltr-tune": "diagnostic",
+    "check-ensemble-oof": "diagnostic",
+    "migrate-datasets": "diagnostic",
+}
+
+CHAIN = [name for name, group in STEP_GROUPS.items() if group == "chain"]
+D1_CHAIN = ["index-lexical", "index-dense", "d1-mini-train"]
+D1_SEMIHARD_CHAIN = ["index-lexical", "index-dense", "d1-semihard-mini"]
+D2_CHAIN = ["d2-grouped-mini"]
+
 # name → (slug, [thư mục nguồn local]) — nguồn được copy vào staging khi push.
+def _lexical_caches() -> list[Path]:
+    """Cache TF-IDF full corpus cho out-lexical — resolve bằng glob thay vì
+    hardcode fingerprint (corpus đổi → fingerprint đổi). Chọn file LỚN NHẤT:
+    cache production (~1.5GB) phân biệt rõ với cache smoke/subset (~33MB).
+    Mirror: kaggle_runtime._lexical_cache_sources (kernel push cùng nội dung)."""
+    caches = (ROOT / "artifacts" / "dense_cache").glob("lexical_*.joblib")
+    ordered = sorted(caches, key=lambda path: path.stat().st_size, reverse=True)
+    return ordered[:1]
+
+
 DATASETS: dict[str, tuple[str, list[Path]]] = {
     "data": ("legalir-data", [ROOT / "data" / "legalir", ROOT / "data" / "legalqa"]),
-    "out-index": ("legalir-out-index", [ROOT / "data" / "out" / "index"]),
-    "out-pairs": ("legalir-out-pairs", [ROOT / "data" / "out" / "pairs"]),
+    # Nguồn local = vị trí THẬT của artifact sau pull (trước đây trỏ data/out/*
+    # đã bị dọn → push-dataset stage dataset rỗng). Layout khớp kernel push:
+    # out-index (dense_cache + index), out-reranker (models/reranker-lora*).
+    "out-index": (
+        "legalir-out-index",
+        [ROOT / "artifacts" / "dense_cache"],
+    ),
     "out-pairs-v3": (
         "legalir-out-pairs-v3",
+        [ROOT / "artifacts" / "training_pairs_v3.jsonl"],
+    ),
+    "out-reranker": ("legalir-out-reranker", [ROOT / "artifacts" / "models"]),
+    "out-qa-generator": ("legalir-out-qa-generator", [ROOT / "artifacts" / "models"]),
+    "out-lexical": ("legalir-out-lexical", _lexical_caches()),
+    "out-candidates": (
+        "legalir-out-candidates",
+        [ROOT / "artifacts" / "candidates_top40.jsonl"],
+    ),
+    "out-scores": (
+        "legalir-out-scores",
+        [ROOT / "artifacts" / "reranker_scores.jsonl"],
+    ),
+    "d1-v36": (
+        "legalir-d1-v36-calibration",
         [
-            ROOT / "data" / "out" / "pairs-v3" / "training_pairs_v3.jsonl",
-            ROOT / "data" / "out" / "pairs-v3" / "training_pairs_v3_full.jsonl",
+            ROOT
+            / "artifacts"
+            / "challengers"
+            / "d1-local-20260917-kaggle-mini"
+            / "models"
+            / "d0-local-smoke-incumbent",
+            ROOT
+            / "artifacts"
+            / "challengers"
+            / "d1-local-20260917-kaggle-mini"
+            / "training_pairs_d0.jsonl",
+            ROOT
+            / "artifacts"
+            / "challengers"
+            / "d1-local-20260917-kaggle-mini"
+            / "run_manifest.json",
+            ROOT
+            / "artifacts"
+            / "challengers"
+            / "d1-v2-rc-safeband-20260917-human-adjudicated-grid-20260918"
+            / "risk_model.json",
+            ROOT
+            / "artifacts"
+            / "challengers"
+            / "d1-v2-rc-safeband-20260917-human-adjudicated-grid-20260918"
+            / "threshold_grid.json",
+            ROOT
+            / "artifacts"
+            / "challengers"
+            / "d1-v2-rc-safeband-20260917-human-adjudicated-grid-20260918"
+            / "calibration_adjudications.jsonl",
         ],
     ),
-    "out-reranker": ("legalir-out-reranker", [ROOT / "data" / "out" / "reranker"]),
-    "out-reranker-micro": (
-        "legalir-out-reranker-micro",
-        [ROOT / "data" / "out" / "reranker-micro"],
-    ),
-    "out-lexical": (
-        "legalir-out-lexical",
-        [ROOT / "artifacts" / "dense_cache" / "lexical_71156fdaa93cd68f3bfc.joblib"],
+    "d1-c-v40": (
+        "legalir-d1-c-v40-frozen",
+        [
+            ROOT
+            / "artifacts"
+            / "challengers"
+            / "d1-c-semihard-6-40-20260918-sh6-40-mini"
+            / name
+            for name in (
+                "training_pairs_d1.jsonl",
+                "candidate_manifest_shadow.json",
+                "scored_manifest_shadow_d1.json",
+                "local_metrics.json",
+                "run_manifest.json",
+            )
+        ],
     ),
     "out-rankings": (
         "legalir-out-rankings",
         [
             ROOT / "artifacts" / "rankings_dev_full.json",
-            ROOT / "artifacts" / "ltr_rerank.txt",
-            ROOT / "artifacts" / "ltr_rerank_cross_sparse.txt",
             ROOT / "artifacts" / "ltr_rerank_cross_fullv3.txt",
-            ROOT / "artifacts" / "ltr_oof_orders.json",
+            ROOT / "artifacts" / "ltr_tune_report.json",
+            ROOT / "artifacts" / "ltr_tune_best.json",
+            ROOT / "artifacts" / "ltr_ensemble_fullv3",
         ],
     ),
 }
 
 
+# Title chuẩn theo dataset — mirror kaggle_runtime.push_dataset (fix 14/09:
+# local push trước đây title generic `LegalIR {name}`, lệch titles kernel).
+# Guard 6-50 ký tự fail-sớm ở local thay vì server reject.
+DATASET_TITLES: dict[str, str] = {
+    "out-index": "LegalIR out-index (dense)",
+    "out-rankings": "LegalIR out-rankings",
+    "out-pairs-v3": "LegalIR reranker training pairs v3",
+    "out-reranker": "LegalIR reranker full-v3 (LoRA)",
+    "out-qa-generator": "LegalIR QA generator (LoRA Qwen3-1.7B)",
+    "out-candidates": "LegalIR candidates top-40",
+    "out-scores": "LegalIR reranker zero-shot scores",
+    "d1-v36": "LegalIR D1 v36 frozen calibration inputs",
+    "d1-c-v40": "LegalIR D1-C v40 frozen D2 inputs",
+}
+
+
 # File sản phẩm bắt buộc theo step — finish_run assert sau pull để lỗi kiểu
 # v14 (kernel exit 0 nhưng thiếu model do _MOUNT_SKIP) không lọt qua âm thầm.
+# Adapter LoRA là thư mục — khóa bằng adapter_config.json (is_file) thay vì dir.
 REQUIRED_OUTPUTS: dict[str, tuple[str, ...]] = {
-    "dump-rankings-dev": ("artifacts/rankings_dev_full.json",),
-    "dump-rankings-dev-chunk-dense": ("artifacts/rankings_dev_full.json",),
-    "dump-rankings-dev-smoke": ("artifacts/rankings_dev_full.json",),
-    "train-ltr": ("artifacts/ltr_rerank.txt",),
-    "eval-candidates-dev": ("artifacts/candidates_dev.json",),
-    "audit-ir-dev-ltr": ("artifacts/audit_ltr/report.json",),
-}
-
-
-# Chain orchestration chỉ kiểm tra các sản phẩm local sau khi `cmd_run` đã
-# pull output. Không thêm các output này vào REQUIRED_OUTPUTS để giữ nguyên
-# hành vi của các lệnh `run <step>` đơn lẻ.
-CHAIN_STEPS: dict[str, tuple[str, ...]] = {
-    "train-reranker": (
-        "train-reranker",
-        "eval-ir-reranker-dev-maxp-hybrid-chunkk5-full",
-        "train-ltr",
-        "predict-ir-chunk-sparse-ltr-cross-full",
-    ),
-}
-
-CHAIN_LOCAL_OUTPUTS: dict[str, tuple[str, ...]] = {
-    "train-reranker": ("artifacts/models/reranker-lora/adapter_model.safetensors",),
-    "eval-ir-reranker-dev-maxp-hybrid-chunkk5-full": (
-        "artifacts/rankings_dev_full.json",
-    ),
+    "mine-pairs-v3": ("artifacts/training_pairs_v3.jsonl",),
+    "train-reranker": ("artifacts/models/reranker-lora/adapter_config.json",),
+    "eval-ir-reranker-dev-maxp-hybrid-chunkk5-full": ("artifacts/rankings_dev_full.json",),
+    # production.yaml ltr.save_model — booster champion fullv3 (không phải ltr_rerank.txt cũ)
     "train-ltr": ("artifacts/ltr_rerank_cross_fullv3.txt",),
-    "predict-ir-chunk-sparse-ltr-cross-full": (
-        "submissions/ir/submission.json",
-        "submissions/ir/submission.zip",
+    "train-ltr-tune": ("artifacts/ltr_tune_report.json",),
+    "check-ensemble-oof": ("artifacts/ensemble_check_report.json",),
+    
+    "retrieve-candidates": ("artifacts/candidates_top40.jsonl",),
+    "score-zeroshot": ("artifacts/reranker_scores.jsonl",),
+    "d1-mini-train": (
+        "artifacts/challengers/d1-v2-rc-safeband-20260917-v2-rc-safeband-mini/run_manifest.json",
+        "artifacts/challengers/d1-v2-rc-safeband-20260917-v2-rc-safeband-mini/local_metrics.json",
+        "artifacts/challengers/d1-v2-rc-safeband-20260917-v2-rc-safeband-mini/training_pairs_d1.jsonl",
     ),
-}
-
-# Các step này tự publish output trong kernel; train-ltr là ngoại lệ và được
-# push local bằng cmd_push_dataset sau khi output đã được pull/kiểm tra.
-CHAIN_DATASET_OUTPUTS: dict[str, str] = {
-    "train-reranker": "out-reranker",
-    "eval-ir-reranker-dev-maxp-hybrid-chunkk5-full": "out-rankings",
-    "train-ltr": "out-rankings",
+    "d1-semihard-mini": (
+        "artifacts/challengers/d1-c-semihard-6-40-20260918-sh6-40-mini/run_manifest.json",
+        "artifacts/challengers/d1-c-semihard-6-40-20260918-sh6-40-mini/local_metrics.json",
+        "artifacts/challengers/d1-c-semihard-6-40-20260918-sh6-40-mini/training_pairs_d1.jsonl",
+        "artifacts/challengers/d1-c-semihard-6-40-20260918-sh6-40-mini/candidate_manifest_full.json",
+    ),
+    "d2-grouped-mini": (
+        "artifacts/challengers/d2-grouped-lce-20260918-grouped-objective-mini/run_manifest.json",
+        "artifacts/challengers/d2-grouped-lce-20260918-grouped-objective-mini/local_metrics.json",
+        "artifacts/challengers/d2-grouped-lce-20260918-grouped-objective-mini/models/grouped_bce/adapter_config.json",
+        "artifacts/challengers/d2-grouped-lce-20260918-grouped-objective-mini/models/grouped_lce_tau1/adapter_config.json",
+    ),
+    "d1-pool80-score": (
+        "artifacts/challengers/d1-v3-pool80-score-20260918-pool80-score/run_manifest.json",
+        "artifacts/challengers/d1-v3-pool80-score-20260918-pool80-score/phase_a_gate.json",
+        "artifacts/challengers/d1-v3-pool80-score-20260918-pool80-score/scored_manifest.json",
+    ),
+    "audit-ir-dev-ltr": ("artifacts/audit_ltr/report.json",),
 }
 
 
@@ -844,14 +510,7 @@ def die(message: str) -> None:
 def load_env() -> dict[str, str]:
     env: dict[str, str] = {}
     if ENV_FILE.exists():
-        # Windows tools may save `.env` as UTF-16 (often with a BOM). Read
-        # the BOM explicitly so the CLI remains compatible with either format.
-        raw = ENV_FILE.read_bytes()
-        if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-            encoding = "utf-16"
-        else:
-            encoding = "utf-8-sig"
-        for line in raw.decode(encoding).splitlines():
+        for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
             line = line.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
@@ -903,7 +562,13 @@ def _username_from_mine() -> str:
     return ""
 
 
+_USERNAME_CACHE: str | None = None
+
+
 def username() -> str:
+    global _USERNAME_CACHE
+    if _USERNAME_CACHE:
+        return _USERNAME_CACHE
     env = load_env()
     user = env.get("KAGGLE_USERNAME") or os.environ.get("KAGGLE_USERNAME", "")
     if not user:
@@ -914,6 +579,7 @@ def username() -> str:
             "Không suy ra được Kaggle username từ token — đặt KAGGLE_USERNAME "
             "vào .env (tạo token ở kaggle.com/settings)"
         )
+    _USERNAME_CACHE = user
     return user
 
 
@@ -928,17 +594,23 @@ def kaggle_env() -> dict[str, str]:
 
 
 def kaggle(
-    *args: str, check: bool = True, capture: bool = True
+    *args: str, check: bool = True, capture: bool = True, timeout: int = 120
 ) -> subprocess.CompletedProcess[str]:
-    result = subprocess.run(
-        ["kaggle", *args],
-        env=kaggle_env(),
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        capture_output=capture,
-        check=False,
-    )
+    module_python = os.environ.get("LEGALIR_KAGGLE_PYTHON")
+    command = [module_python, "-m", "kaggle.cli"] if module_python else ["kaggle"]
+    try:
+        result = subprocess.run(
+            [*command, *args],
+            env=kaggle_env(),
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=capture,
+            check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        die(f"`kaggle {args[0]}` timeout sau {timeout}s — mạng/Kaggle chập chờn, chạy lại lệnh")
     if check and result.returncode != 0:
         detail = ((result.stderr or "") + (result.stdout or "")).strip()
         if "not found" in detail.lower() or "Key" in detail:
@@ -955,54 +627,97 @@ def kaggle(
 # ---------------------------------------------------------------------------
 
 
-def pack_source() -> str:
-    """Zip source (src/configs/scripts/data-sample + pyproject + README) → gzip → base64.
+_PACK_SOURCE_CACHE: str | None = None
+_PACK_SOURCE_MTIME: float = 0.0
 
-    KHÔNG nhúng .env (kernel không push dataset nên không cần secrets).
-    """
-    keep_tops = {"src", "configs", "scripts", "data", "pyproject.toml", "README.md"}
-    exclude_dirs = {
-        ".venv",
-        ".uv-cache",
-        ".cache",
-        ".pytest_cache",
-        ".ruff_cache",
-        "__pycache__",
-        "kaggle",
-    }
+_KEEP_TOPS = {"src", "configs", "scripts", "data", "pyproject.toml", "README.md"}
+_EXCLUDE_DIRS = {
+    ".venv",
+    ".uv-cache",
+    ".cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    "__pycache__",
+    "kaggle",
+}
+
+
+def _collect_source_mtime() -> float:
+    """Trả về mtime lớn nhất của source files. 0.0 nếu không có file nào."""
+    latest = 0.0
+    for path in ROOT.rglob("*"):
+        if not _is_source_file(path):
+            continue
+        latest = max(latest, path.stat().st_mtime)
+    return latest
+
+
+def _is_source_file(path: Path) -> bool:
+    """Kiểm tra path có phải source file cần pack không."""
+    if not path.is_file():
+        return False
+    parts = path.relative_to(ROOT).parts
+    if any(part in _EXCLUDE_DIRS for part in parts):
+        return False
+    if parts[0] == "data":
+        return len(parts) >= 2 and parts[1] == "sample"
+    return parts[0] in _KEEP_TOPS
+
+
+def pack_source() -> str:
+    """Zip source → gzip → base64. Cache nếu source không đổi."""
+    global _PACK_SOURCE_CACHE, _PACK_SOURCE_MTIME
+    # Check cache: nếu chưa có hoặc source đổi → rebuild
+    if _PACK_SOURCE_CACHE is not None:
+        latest_mtime = _collect_source_mtime()
+        if latest_mtime <= _PACK_SOURCE_MTIME or latest_mtime == 0:
+            return _PACK_SOURCE_CACHE
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
         for path in sorted(ROOT.rglob("*")):
-            if not path.is_file():
-                continue
-            parts = path.relative_to(ROOT).parts
-            if any(part in exclude_dirs for part in path.parts):
-                continue
-            if parts[0] == "data":
-                if len(parts) < 2 or parts[1] != "sample":
-                    continue
-            elif parts[0] not in keep_tops:
+            if not _is_source_file(path):
                 continue
             archive.write(path, path.relative_to(ROOT).as_posix())
-    return base64.b64encode(gzip.compress(buffer.getvalue(), compresslevel=9)).decode("ascii")
+    result = base64.b64encode(gzip.compress(buffer.getvalue(), compresslevel=1)).decode("ascii")
+    _PACK_SOURCE_CACHE = result
+    _PACK_SOURCE_MTIME = _collect_source_mtime()
+    return result
 
 
-def env_vars_block() -> str:
+CHAIN_STEPS_ENV = "LEGALIR_CHAIN_STEPS"
+CHAIN_INDEX_ENV = "LEGALIR_CHAIN_INDEX"
+
+
+def env_vars_block(extra: list[tuple[str, str]] | None = None) -> str:
     """Toàn bộ env từ .env cho kernel (gồm KAGGLE_* để kernel push dataset)."""
-    return json.dumps(
-        [(key, value) for key, value in load_env().items() if value]
-    )
+    pairs = [(key, value) for key, value in load_env().items() if value]
+    pairs.extend(extra or [])
+    return json.dumps(pairs)
 
 
-def render_script(module: str, args: str, mounts: list[str], push_dataset: str | None) -> str:
+def chain_env_extra(chain_steps: list[str] | None, chain_index: int | None) -> list[tuple[str, str]]:
+    """Chain info nhúng qua ENV_VARS — kernel con đọc để push tiếp."""
+    if not chain_steps or chain_index is None:
+        return []
+    return [(CHAIN_STEPS_ENV, json.dumps(chain_steps)), (CHAIN_INDEX_ENV, str(chain_index))]
+
+
+def render_script(
+    module: str,
+    args: str,
+    mounts: list[str],
+    push_datasets: list[str] | None,
+    chain_steps: list[str] | None = None,
+    chain_index: int | None = None,
+) -> str:
     source = RUNTIME.read_text(encoding="utf-8")
     replacements = {
         "__B64_ZIP__": json.dumps(pack_source()),
         "__MODULE__": json.dumps(module),
         "__ARGS__": json.dumps(args.split()),
         "__MOUNTS__": json.dumps(mounts),
-        "__ENV_VARS__": env_vars_block(),
-        "__PUSH_DATASET__": json.dumps(push_dataset) if push_dataset else "None",
+        "__ENV_VARS__": env_vars_block(chain_env_extra(chain_steps, chain_index)),
+        "__PUSH_DATASETS__": json.dumps(push_datasets or []),
     }
     for placeholder, value in replacements.items():
         if placeholder not in source:
@@ -1033,10 +748,19 @@ def write_metadata(use_gpu: bool, mounts: list[str]) -> None:
     )
 
 
-def push_kernel(module: str, args: str, use_gpu: bool, mounts: list[str], push_dataset: str | None) -> None:
+def push_kernel(
+    module: str,
+    args: str,
+    use_gpu: bool,
+    mounts: list[str],
+    push_datasets: list[str] | None,
+    chain_steps: list[str] | None = None,
+    chain_index: int | None = None,
+) -> None:
     KERNEL_DIR.mkdir(parents=True, exist_ok=True)
     (KERNEL_DIR / "kaggle_run.py").write_text(
-        render_script(module, args, mounts, push_dataset), encoding="utf-8"
+        render_script(module, args, mounts, push_datasets, chain_steps, chain_index),
+        encoding="utf-8",
     )
     write_metadata(use_gpu, mounts)
     logger.info(
@@ -1046,7 +770,64 @@ def push_kernel(module: str, args: str, use_gpu: bool, mounts: list[str], push_d
         mounts,
         use_gpu,
     )
-    kaggle("kernels", "push", "-p", str(KERNEL_DIR), capture=False)
+    kaggle("kernels", "push", "-p", str(KERNEL_DIR), capture=False, timeout=600)
+
+
+def _chain_from_env() -> tuple[list[str] | None, int | None]:
+    """Chain kế thừa từ env (kernel cha truyền) — index đã +1 cho kernel con."""
+    raw_steps = os.environ.get(CHAIN_STEPS_ENV, "")
+    raw_index = os.environ.get(CHAIN_INDEX_ENV, "")
+    if not raw_steps or not raw_index:
+        return None, None
+    try:
+        steps = json.loads(raw_steps)
+        index = int(raw_index) + 1
+    except (ValueError, TypeError):
+        return None, None
+    if not isinstance(steps, list) or index < 0:
+        return None, None
+    return steps, index
+
+
+def _check_mounts(mounts: list[str]) -> None:
+    """Check datasets tồn tại song song (tiết kiệm network latency)."""
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError, as_completed
+    if not mounts:
+        return
+    with ThreadPoolExecutor(max_workers=min(len(mounts), 5)) as pool:
+        futures = {
+            pool.submit(dataset_status, DATASETS[name][0]): name
+            for name in mounts
+        }
+        for future in as_completed(futures):
+            name = futures[future]
+            slug = DATASETS[name][0]
+            try:
+                status, version = future.result(timeout=150)
+            except TimeoutError:
+                die(f"Kaggle API treo khi check dataset {slug} — chạy lại lệnh")
+            if status is None:
+                die(
+                    f"Dataset {slug} chưa tồn tại — chạy: python scripts/kaggle_cli.py push-dataset {name}"
+                )
+            if status != "ready":
+                die(
+                    f"Dataset {slug} chưa ready (status={status!r}, version={version!r}) — "
+                    "không push kernel để tránh mount artifact cũ/chưa hoàn tất"
+                )
+
+
+def _push_step(
+    step: str,
+    chain_steps: list[str] | None = None,
+    chain_index: int | None = None,
+) -> tuple[str, str, bool]:
+    """Check mounts + push kernel cho 1 step (dùng chung cho run và run-chain)."""
+    module, args, _, use_gpu, mounts, push_dataset = STEPS[step]
+    push_datasets = [push_dataset] if isinstance(push_dataset, str) else list(push_dataset) if push_dataset else None
+    _check_mounts(mounts or [])
+    push_kernel(module, args, use_gpu, mounts or [], push_datasets, chain_steps, chain_index)
+    return module, args, use_gpu
 
 
 # ---------------------------------------------------------------------------
@@ -1085,28 +866,53 @@ def cmd_push_dataset(name: str) -> None:
     if name not in DATASETS:
         die(f"Dataset không hợp lệ: {name} (có: {', '.join(DATASETS)})")
     slug, sources = DATASETS[name]
-    staging = KAGGLE_DIR / "dataset-stage" / slug
-    staging.mkdir(parents=True, exist_ok=True)
+    # Resolve every source before touching the staging directory.  Besides
+    # avoiding a half-rebuilt staging tree when a source becomes unreadable,
+    # this keeps Windows file/AV races during large copy operations from
+    # affecting the subsequent source-type checks.
+    resolved_sources: list[tuple[Path, str]] = []
     for source in sources:
-        if source.is_file():
+        try:
+            if source.is_file():
+                resolved_sources.append((source, "file"))
+            elif source.is_dir():
+                resolved_sources.append((source, "dir"))
+            else:
+                logger.warning("Bỏ qua %s (chưa tồn tại)", source)
+        except OSError as exc:
+            die(f"Không thể đọc nguồn dataset {name}: {source}: {exc}")
+
+    staging = KAGGLE_DIR / "dataset-stage" / slug
+    # Staging = đúng nội dung sources khai báo (bài học 30/08: file rác sót lại
+    # trong staging từ lần push trước đi theo dataset vĩnh viễn).
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True, exist_ok=True)
+    staged = 0
+    for source, source_type in resolved_sources:
+        if source_type == "file":
             target = staging / source.name
             if target.exists():
                 target.unlink()
             shutil.copy2(source, target)
-            continue
-        if not source.is_dir():
-            logger.warning("Bỏ qua %s (chưa tồn tại)", source)
+            staged += 1
             continue
         target = staging / source.name
         if target.exists():
             shutil.rmtree(target)
         shutil.copytree(source, target)
+        staged += 1
+    if staged == 0:
+        die(f"Không có nguồn nào tồn tại cho dataset {name}: {sources}")
+    title = DATASET_TITLES.get(name, f"LegalIR {name}")
+    if not 6 <= len(title) <= 50:
+        die(f"Dataset title dài {len(title)} ký tự (giới hạn 6-50): {title!r}")
     (staging / ".keep").write_text("keep", encoding="utf-8")
     (staging / "dataset-metadata.json").write_text(
         json.dumps(
             {
                 "id": f"{username()}/{slug}",
-                "title": f"LegalIR {name}",
+                "title": title,
                 "licenses": [{"name": "unknown"}],
             }
         ),
@@ -1115,12 +921,12 @@ def cmd_push_dataset(name: str) -> None:
     _, old_version = dataset_status(slug)
     if old_version is None:
         logger.info("Dataset %s chưa tồn tại — tạo mới", slug)
-        result = kaggle("datasets", "create", "-p", str(staging), "--dir-mode", "zip", check=False)
+        result = kaggle("datasets", "create", "-p", str(staging), "--dir-mode", "zip", check=False, timeout=600)
         if result.returncode != 0:
             die("Tạo dataset thất bại:\n" + (result.stderr or result.stdout or ""))
     else:
         logger.info("Dataset %s (v%d) — push version mới", slug, old_version)
-        kaggle("datasets", "version", "-p", str(staging), "-m", "update", "--dir-mode", "zip")
+        kaggle("datasets", "version", "-p", str(staging), "-m", "update", "--dir-mode", "zip", timeout=600)
     wait_dataset_ready(slug, old_version)
 
 
@@ -1155,10 +961,7 @@ def poll_kernel() -> str:
         if status != last:
             logger.info("→ %s", status)
             last = status
-        # Kaggle reports cancellation as a terminal state too.  Without this
-        # branch the local watcher keeps polling forever after the remote
-        # kernel has already stopped.
-        if status in ("complete", "error", *CANCELLED_KERNEL_STATUSES):
+        if status in ("complete", "error"):
             return status
         time.sleep(POLL_INTERVAL)
 
@@ -1169,7 +972,13 @@ def pull_output(out_dir: Path) -> None:
     logger.info("→ Đang tải output về")
     for attempt in range(5):
         result = kaggle(
-            "kernels", "output", f"{username()}/{KERNEL_SLUG_NAME}", "-p", str(out_dir), check=False
+            "kernels",
+            "output",
+            f"{username()}/{KERNEL_SLUG_NAME}",
+            "-p",
+            str(out_dir),
+            check=False,
+            timeout=KERNEL_OUTPUT_TIMEOUT,
         )
         if result.returncode == 0:
             logger.info("→ Output sẵn sau %.0fs", time.time() - started)
@@ -1259,11 +1068,6 @@ def print_log_tail(results: Path) -> None:
 
 def finish_run(step: str, status: str) -> None:
     """Pull kết quả (complete) hoặc log (error), rồi xóa state."""
-    if status in CANCELLED_KERNEL_STATUSES:
-        clear_state()
-        logger.info("→ Kernel đã bị hủy trên Kaggle — đã xóa local run-state")
-        return
-
     out_dir = OUTPUT_DIR / time.strftime("%Y%m%d-%H%M%S")
     out_dir.mkdir(parents=True, exist_ok=True)
     pull_output(out_dir)
@@ -1288,56 +1092,30 @@ def finish_run(step: str, status: str) -> None:
         sys.exit(1)
 
 
-def _parse_run_overrides(raw_args: tuple[str, ...]) -> list[str]:
-    """Parse the optional config overrides accepted after ``run <step>``.
-
-    The local controller has its own small command dispatcher, while the
-    command executed inside Kaggle uses the regular ``legal`` parser.  Keep
-    the boundary explicit here so ``run step --override key=value`` is
-    forwarded as two arguments instead of being passed to ``cmd_run`` as
-    unexpected positional parameters.
-    """
-    if not raw_args:
-        return []
-    if len(raw_args) % 2:
-        die("`run` override phải có dạng: --override KEY=VALUE")
-    overrides: list[str] = []
-    for index in range(0, len(raw_args), 2):
-        flag, value = raw_args[index : index + 2]
-        if flag != "--override" or "=" not in value:
-            die("`run` override phải có dạng: --override KEY=VALUE")
-        overrides.append(value)
-    return overrides
-
-
-def cmd_run(step: str, *raw_args: str) -> None:
+def cmd_run(step: str, *argv: str) -> None:
     if step not in STEPS:
         die(f"Step không hợp lệ: {step} (có: {', '.join(STEPS)})")
-    module, args, _, use_gpu, mounts, push_dataset = STEPS[step]
-    overrides = _parse_run_overrides(raw_args)
-    if overrides:
-        args = f"{args} " + " ".join(f"--override {override}" for override in overrides)
-    state = load_state()
-    if state:
-        logger.info(
-            "→ Kernel đang chạy '%s' từ %s (không push kernel mới) — tiếp tục theo dõi...",
-            state["step"],
-            state["started_at"],
-        )
-        try:
-            status = poll_kernel()
-        except KeyboardInterrupt:
-            logger.warning("Đã ngắt local. Kernel vẫn chạy — chạy lại `run <step>` để tiếp tục")
-            sys.exit(130)
-        finish_run(state["step"], status)
-        return
-    for name in mounts:
-        slug = DATASETS[name][0]
-        if dataset_status(slug)[0] is None:
-            die(
-                f"Dataset {slug} chưa tồn tại — chạy: python scripts/kaggle_cli.py push-dataset {name}"
+    push_only = "--push-only" in argv
+    if not push_only:
+        state = load_state()
+        if state:
+            logger.info(
+                "→ Kernel đang chạy '%s' từ %s (không push kernel mới) — tiếp tục theo dõi...",
+                state["step"],
+                state["started_at"],
             )
-    push_kernel(module, args, use_gpu, mounts, push_dataset)
+            try:
+                status = poll_kernel()
+            except KeyboardInterrupt:
+                logger.warning("Đã ngắt local. Kernel vẫn chạy — chạy lại `run <step>` để tiếp tục")
+                sys.exit(130)
+            finish_run(state["step"], status)
+            return
+    chain_steps, chain_index = _chain_from_env()
+    module, args, _use_gpu = _push_step(step, chain_steps, chain_index)
+    if push_only:
+        logger.info("→ VM: python -m legal.cli --task %s %s (push-only — không theo dõi)", module, args)
+        return
     save_state(step)
     logger.info("→ VM: python -m legal.cli --task %s %s", module, args)
     try:
@@ -1348,209 +1126,180 @@ def cmd_run(step: str, *raw_args: str) -> None:
     finish_run(step, status)
 
 
-def _parse_chain_args(raw_args: tuple[str, ...]) -> tuple[str, int, str]:
-    """Parse the small, controller-only interface for ``run-chain``."""
-    if not raw_args or raw_args[0] not in CHAIN_STEPS:
-        allowed = ", ".join(CHAIN_STEPS)
-        die(f"Chain bắt đầu không hợp lệ. Dùng: run-chain <start-step>; có: {allowed}")
-    start_step = raw_args[0]
-    delay_seconds = 30
-    run_id: str | None = None
-    index = 1
-    while index < len(raw_args):
-        flag = raw_args[index]
-        if flag in ("--delay", "--delay-seconds"):
-            if index + 1 >= len(raw_args):
-                die(f"{flag} cần giá trị 30 hoặc 60")
-            try:
-                delay_seconds = int(raw_args[index + 1])
-            except ValueError:
-                die(f"{flag} cần giá trị 30 hoặc 60")
-            if delay_seconds not in (30, 60):
-                die("Delay chỉ được là 30 hoặc 60 giây")
-            index += 2
-            continue
-        if flag == "--run-id":
-            if index + 1 >= len(raw_args):
-                die("--run-id cần một giá trị")
-            run_id = raw_args[index + 1]
-            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", run_id):
-                die("--run-id chỉ được chứa chữ, số, '.', '_' hoặc '-'")
-            index += 2
-            continue
-        die(
-            "Tham số chain không hợp lệ. Dùng: "
-            "run-chain train-reranker --delay-seconds 30|60 [--run-id ID]"
-        )
-    if run_id is None:
-        # Timestamp + suffix để hai lần khởi chạy trong cùng một giây vẫn khác
-        # nhau. Đây cũng là tên thư mục marker để resume chain có chủ đích.
-        run_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 1_000_000:06d}"
-    return start_step, delay_seconds, run_id
+def _run_named_chain(chain: list[str], command_name: str, *argv: str) -> None:
+    """Push a bounded distributed chain; each kernel hands off to the next."""
 
-
-def _chain_marker_path(run_dir: Path, step: str) -> Path:
-    return run_dir / f"{step}.complete.json"
-
-
-def _chain_has_valid_marker(run_dir: Path, step: str) -> bool:
-    marker = _chain_marker_path(run_dir, step)
-    if not marker.is_file():
-        return False
-    try:
-        payload = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return False
-    if payload.get("status") != "complete":
-        return False
-    return all((ROOT / path).is_file() for path in CHAIN_LOCAL_OUTPUTS[step])
-
-
-def _write_chain_marker(run_dir: Path, run_id: str, step: str) -> None:
-    outputs: dict[str, dict[str, int]] = {}
-    for relative in CHAIN_LOCAL_OUTPUTS[step]:
-        path = ROOT / relative
-        stat = path.stat()
-        outputs[relative] = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
-    marker = _chain_marker_path(run_dir, step)
-    marker.write_text(
-        json.dumps(
-            {
-                "run_id": run_id,
-                "step": step,
-                "status": "complete",
-                "completed_at": time.strftime("%Y-%m-%d %H:%M:%S %z"),
-                "outputs": outputs,
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-
-
-def _assert_chain_local_outputs(step: str) -> None:
-    missing = [
-        relative
-        for relative in CHAIN_LOCAL_OUTPUTS[step]
-        if not (ROOT / relative).is_file()
-    ]
-    if missing:
-        die(
-            f"Chain dừng: step '{step}' đã báo complete nhưng thiếu output local: "
-            + ", ".join(missing)
-        )
-
-
-def _snapshot_chain_outputs(step: str) -> dict[str, tuple[int, int, int] | None]:
-    """Capture local file metadata so an old output cannot satisfy a new step."""
-    snapshot: dict[str, tuple[int, int, int] | None] = {}
-    for relative in CHAIN_LOCAL_OUTPUTS[step]:
-        path = ROOT / relative
-        if not path.is_file():
-            snapshot[relative] = None
-            continue
-        stat = path.stat()
-        snapshot[relative] = (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-    return snapshot
-
-
-def _assert_chain_outputs_fresh(
-    step: str, before: dict[str, tuple[int, int, int] | None]
-) -> None:
-    unchanged: list[str] = []
-    for relative in CHAIN_LOCAL_OUTPUTS[step]:
-        path = ROOT / relative
-        stat = path.stat()
-        after = (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-        if before.get(relative) is not None and before[relative] == after:
-            unchanged.append(relative)
-    if unchanged:
-        die(
-            f"Chain dừng: step '{step}' có output local không thay đổi sau khi pull: "
-            + ", ".join(unchanged)
-        )
-
-
-def _dataset_version(name: str) -> tuple[str | None, int | None]:
-    slug = DATASETS[name][0]
-    return dataset_status(slug)
-
-
-def _assert_chain_dataset_published(
-    name: str, previous_version: int | None, step: str
-) -> None:
-    status, version = _dataset_version(name)
-    if status != "ready" or version is None:
-        die(
-            f"Chain dừng: output dataset {name} của step '{step}' "
-            f"chưa ready (status={status!r}, version={version!r})"
-        )
-    if previous_version is not None and version <= previous_version:
-        die(
-            f"Chain dừng: dataset {name} chưa lên version mới "
-            f"(cũ={previous_version}, hiện tại={version})"
-        )
-    logger.info("→ Chain xác nhận %s ready (v%d) sau step '%s'", name, version, step)
-
-
-def cmd_run_chain(*raw_args: str) -> None:
-    """Run the existing production steps sequentially from a selected step."""
-    start_step, delay_seconds, run_id = _parse_chain_args(raw_args)
-    steps = CHAIN_STEPS[start_step]
-    first_index = steps.index(start_step)
-    run_dir = KAGGLE_DIR / "chain-runs" / run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
-    logger.info(
-        "→ Chain %s bắt đầu từ '%s' (delay sau mỗi step: %ds)",
-        run_id,
-        start_step,
-        delay_seconds,
-    )
-
-    for offset, step in enumerate(steps[first_index:], start=first_index):
-        dataset_name = CHAIN_DATASET_OUTPUTS.get(step)
-        if _chain_has_valid_marker(run_dir, step):
-            logger.info("→ Chain %s: bỏ qua '%s' (marker local đã complete)", run_id, step)
-            if dataset_name:
-                status, version = _dataset_version(dataset_name)
-                if status != "ready" or version is None:
-                    die(
-                        f"Chain dừng: dataset {dataset_name} của marker '{step}' "
-                        f"không ready (status={status!r}, version={version!r})"
-                    )
-            continue
-
-        state = load_state()
-        if state and state.get("step") != step:
+    chain_from = None
+    chain_to = None
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--from" and i + 1 < len(argv):
+            chain_from = argv[i + 1]
+            i += 2
+        elif argv[i] == "--to" and i + 1 < len(argv):
+            chain_to = argv[i + 1]
+            i += 2
+        else:
             die(
-                f"Đang có job khác trong {STATE_FILE}: '{state.get('step')}'. "
-                "Hãy theo dõi/xử lý job đó trước khi chạy chain."
+                f"{command_name} arg không hợp lệ: {argv[i]} "
+                "(dùng --from STEP --to STEP)"
             )
-        before_outputs = _snapshot_chain_outputs(step)
-        _, previous_version = _dataset_version(dataset_name) if dataset_name else (None, None)
+    start_name = chain_from or chain[0]
+    end_name = chain_to or chain[-1]
+    try:
+        start_idx = chain.index(start_name)
+    except ValueError:
+        die(f"Step '{start_name}' không tồn tại trong chain (có: {', '.join(chain)})")
+    try:
+        end_idx = chain.index(end_name)
+    except ValueError:
+        die(f"Step '{end_name}' không tồn tại trong chain (có: {', '.join(chain)})")
+    if start_idx > end_idx:
+        die(f"Step '{start_name}' (idx={start_idx}) đứng sau '{end_name}' (idx={end_idx}) — --from phải đứng trước --to")
+    steps = chain[start_idx:end_idx + 1]
+    logger.info("Chain: %d steps — %s", len(steps), " → ".join(steps))
 
-        logger.info("→ Chain %s: chạy step %d/%d '%s'", run_id, offset + 1, len(steps), step)
-        cmd_run(step)
-        _assert_chain_local_outputs(step)
-        _assert_chain_outputs_fresh(step, before_outputs)
+    # Push kernel đầu tiên (fire-and-forget) — mỗi step tự resolve mounts/push
+    # của nó khi tới lượt, nên không dùng union mounts/push ở đây.
+    first_step = steps[0]
+    logger.info(
+        "→ Chain: push kernel '%s/%s' cho step '%s' (chain: %s)...",
+        username(),
+        KERNEL_SLUG_NAME,
+        first_step,
+        " → ".join(steps),
+    )
+    module, args_str, _use_gpu = _push_step(first_step, steps, 0)
+    logger.info("→ VM: python -m legal.cli --task %s %s", module, args_str)
+    logger.info(
+        "→ Kernel sẽ tự push step tiếp theo sau khi xong — "
+        "theo dõi tại kaggle.com/code/%s/%s",
+        username(),
+        KERNEL_SLUG_NAME,
+    )
 
-        # train-ltr không tự publish dataset. Push sau khi output đã được
-        # pull và kiểm tra local; các step khác tự push trong Kaggle runtime.
-        if step == "train-ltr":
-            logger.info("→ Chain %s: push out-rankings sau khi train-ltr local complete", run_id)
-            cmd_push_dataset("out-rankings")
-        if dataset_name:
-            _assert_chain_dataset_published(dataset_name, previous_version, step)
 
-        _write_chain_marker(run_dir, run_id, step)
-        logger.info("→ Chain %s: marker complete cho '%s'", run_id, step)
-        if offset < len(steps) - 1:
-            logger.info(
-                "→ Chain %s: đợi %ds trước step kế tiếp", run_id, delay_seconds
-            )
-            time.sleep(delay_seconds)
+def cmd_run_chain(*argv: str) -> None:
+    """Run the production LegalIR chain."""
 
-    logger.info("→ Chain %s hoàn tất toàn bộ từ '%s'", run_id, start_step)
+    _run_named_chain(CHAIN, "run-chain", *argv)
+
+
+def _run_d1_v2_preflight() -> dict[str, object]:
+    """Run the mandatory local no-GPU gate before any D1 Kaggle push."""
+
+    run_id = "controller-preflight-" + time.strftime("%Y%m%d-%H%M%S")
+    script = ROOT / "scripts" / "d1_v2_phase_a.py"
+    command = [sys.executable, str(script), "--run-id", run_id]
+    logger.info("→ D1-v2 local Phase-A preflight (no GPU): %s", run_id)
+    result = subprocess.run(command, cwd=ROOT, check=False)
+    if result.returncode != 0:
+        die(f"D1-v2 preflight lỗi (exit={result.returncode}); Kaggle chưa được push")
+    root = (
+        ROOT
+        / "artifacts"
+        / "challengers"
+        / f"d1-v2-rc-safeband-20260917-{run_id}"
+    )
+    gate_path = root / "phase_a_gate.json"
+    if not gate_path.is_file():
+        die(f"D1-v2 preflight thiếu gate artifact: {gate_path}")
+    gate = json.loads(gate_path.read_text(encoding="utf-8"))
+    if gate.get("status") != "PASS_PHASE_A":
+        verdict = gate.get("verdict") or gate.get("reason") or gate.get("status")
+        die(
+            "D1-v2 dừng trước Kaggle/GPU theo research contract: "
+            f"{verdict}. Artifacts: {root}"
+        )
+    return gate
+
+
+def cmd_run_d1_chain(*argv: str) -> None:
+    """Build lexical+dense prerequisites, then run isolated D1 mini-train."""
+
+    _run_d1_v2_preflight()
+    _run_named_chain(D1_CHAIN, "run-d1-chain", *argv)
+
+
+def _require_d1_semihard_audit() -> dict[str, object]:
+    """Verify the frozen no-GPU audit before a semi-hard remote launch."""
+
+    root = (
+        ROOT
+        / "artifacts"
+        / "challengers"
+        / "d1-c-semihard-6-40-20260918-policy-audit-002"
+    )
+    report_path = root / "audit_report.json"
+    hashes_path = root / "hashes.json"
+    if not report_path.is_file() or not hashes_path.is_file():
+        die(f"Thiếu semi-hard audit artifact: {root}")
+    hashes = json.loads(hashes_path.read_text(encoding="utf-8"))
+    expected = hashes.get("audit_report.json", {}).get("sha256")
+    if not expected or _sha256_file(report_path) != expected:
+        die("Semi-hard audit report hash thiếu hoặc mismatch")
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    required_gates = (
+        "source_provenance_complete",
+        "exact_1_to_5_coverage",
+        "selected_only_from_serving_ranks_6_40",
+        "byte_identical_replay",
+        "trainer_preserves_pairs",
+        "development_false_negative_point_at_most_5pct",
+        "development_false_negative_ucb_at_most_10pct",
+    )
+    if report.get("policy_version") != "D1-C-SH6-40-v1":
+        die("Semi-hard audit sai policy version")
+    if report.get("status") != "READY_FOR_POLICY_REVIEW":
+        die(f"Semi-hard audit chưa sẵn sàng: {report.get('status')}")
+    if not all(report.get("gates", {}).get(name) is True for name in required_gates):
+        die("Semi-hard audit thiếu core provenance/coverage/safety gate")
+    return report
+
+
+def cmd_run_d1_semihard_chain(*argv: str) -> None:
+    """Run the isolated semi-hard chain after the frozen local audit passes."""
+
+    _require_d1_semihard_audit()
+    _run_named_chain(D1_SEMIHARD_CHAIN, "run-d1-semihard-chain", *argv)
+
+
+def _require_d2_frozen_inputs() -> dict[str, object]:
+    """Validate every frozen D1-C input before any D2 dataset/kernel write."""
+
+    from legal.training.grouped_reranker import load_locked_pair_groups
+
+    sources = {path.name: path for path in DATASETS["d1-c-v40"][1]}
+    expected = {
+        "training_pairs_d1.jsonl": "d8b8bd6db6fef9575a31dc6e9d7c03d500e85fd16361b2fff2acf8e41be883ab",
+        "candidate_manifest_shadow.json": "80d8326cbb1b2920e68aefcfd22d03c32a563ef0f2cb60370f690729e461e551",
+        "scored_manifest_shadow_d1.json": "2af66d1595c523267d90335f314c13a58ce2e8681d3705ada3c46f0309cb6351",
+        "local_metrics.json": "e7ad1482551d075e4f388ea094395bed203ce5d94809bc223966f359984cc72b",
+        "run_manifest.json": "4f5aa3e1022dfaf42dbe247960b2cdfa8017fe381a60ffe36ff5e87c412b3d45",
+    }
+    for name, digest in expected.items():
+        path = sources.get(name)
+        if path is None or not path.is_file():
+            die(f"Thiếu frozen D2 input: {name}")
+        if _sha256_file(path) != digest:
+            die(f"Frozen D2 input hash mismatch: {name}")
+    groups = load_locked_pair_groups(
+        sources["training_pairs_d1.jsonl"],
+        expected_sha256=expected["training_pairs_d1.jsonl"],
+        expected_groups=497,
+    )
+    return {
+        "status": "READY_FOR_D2",
+        "groups": len(groups),
+        "pair_sha256": expected["training_pairs_d1.jsonl"],
+    }
+
+
+def cmd_run_d2_chain(*argv: str) -> None:
+    """Run the isolated one-step D2 objective ablation on frozen D1-C inputs."""
+
+    _require_d2_frozen_inputs()
+    _run_named_chain(D2_CHAIN, "run-d2-chain", *argv)
 
 
 def cmd_status() -> None:
@@ -1586,6 +1335,9 @@ def main(argv: list[str]) -> None:
     commands = {
         "run": cmd_run,
         "run-chain": cmd_run_chain,
+        "run-d1-chain": cmd_run_d1_chain,
+        "run-d1-semihard-chain": cmd_run_d1_semihard_chain,
+        "run-d2-chain": cmd_run_d2_chain,
         "push-dataset": cmd_push_dataset,
         "pull-output": cmd_pull_output,
         "status": cmd_status,

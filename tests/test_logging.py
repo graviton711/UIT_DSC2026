@@ -3,7 +3,13 @@ from pathlib import Path
 
 from legal.cli import _logging_path
 from legal.utils.io import write_atomic
-from legal.utils.logging import _FallbackProgress, get_logger, setup_logging, stage
+from legal.utils.logging import (
+    _FallbackProgress,
+    get_logger,
+    log_progress,
+    setup_logging,
+    stage,
+)
 
 
 def test_get_logger_name_prefix():
@@ -60,6 +66,25 @@ def test_fallback_progress_logs_every_n(caplog):
     assert "predict: 200/500" in messages
     assert "predict: 400/500" in messages
     assert "predict: 500/500" not in messages
+
+
+def test_log_progress_includes_eta_rate_and_extra(caplog, monkeypatch):
+    logger = get_logger("test")
+    monkeypatch.setattr("legal.utils.logging.time.perf_counter", lambda: 160.0)
+    with caplog.at_level(logging.INFO, logger="legal"):
+        log_progress(
+            logger,
+            "D0 MaxP",
+            20,
+            100,
+            100.0,
+            extra="passages=4000/20000",
+        )
+    message = caplog.records[-1].message
+    assert "D0 MaxP: 20/100 (20.0%" in message
+    assert "rate=0.333/s" in message
+    assert "ETA=4.0min" in message
+    assert "passages=4000/20000" in message
 
 
 def test_write_atomic_replaces_target(tmp_path):

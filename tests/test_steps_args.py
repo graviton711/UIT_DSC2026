@@ -18,8 +18,7 @@ def _load_module():
 
 
 def _load_steps() -> dict:
-    module = _load_module()
-    return module.STEPS
+    return _load_module().STEPS
 
 
 STEPS = _load_steps()
@@ -29,16 +28,23 @@ STEPS = _load_steps()
 PSEUDO_COMMANDS = {
     "migrate-datasets",
     "train-ltr",
-    "eval-candidates-dev",
-    "llm-fixer-smoke",
+    "tune-ltr",
+    "check-ensemble-oof",
+    "retrieve-candidates",
+    "score-zeroshot",
+    "mine-pairs",
+    "d1-mini-train",
+    "d1-semihard-mini",
+    "d2-grouped-mini",
+    "d1-pool80-score",
 }
 
 
 @pytest.mark.parametrize("step", sorted(STEPS))
 def test_step_args_parse(step):
-    if step in PSEUDO_COMMANDS:
-        pytest.skip("pseudo-command — runtime intercept, không qua legal.cli parser")
     module, args, *_ = STEPS[step]
+    if args.split()[0] in PSEUDO_COMMANDS:
+        pytest.skip("pseudo-command — runtime intercept, không qua legal.cli parser")
     parser = build_parser()
     try:
         parser.parse_args(["--task", module, *args.split()])
@@ -46,61 +52,20 @@ def test_step_args_parse(step):
         pytest.fail(f"Step '{step}' có args không parse được: {args} (exit {exc.code})")
 
 
-def test_run_forwards_ltr_null_override(monkeypatch) -> None:
-    """Override sau `run <step>` phải tới được parser trong kernel."""
+def test_check_mounts_accepts_empty_list() -> None:
     module = _load_module()
-    pushed: dict[str, str] = {}
-
-    monkeypatch.setattr(module, "load_state", lambda: None)
-    monkeypatch.setattr(module, "dataset_status", lambda _slug: ("complete", 1))
-    monkeypatch.setattr(
-        module,
-        "push_kernel",
-        lambda _module, args, _gpu, _mounts, _push: pushed.setdefault("args", args),
-    )
-    monkeypatch.setattr(module, "save_state", lambda _step: None)
-    monkeypatch.setattr(module, "poll_kernel", lambda: "complete")
-    monkeypatch.setattr(module, "finish_run", lambda _step, _status: None)
-
-    module.cmd_run("evaluate-sparse", "--override", "reranker.ltr_model=null")
-
-    assert "--override reranker.ltr_model=null" in pushed["args"]
+    module._check_mounts([])
 
 
-def test_chain_parser_supports_timestamp_and_approved_delays() -> None:
+def test_check_mounts_requires_ready_dataset(monkeypatch) -> None:
     module = _load_module()
+    monkeypatch.setattr(module, "dataset_status", lambda _slug: ("processing", 2))
 
-    start, delay, run_id = module._parse_chain_args(
-        ("train-reranker", "--delay-seconds", "60", "--run-id", "chain-test")
-    )
-
-    assert start == "train-reranker"
-    assert delay == 60
-    assert run_id == "chain-test"
+    with pytest.raises(SystemExit):
+        module._check_mounts(["data"])
 
 
-def test_run_chain_keeps_existing_step_order_and_pushes_ltr_output(monkeypatch, tmp_path) -> None:
+def test_check_mounts_accepts_ready_dataset(monkeypatch) -> None:
     module = _load_module()
-    events: list[tuple[str, str]] = []
-
-    monkeypatch.setattr(module, "KAGGLE_DIR", tmp_path / "kaggle")
-    monkeypatch.setattr(module, "load_state", lambda: None)
-    monkeypatch.setattr(module, "cmd_run", lambda step: events.append(("run", step)))
-    monkeypatch.setattr(module, "cmd_push_dataset", lambda name: events.append(("push", name)))
-    monkeypatch.setattr(module, "_assert_chain_local_outputs", lambda _step: None)
-    monkeypatch.setattr(module, "_assert_chain_outputs_fresh", lambda *_args: None)
-    monkeypatch.setattr(module, "_assert_chain_dataset_published", lambda *_args: None)
-    monkeypatch.setattr(module, "_dataset_version", lambda _name: ("ready", 1))
-    monkeypatch.setattr(module, "_write_chain_marker", lambda *_args: None)
-    monkeypatch.setattr(module.time, "sleep", lambda seconds: events.append(("sleep", str(seconds))) )
-
-    module.cmd_run_chain("train-reranker", "--delay-seconds", "30", "--run-id", "chain-test")
-
-    assert [event for event in events if event[0] == "run"] == [
-        ("run", "train-reranker"),
-        ("run", "eval-ir-reranker-dev-maxp-hybrid-chunkk5-full"),
-        ("run", "train-ltr"),
-        ("run", "predict-ir-chunk-sparse-ltr-cross-full"),
-    ]
-    assert ("push", "out-rankings") in events
-    assert events.count(("sleep", "30")) == 3
+    monkeypatch.setattr(module, "dataset_status", lambda _slug: ("ready", 2))
+    module._check_mounts(["data"])
