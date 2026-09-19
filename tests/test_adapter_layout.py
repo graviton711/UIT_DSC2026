@@ -69,6 +69,16 @@ def test_adapter_stage_champion_vao_map(tmp_path, monkeypatch):
     assert src == out / "artifacts" / "models" / "reranker-lora"
 
 
+def test_adapter_stage_v6_vao_map(tmp_path, monkeypatch):
+    rt = _load_runtime()
+    out = tmp_path / "OUTPUT_DIR"
+    (out / "artifacts" / "models" / "reranker-v6").mkdir(parents=True)
+    monkeypatch.setattr(rt, "OUTPUT_DIR", out)
+    src, rel = rt._adapter_stage("out-reranker-v6")
+    assert rel == "models/reranker-v6"
+    assert src == out / "artifacts" / "models" / "reranker-v6"
+
+
 def test_adapter_stage_thieu_dir_tra_ve_none(tmp_path, monkeypatch):
     rt = _load_runtime()
     monkeypatch.setattr(rt, "OUTPUT_DIR", tmp_path / "empty")

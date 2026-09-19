@@ -113,6 +113,17 @@ def _inference_window_candidates(
     return picks
 
 
+def _hybrid_doc_hardness(doc_order: list[str]) -> dict[str, float]:
+    """Độ khó negative theo hạng RRF doc (đúng thứ tự serve).
+
+    Train caps giữ `retrieval_score` DESC → hardest-blocker (doc RRF hạng cao,
+    đúng kẻ giết gold lúc inference), thay vì chunk sparse cao (có thể nằm ở
+    doc RRF hạng 30 vô hại). Mine v6: score_source=sparse nhưng neg mang điểm
+    hybrid — sparse chỉ chọn pool, hybrid quyết thứ tự giữ.
+    """
+    return {doc_id: float(-rank) for rank, doc_id in enumerate(doc_order, start=1)}
+
+
 def _inference_chunk_scores(
     config: dict[str, Any],
     pipeline: HybridRanker,
@@ -171,11 +182,13 @@ def mine_training_pairs(
     `use_hybrid_candidates=True`: cửa sổ candidate = chunks thuộc top-K
     DOCS theo RRF hybrid, chunk ordering vẫn sparse.
 
-    `inference_window=True` (mine v5): mirror ĐÚNG cửa sổ serve — top-K doc RRF
+    `inference_window=True` (mine v5/v6): mirror ĐÚNG cửa sổ serve — top-K doc RRF
     hybrid → mỗi doc top-`reranker.chunk_k` chunk theo CÙNG scorer serve
     (`reranker.chunk_selection`: dense|sparse) → candidate list = đúng 200
     chunk reranker gặp lúc inference. Cần `use_hybrid_candidates=True` + dense.
     Negative lấy từ chính window này (thay vì sparse top-100 chỉ phủ ~6 doc).
+    Mine v6: neg mang hạng RRF doc (`_hybrid_doc_hardness`) để train caps giữ
+    hardest-blocker thay vì chunk sparse cao.
     """
     retrieval_config = json.loads(json.dumps(config))
     retrieval_config["reranker"]["type"] = "none"
@@ -356,6 +369,7 @@ def mine_training_pairs(
         recall_at_40_total += 1
         if positive_ids & top_40_doc_ids:
             recall_at_40_hits += 1
+        hybrid_hardness: dict[str, float] | None = None
         if use_hybrid_candidates and hybrid_k is not None:
             # Stage-aware mining: sparse per-question (nhanh ~0.2s),
             # dense vectorized 1 matmul (~5ms). Window trống → skip.
@@ -396,7 +410,9 @@ def mine_training_pairs(
                     serve_chunk_k,
                 )
                 order = np.asarray(picks, dtype=np.intp)
+                hybrid_hardness = _hybrid_doc_hardness(allowed_order)
             else:
+                hybrid_hardness = None
                 mask = np.fromiter(
                     (chunk_doc_ids[int(index)] in allowed_ids for index in order),
                     dtype=bool,
@@ -534,7 +550,8 @@ def mine_training_pairs(
                                 }
                             )
         for chunk_index, label in selected:
-            # retrieval_score: reranker score nếu active,否则 sparse score
+            # retrieval_score: reranker score nếu active; neg ở inference-window
+            # mang hạng RRF doc (mine v6); còn lại sparse score.
             if reranker_scores is not None and label == 1:
                 # Positive: dùng reranker score (đã chọn chunk cao nhất)
                 idx_in_top = int(np.where(top == chunk_index)[0][0]) if chunk_index in top else -1
@@ -543,6 +560,12 @@ def mine_training_pairs(
                 # Negative: dùng reranker score (boundary signal)
                 idx_in_top = int(np.where(top == chunk_index)[0][0]) if chunk_index in top else -1
                 rscore = float(reranker_scores[idx_in_top]) if idx_in_top >= 0 else 0.0
+            elif label == 0 and hybrid_hardness is not None:
+                # Mine v6: neg mang hạng RRF doc (blocker hạng cao = khó nhất),
+                # không phải sparse chunk score. Train caps giữ top DESC.
+                rscore = hybrid_hardness.get(
+                    str(chunk_doc_ids[chunk_index]), float(scores[chunk_index])
+                )
             else:
                 rscore = float(scores[chunk_index])
             question_rows.append(

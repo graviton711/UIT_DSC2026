@@ -251,6 +251,13 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-pairs-v5 → artifacts/training_pairs_v5.jsonl")
         else:
             LOGGER.warning("Không mount được legalir-out-pairs-v5 — thiếu training pairs v5 (inference-window)")
+    if "out-pairs-v6" in MOUNTS:
+        source = find_input("legalir-out-pairs-v6")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-pairs-v6 → artifacts/training_pairs_v6.jsonl")
+        else:
+            LOGGER.warning("Không mount được legalir-out-pairs-v6 — thiếu training pairs v6 (full-neg)")
     if "out-candidates" in MOUNTS:
         source = find_input("legalir-out-candidates")
         if source is not None:
@@ -293,6 +300,13 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-reranker-v5 → artifacts/models/")
         else:
             LOGGER.warning("Không mount được legalir-out-reranker-v5 — thiếu adapter v5")
+    if "out-reranker-v6" in MOUNTS:
+        source = find_input("legalir-out-reranker-v6")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-reranker-v6 → artifacts/models/")
+        else:
+            LOGGER.warning("Không mount được legalir-out-reranker-v6 — thiếu adapter v6")
     if "out-qa-generator" in MOUNTS:
         source = find_input("legalir-out-qa-generator")
         if source is not None:
@@ -517,6 +531,7 @@ ADAPTER_DATASETS: dict[str, str] = {
     "out-reranker-lambda": "reranker-lambda",
     "out-reranker-st-bce": "reranker-st-bce",
     "out-reranker-v5": "reranker-v5",
+    "out-reranker-v6": "reranker-v6",
 }
 
 
@@ -568,6 +583,8 @@ def push_dataset(name: str) -> None:
         "out-reranker-st-bce": "legalir-out-reranker-st-bce",
         "out-pairs-v5": "legalir-out-pairs-v5",
         "out-reranker-v5": "legalir-out-reranker-v5",
+        "out-pairs-v6": "legalir-out-pairs-v6",
+        "out-reranker-v6": "legalir-out-reranker-v6",
         "out-qa-generator": "legalir-out-qa-generator",
         "out-candidates": "legalir-out-candidates",
         "out-scores": "legalir-out-scores",
@@ -617,9 +634,16 @@ def push_dataset(name: str) -> None:
         sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v5.jsonl"]
         sources = [s for s in sources if s.is_file()]
         title = "LegalIR pairs v5 (inference-window)"
+    elif name == "out-pairs-v6":
+        sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v6.jsonl"]
+        sources = [s for s in sources if s.is_file()]
+        title = "LegalIR pairs v6 (full-neg)"
     elif name == "out-reranker-v5":
         # 1-track-1 theo chuẩn models/<adapter>/... (xem ADAPTER_DATASETS).
         title = "LegalIR reranker v5 (LoRA)"
+    elif name == "out-reranker-v6":
+        # 1-track-1 theo chuẩn models/<adapter>/... (xem ADAPTER_DATASETS).
+        title = "LegalIR reranker v6 (LoRA)"
     elif name == "out-qa-generator":
         # Keep the dataset layout `models/qa-lora/...`; mounting it into
         # PROJECT_DIR/artifacts restores `artifacts/models/qa-lora`.

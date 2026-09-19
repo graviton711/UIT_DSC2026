@@ -367,6 +367,68 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-index", "out-lexical", "out-reranker-v5"],
         None,
     ),
+    "mine-pairs-v6": (
+        # Mine v6 full-neg (KHÔNG cap): giữ hết pos + 15 neg/window (multi-pos),
+        # neg mang hạng RRF doc (hardest-blocker) thay vì sparse chunk score.
+        # Effort-not-issue track: mật độ neg dày như jina (25/câu) trên window đúng.
+        "ir",
+        (
+            "mine-negatives --config configs/production.yaml "
+            "--use-hybrid-candidates --inference-window "
+            "--negatives 15 --random 0 "
+            "--neg-min-rank 1 "
+            "--out artifacts/training_pairs_v6.jsonl "
+            "--override training.cap_pos=null --override training.cap_hard=null"
+        ),
+        4,
+        False,
+        ["data", "out-index"],
+        "out-pairs-v6",
+    ),
+    "train-reranker-v6": (
+        # Train full multi-pos + full 15 neg (~120k pairs, ~7.5k steps, ~4h):
+        # caps null cả 2 tầng (mine đã giữ hết, train không cắt lại).
+        # Cùng hyperparams v5/BCE (1 biến duy nhất = data) — gate ≥ 0.9457.
+        "ir",
+        (
+            "train-transformer --config configs/production.yaml --loss bce "
+            "--epochs 1.0 --max-steps=-1 "
+            "--pairs artifacts/training_pairs_v6.jsonl "
+            "--output artifacts/models/reranker-v6 "
+            "--override training.pos_per_question=null "
+            "--override training.neg_hard_per_question=null"
+        ),
+        10,
+        True,
+        ["data", "out-pairs-v6"],
+        "out-reranker-v6",
+    ),
+    "eval-v6": (
+        # Gate v6: chấm adapter v6 trên candidate window — như eval-v5.
+        "ir",
+        (
+            "eval-rerank --config configs/production.yaml --sweep-blend --parallel 2 "
+            "--out artifacts/eval_report_v6.json "
+            "--override reranker.model_path=artifacts/models/reranker-v6"
+        ),
+        4,
+        True,
+        ["data", "out-candidates", "out-reranker-v6"],
+        None,
+    ),
+    "predict-v6": (
+        # Submission v6 (chạy sau khi eval-v6 pass gate): như predict-v5.
+        "ir",
+        (
+            "predict --config configs/production.yaml --parallel 2 "
+            "--override reranker.model_path=artifacts/models/reranker-v6 "
+            "--zip-output submissions/ir/submission_v6.zip"
+        ),
+        8,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-v6"],
+        None,
+    ),
     "eval-no-rerank": (
         # Diagnostic 19/09: retrieval-only (reranker type=none) trên candidate
         # window có sẵn — câu hỏi: LoRA champion cũ có đang KÉO recall xuống
@@ -495,6 +557,12 @@ STEP_GROUPS: dict[str, str] = {
     "train-reranker-v5": "chain-v5",
     "eval-v5": "chain-v5",
     "predict-v5": "chain-v5",
+    # v6 full-neg (KHÔNG cap): mine giữ hết pos + 15 neg (hardest-hybrid) →
+    # train multi-pos full (~120k pairs, ~4h) → eval gate ≥ 0.9457.
+    "mine-pairs-v6": "chain-v6",
+    "train-reranker-v6": "chain-v6",
+    "eval-v6": "chain-v6",
+    "predict-v6": "chain-v6",
     "prepare-sft": "qa",
     "train-generator": "qa",
     "predict-qa": "qa",
@@ -568,6 +636,15 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
         "legalir-out-reranker-v5",
         [ROOT / "artifacts" / "models" / "reranker-v5"],
     ),
+    # v6 full-neg: pairs + adapter riêng như v5.
+    "out-pairs-v6": (
+        "legalir-out-pairs-v6",
+        [ROOT / "artifacts" / "training_pairs_v6.jsonl"],
+    ),
+    "out-reranker-v6": (
+        "legalir-out-reranker-v6",
+        [ROOT / "artifacts" / "models" / "reranker-v6"],
+    ),
     "out-qa-generator": ("legalir-out-qa-generator", [ROOT / "artifacts" / "models"]),
     "out-lexical": ("legalir-out-lexical", _lexical_caches()),
     "out-candidates": (
@@ -593,6 +670,8 @@ DATASET_TITLES: dict[str, str] = {
     "out-reranker-st-bce": "LegalIR reranker BCE-v4 ST (LoRA)",
     "out-pairs-v5": "LegalIR pairs v5 (inference-window)",
     "out-reranker-v5": "LegalIR reranker v5 (LoRA)",
+    "out-pairs-v6": "LegalIR pairs v6 (full-neg)",
+    "out-reranker-v6": "LegalIR reranker v6 (LoRA)",
     "out-qa-generator": "LegalIR QA generator (LoRA Qwen3-1.7B)",
     "out-lexical": "LegalIR lexical cache",
     "out-candidates": "LegalIR candidates top-40",
@@ -607,6 +686,7 @@ REQUIRED_OUTPUTS: dict[str, tuple[str, ...]] = {
     "mine-pairs-v3": ("artifacts/training_pairs_v3.jsonl",),
     "mine-pairs-v4": ("artifacts/training_pairs_v4.jsonl",),
     "mine-pairs-v5": ("artifacts/training_pairs_v5.jsonl",),
+    "mine-pairs-v6": ("artifacts/training_pairs_v6.jsonl",),
     "train-reranker": ("artifacts/models/reranker-lora/adapter_config.json",),
     "train-reranker-lambda": ("artifacts/models/reranker-lambda/adapter_config.json",),
     "dump": ("artifacts/rankings_dev_full.json",),

@@ -240,7 +240,7 @@ Tái lập reproduce: stack hiện tại deterministic từ data hiện tại (m
 |---|---|---|---|---|
 | 1 | **mine v5 + train v5 (inference-window, dense chunks) — XONG 19/09, ADOPT** | ~2h GPU | dev 0.9407 (+0.7), private 0.9311 — baseline mới | eval-v5 pass gate; miss-Q 37 (fix 18/regress 4), buried 27→16 |
 | 2 | **RRF fusion rerank × dense** (thay linear blend) | 0 GPU, ~30' code | 27 miss rank_6_20 — **+2.26 offline (0.9353)** | §7e: dense đưa gold vào top-5 38.9% miss, final/rerank 0% |
-| 3 | **Metadata vào input reranker** (prepend số hiệu/năm/loại VB vào passage) | retrain ~2h | 19/27 ca "query không đủ tin hiệu" — metadata là signal duy nhất còn lại | §7g: 70% miss, query không phân biệt được bằng cặp query–chunk |
+| 3 | **Metadata vào input reranker — header exact-match KILLED 19/09** | 0 GPU audit | audit 21 miss v5: strict-sep 0/21, mềm 1-1-19 (có ca header đẩy sai: query 2023, gold 2008, blocker 2023) | blocker cùng vintage/loại với gold nên exact-match không tách được; chỉ còn biến thể fuzzy chưa bằng chứng |
 | 4 | **v7 iterative mining** (self-mining từ blocker thật) | ~10h | 22 miss rank_6_20 | §7c: mine hiện tại chưa từng sinh near-tie (0 neg > pos) |
 | 5 | **Embedder legal-specific** (CATI-AI-vietnamese-legal-v3) | re-index ~30' + retrain | 9 outside — trần first-stage 0.9723 | — |
 | 6 | **BM25 backbone** | Rẻ | 9 outside — chunk 350-3500 chars | — |

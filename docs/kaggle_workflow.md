@@ -90,6 +90,10 @@ Mỗi lần `run <step>`:
 | `train-reranker-v5` | T4×2 | data, out-pairs-v5 | *(gate)* Train BCE trên pairs v5 → push `out-reranker-v5` (output riêng). Gate ≥ 0.9247 (+0.5 vs 0.9203) |
 | `eval-v5` | T4×2 | data, out-candidates, out-reranker-v5 | *(diagnostic)* Gate v5 → `eval_report_v5.json` (không push) |
 | `predict-v5` | T4×2 | data, out-index, out-lexical, out-reranker-v5 | Submission v5 (chạy sau khi eval pass gate) → `submissions/ir/submission_v5.zip` (không đè bản private champion) |
+| `mine-pairs-v6` | CPU | data, out-index | *(full-neg)* Giữ hết pos + 15 neg/window (multi-pos, neg mang hạng RRF) → push `out-pairs-v6` (~115k pairs) |
+| `train-reranker-v6` | T4×2 | data, out-pairs-v6 | *(full)* Train BCE multi-pos full (~7.5k steps, ~4h) → push `out-reranker-v6`. Gate ≥ 0.9457 |
+| `eval-v6` | T4×2 | data, out-candidates, out-reranker-v6 | *(diagnostic)* Gate v6 → `eval_report_v6.json` (không push) |
+| `predict-v6` | T4×2 | data, out-index, out-lexical, out-reranker-v6 | Submission v6 → `submissions/ir/submission_v6.zip` (không đè v5) |
 | `eval-lambda` | T4×2 | data, out-candidates, out-reranker-lambda | *(diagnostic)* Gate Lambda như `eval` nhưng trỏ adapter Lambda → `artifacts/eval_report_lambda.json` (không push). Adopt ⇔ recall ≥ 0.9177 |
 | `dump` | T4×2 | data, out-index, out-reranker, out-lexical | *(diagnostic)* Gate end-to-end + dump 6 scores×40/câu → `rankings_dev_full.json` (về qua pull-output, không push) |
 | `predict` | T4×2 | data, out-index, out-lexical, out-reranker | *(diagnostic từ 19/09 — chạy tay cho public)* Submission rerank-only (LTR gỡ 16/09) |

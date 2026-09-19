@@ -14,9 +14,17 @@ import pytest
 from legal.training.pairs import (
     _hybrid_candidate_doc_ids,
     _hybrid_candidate_doc_order,
+    _hybrid_doc_hardness,
     _inference_chunk_scores,
     _inference_window_candidates,
 )
+
+
+def test_hybrid_doc_hardness_theo_hang_rrf():
+    # Mine v6: neg mang hạng RRF doc — hạng cao (blocker) điểm cao hơn.
+    hardness = _hybrid_doc_hardness(["doc-a", "doc-b", "doc-c"])
+    assert hardness == {"doc-a": -1.0, "doc-b": -2.0, "doc-c": -3.0}
+    assert _hybrid_doc_hardness([]) == {}
 
 
 def test_inference_window_candidates_per_doc_topk_in_doc_order():
