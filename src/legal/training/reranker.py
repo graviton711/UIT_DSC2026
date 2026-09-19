@@ -260,10 +260,17 @@ def train_transformer_reranker(
         forbidden_question_ids,
     )
     n_pos = sum(int(row["label"]) for row in train_rows)
+    n_neg = len(train_rows) - n_pos
     if n_pos == 0:
         raise ValueError(
             "Train set 0 positive — cap sai? (None = giữ hết, 0 = bỏ hết; "
             "kiểm tra training.pos_per_question trong config/--override)"
+        )
+    if n_neg == 0:
+        raise ValueError(
+            "Train set 0 negative — retrieval_score rơi hết vào nhóm random "
+            "(bug 19/09: hardness âm + neg_random=0 cắt sạch) hoặc caps sai? "
+            "kiểm tra mine retrieval_score và training.neg_*_per_question"
         )
     logger.info(
         "Nạp %d reranker training pairs (%d positive / %d negative, %d câu eval held-out)",

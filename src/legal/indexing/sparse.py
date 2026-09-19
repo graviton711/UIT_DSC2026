@@ -256,10 +256,19 @@ class LexicalRetriever:
             raise RuntimeError("LexicalRetriever chưa được fit")
         return _reference_scores(query, self.reference_index, len(self.documents))
 
-    def score_all(self, query: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def score_all(
+        self,
+        query: str,
+        chunk_scores: tuple[np.ndarray, np.ndarray] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         if self.word_matrix is None or self.char_matrix is None:
             raise RuntimeError("LexicalRetriever chưa được fit")
-        chunk_word, chunk_char = self._word_char_chunk_scores(query)
+        if chunk_scores is None:
+            chunk_word, chunk_char = self._word_char_chunk_scores(query)
+        else:
+            # Caller đã tính (vd mine gọi score_chunk_channels trước) — tái dùng,
+            # khỏi transform + matmul lần 2. Cùng phép tính → bit-identical.
+            chunk_word, chunk_char = chunk_scores
         references = _reference_scores(query, self.reference_index, len(self.documents))
         return _minmax(self._pool_chunks(chunk_word)), _minmax(self._pool_chunks(chunk_char)), references
 

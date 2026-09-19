@@ -85,25 +85,44 @@ def _hybrid_candidate_doc_ids(
     return set(_hybrid_candidate_doc_order(sparse_combined, dense_doc_scores, documents, top_k))
 
 
+def _doc_chunk_slices(chunk_doc_idx: np.ndarray) -> dict[int, np.ndarray]:
+    """chunk indices theo từng doc — sort 1 lần thay vì nonzero-scan mỗi câu.
+
+    `np.nonzero(chunk_doc_idx == i)` 40 lần/câu trên 267k phần tử là điểm nóng
+    mine (~0.3s/câu). Sort stable 1 lần (~0.5s tổng), mỗi câu chỉ slice.
+    Thứ tự trong slice = chỉ số chunk tăng dần = đúng thứ tự nonzero →
+    argpartition sau đó cho kết quả bit-identical.
+    """
+    order = np.argsort(chunk_doc_idx, kind="stable")
+    keys, starts = np.unique(chunk_doc_idx[order], return_index=True)
+    bounds = np.append(starts, len(order))
+    return {int(k): order[s:e] for k, s, e in zip(keys, bounds[:-1], bounds[1:])}
+
+
 def _inference_window_candidates(
     select_scores: np.ndarray,
     chunk_doc_idx: np.ndarray,
     doc_order: list[str],
     document_indices: dict[str, int],
     chunk_k: int,
+    doc_slices: dict[int, np.ndarray] | None = None,
 ) -> list[int]:
     """Candidate chunk của cửa sổ serve: mỗi doc top-`chunk_k` theo select_scores.
 
     Mirror `LexicalRetriever.best_chunk_indices` (cùng argpartition + argsort)
     nhưng chạy theo THỨ TỰ doc RRF → candidate list trùng khít cái reranker
     gặp lúc inference. Doc không có chunk bị bỏ qua (serve cũng vậy).
+    `doc_slices` (từ `_doc_chunk_slices`) thay scan — bit-identical.
     """
     picks: list[int] = []
     for doc_id in doc_order:
         doc_index = document_indices.get(doc_id)
         if doc_index is None:
             continue
-        idxs = np.nonzero(chunk_doc_idx == doc_index)[0]
+        if doc_slices is not None:
+            idxs = doc_slices.get(doc_index, np.empty(0, dtype=np.intp))
+        else:
+            idxs = np.nonzero(chunk_doc_idx == doc_index)[0]
         if not len(idxs):
             continue
         take = min(max(1, chunk_k), len(idxs))
@@ -120,8 +139,13 @@ def _hybrid_doc_hardness(doc_order: list[str]) -> dict[str, float]:
     đúng kẻ giết gold lúc inference), thay vì chunk sparse cao (có thể nằm ở
     doc RRF hạng 30 vô hại). Mine v6: score_source=sparse nhưng neg mang điểm
     hybrid — sparse chỉ chọn pool, hybrid quyết thứ tự giữ.
+
+    PHẢI dương (1/rank): `_cap_pairs_per_question` phân loại hard/random bằng
+    `retrieval_score > 0` — giá trị âm (bản đầu) rớt hết vào nhóm random rồi bị
+    `neg_random=0` cắt sạch (bug train-v6 19/09: 32.757 pos / 0 neg, loss sập
+    về 0). Rank 1 → 1.0 cao nhất, giữ thứ tự hardest-first.
     """
-    return {doc_id: float(-rank) for rank, doc_id in enumerate(doc_order, start=1)}
+    return {doc_id: 1.0 / rank for rank, doc_id in enumerate(doc_order, start=1)}
 
 
 def _inference_chunk_scores(
@@ -130,11 +154,15 @@ def _inference_chunk_scores(
     lexical: Any,
     query: str,
     sparse_scores: np.ndarray,
+    query_embedding: np.ndarray | None = None,
 ) -> np.ndarray:
     """Chunk score ĐÚNG như serve — đọc `reranker.chunk_selection` (ranking.py).
 
     `dense`: điểm dense từng chunk (cần embeddings == lexical chunks, guard y
     hệt `HybridRanker.rank`). `sparse` (mặc định): giữ điểm sparse.
+    `query_embedding`: qemb đã encode sẵn cho câu này (mine batch 1 lần) —
+    tái dùng thay vì forward 568M lại mỗi câu. Cùng weights/instruction/MRL
+    truncate + masked pooling (batch-invariant) → bit-identical.
     """
     selection = str(config.get("reranker", {}).get("chunk_selection", "sparse"))
     if selection != "dense":
@@ -146,6 +174,11 @@ def _inference_chunk_scores(
             f"dense chunks ({len(pipeline.dense.embeddings)}) != lexical "
             f"chunks ({len(lexical.chunks)}) — chunk_selection=dense chỉ đúng khi "
             "dense thừa kế chunking lexical"
+        )
+    if query_embedding is not None:
+        return np.asarray(
+            pipeline.dense.embeddings @ np.asarray(query_embedding, dtype=np.float32),
+            dtype=np.float32,
         )
     return np.asarray(pipeline.dense.chunk_scores(query), dtype=np.float32)
 
@@ -245,7 +278,9 @@ def mine_training_pairs(
         else:
             query_encoder = SentenceTransformer(model_name, trust_remote_code=True)
             encode_kwargs: dict[str, Any] = {
-                "batch_size": 32,
+                # Batch lớn cho CPU vectorize (queries ngắn, ~67MB/batch) —
+                # masked pooling nên batch-size không đổi giá trị embeddings.
+                "batch_size": 256,
                 "normalize_embeddings": True,
                 "show_progress_bar": False,
                 "convert_to_numpy": True,
@@ -306,6 +341,7 @@ def mine_training_pairs(
     # chunk→doc POSITION (int) cho max-pool; document_id (str) KHÔNG dùng
     # làm index numpy được (IndexError 15/09 trên kernel retrieve-candidates).
     chunk_doc_idx = np.asarray(lexical.chunk_document_indices, dtype=np.intp)
+    doc_slices = _doc_chunk_slices(chunk_doc_idx)
     chunk_doc_ids = np.fromiter(
         (documents[index].document_id for index in lexical.chunk_document_indices),
         dtype=object,
@@ -358,7 +394,8 @@ def mine_training_pairs(
         invalid = positive_ids - set(by_id)
         if invalid:
             raise ValueError(f"Nhãn {sorted(invalid)} không tồn tại trong corpus")
-        scores = lexical.score_chunks(question.text)
+        chunk_word, chunk_char = lexical.score_chunk_channels(question.text)
+        scores = chunk_word + chunk_char
         order = np.argsort(-scores)
         # Recall@40: max-pool chunk→doc, check gold in top-40 docs
         doc_scores = np.zeros(len(documents), dtype=np.float32)
@@ -374,7 +411,9 @@ def mine_training_pairs(
             # Stage-aware mining: sparse per-question (nhanh ~0.2s),
             # dense vectorized 1 matmul (~5ms). Window trống → skip.
             qi = processed - 1
-            word, char, references = lexical.score_all(question.text)
+            word, char, references = lexical.score_all(
+                question.text, chunk_scores=(chunk_word, chunk_char)
+            )
             metadata_scores = lexical.metadata_scores_all(question.text)
             rcfg = config["retrieval"]
             sparse_combined = (
@@ -397,7 +436,8 @@ def mine_training_pairs(
                 # ĐÚNG scorer inference (dense nếu chunk_selection=dense), xếp
                 # theo hạng doc RRF — candidate list = đúng cái reranker gặp.
                 select_scores = _inference_chunk_scores(
-                    config, pipeline, lexical, question.text, scores
+                    config, pipeline, lexical, question.text, scores,
+                    query_embedding=hybrid_qembs[qi],
                 )
                 serve_chunk_k = max(
                     1, int(config.get("reranker", {}).get("chunk_k", 5) or 5)
@@ -408,6 +448,7 @@ def mine_training_pairs(
                     allowed_order,
                     lexical.document_indices,
                     serve_chunk_k,
+                    doc_slices=doc_slices,
                 )
                 order = np.asarray(picks, dtype=np.intp)
                 hybrid_hardness = _hybrid_doc_hardness(allowed_order)

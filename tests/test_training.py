@@ -128,6 +128,28 @@ def test_cap_zero_drops_all_of_that_kind():
     assert len(kept) == 2  # mỗi câu 1 hard negative
 
 
+def test_cap_hybrid_scores_survive_null_caps():
+    # Regression train-v6 19/09: neg mang điểm hybrid DƯƠNG NHỎ (1/rank:
+    # 1.0/0.5/0.33...) phải qua được classifier hard (> 0), không rớt vào
+    # nhóm random rồi bị neg_random=0 cắt sạch (bản hardness âm cũ làm train
+    # còn 32.757 pos / 0 neg, loss sập về 0).
+    rows = [
+        _row("q1", 1, 0.9),
+        _row("q1", 0, 1.0),
+        _row("q1", 0, 0.5),
+        _row("q1", 0, 1.0 / 3),
+        _row("q1", 0, 0.0),
+    ]
+    kept = _cap_pairs_per_question(rows, pos_per_question=None, neg_hard_per_question=None, neg_random_per_question=0)
+    labels = [(r["question_id"], r["label"], r["retrieval_score"]) for r in kept]
+    assert labels == [
+        ("q1", 1, 0.9),
+        ("q1", 0, 1.0),
+        ("q1", 0, 0.5),
+        ("q1", 0, 1.0 / 3),
+    ]  # giữ hết hard (> 0), bỏ random (== 0.0)
+
+
 def test_train_rejects_zero_positive_data(tmp_path):
     # BCE im lặng học "đoán 0" nếu train set toàn negative — phải fail sớm.
     pairs = tmp_path / "p.jsonl"
@@ -145,6 +167,28 @@ def test_train_rejects_zero_positive_data(tmp_path):
         "\n".join(__import__("json").dumps(row) for row in rows), encoding="utf-8"
     )
     with pytest.raises(ValueError, match="0 positive"):
+        train_transformer_reranker(pairs, tmp_path / "o", seed=1, loss="bce", eval_fraction=0.0)
+
+
+def test_train_rejects_zero_negative_data(tmp_path):
+    # Đối xứng guard trên: train toàn positive (bug train-v6 19/09 — hardness
+    # âm rớt nhóm random, còn 32.757 pos / 0 neg) thì BCE học "luôn đoán 1",
+    # loss sập về 0 trong 200 steps. Phải fail ở phút thứ 2, không đốt 4h GPU.
+    pairs = tmp_path / "p.jsonl"
+    rows = [
+        {
+            "question_id": f"q{i}",
+            "label": 1,
+            "retrieval_score": 0.9,
+            "query": f"câu {i}",
+            "passage": "đoạn",
+        }
+        for i in range(4)
+    ]
+    pairs.write_text(
+        "\n".join(__import__("json").dumps(row) for row in rows), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="0 negative"):
         train_transformer_reranker(pairs, tmp_path / "o", seed=1, loss="bce", eval_fraction=0.0)
 
 

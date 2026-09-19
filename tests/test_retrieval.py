@@ -117,3 +117,16 @@ def test_write_atomic_npz_roundtrip(tmp_path):
     assert loaded["embeddings"].shape == (5, 768)
     assert loaded["embeddings"].dtype == np.float32
     assert not list(tmp_path.glob("*.tmp*"))
+
+
+def test_score_all_tai_dung_chunk_scores(tmp_path):
+    """Mine gọi score_chunk_channels 1 lần rồi truyền vào score_all —
+    kết quả phải bit-identical với tính 2 lần (giữ SHA pairs)."""
+    lexical, _ = _tiny_lexical(tmp_path)
+    query = "mức lương tối thiểu vùng"
+    chunk_word, chunk_char = lexical.score_chunk_channels(query)
+    word, char, refs = lexical.score_all(query, chunk_scores=(chunk_word, chunk_char))
+    word0, char0, refs0 = lexical.score_all(query)
+    np.testing.assert_array_equal(word, word0)
+    np.testing.assert_array_equal(char, char0)
+    np.testing.assert_array_equal(refs, refs0)

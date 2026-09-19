@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from legal.training.pairs import (
+    _doc_chunk_slices,
     _hybrid_candidate_doc_ids,
     _hybrid_candidate_doc_order,
     _hybrid_doc_hardness,
@@ -22,9 +23,31 @@ from legal.training.pairs import (
 
 def test_hybrid_doc_hardness_theo_hang_rrf():
     # Mine v6: neg mang hạng RRF doc — hạng cao (blocker) điểm cao hơn.
+    # PHẢI dương: _cap phân loại hard/random bằng score > 0 (bug 19/09:
+    # hardness âm rớt hết vào nhóm random, train còn 0 neg).
     hardness = _hybrid_doc_hardness(["doc-a", "doc-b", "doc-c"])
-    assert hardness == {"doc-a": -1.0, "doc-b": -2.0, "doc-c": -3.0}
+    assert hardness == {"doc-a": 1.0, "doc-b": 0.5, "doc-c": 1.0 / 3}
+    assert all(v > 0 for v in hardness.values())
     assert _hybrid_doc_hardness([]) == {}
+
+
+def test_doc_slices_khop_nonzero_scan():
+    # Precompute 1 lần thay 40 scan/câu — picks phải bit-identical.
+    rng = np.random.default_rng(2026)
+    chunk_doc_idx = rng.integers(0, 40, size=2000)
+    scores = rng.random(2000).astype(np.float32)
+    doc_order = [f"doc-{i}" for i in rng.permutation(40)]
+    doc_indices = {f"doc-{i}": i for i in range(40)}
+    # map chunk_doc_idx (int position) — dung truc tiep nhu mine
+    ref = _inference_window_candidates(scores, chunk_doc_idx, doc_order, doc_indices, 5)
+    got = _inference_window_candidates(
+        scores, chunk_doc_idx, doc_order, doc_indices, 5,
+        doc_slices=_doc_chunk_slices(chunk_doc_idx),
+    )
+    assert got == ref
+    # doc khong chunk + doc la deu skip nhu cu
+    slices = _doc_chunk_slices(np.array([0, 0, 2], dtype=np.intp))
+    assert list(slices[0]) == [0, 1] and list(slices[2]) == [2] and 1 not in slices
 
 
 def test_inference_window_candidates_per_doc_topk_in_doc_order():
