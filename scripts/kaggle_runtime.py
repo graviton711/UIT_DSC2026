@@ -237,13 +237,6 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-pairs-v3 → artifacts/training_pairs_v3.jsonl")
         else:
             LOGGER.warning("Không mount được legalir-out-pairs-v3 — thiếu training pairs v3")
-    if "out-pairs-v4" in MOUNTS:
-        source = find_input("legalir-out-pairs-v4")
-        if source is not None:
-            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
-            LOGGER.info("Copy out-pairs-v4 → artifacts/training_pairs_v4.jsonl")
-        else:
-            LOGGER.warning("Không mount được legalir-out-pairs-v4 — thiếu training pairs v4 (multi-pos)")
     if "out-pairs-v5" in MOUNTS:
         source = find_input("legalir-out-pairs-v5")
         if source is not None:
@@ -279,20 +272,6 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-reranker → artifacts/models/")
         else:
             LOGGER.warning("Không mount được legalir-out-reranker — bắt đầu không có model")
-    if "out-reranker-lambda" in MOUNTS:
-        source = find_input("legalir-out-reranker-lambda")
-        if source is not None:
-            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
-            LOGGER.info("Copy out-reranker-lambda → artifacts/models/")
-        else:
-            LOGGER.warning("Không mount được legalir-out-reranker-lambda — thiếu adapter Lambda")
-    if "out-reranker-st-bce" in MOUNTS:
-        source = find_input("legalir-out-reranker-st-bce")
-        if source is not None:
-            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
-            LOGGER.info("Copy out-reranker-st-bce → artifacts/models/")
-        else:
-            LOGGER.warning("Không mount được legalir-out-reranker-st-bce — thiếu adapter BCE-v4")
     if "out-reranker-v5" in MOUNTS:
         source = find_input("legalir-out-reranker-v5")
         if source is not None:
@@ -432,14 +411,14 @@ _MOUNT_SKIP: dict[str, tuple[str, ...]] = {
     "out-index": ("dense_cache", "index"),
     "out-lexical": ("dense_cache",),
     "out-pairs-v3": ("training_pairs_v3.jsonl",),
-    "out-pairs-v4": ("training_pairs_v4.jsonl",),
     "out-candidates": ("candidates_top40.jsonl",),
     # out-scores không có consumer trong chain (diagnostic chạy tay) nên không
     # skip — step nào mount nó trong tương lai thì thêm lại.
     # Không skip file dump (rankings_dev_full.json): step dump diagnostic ghi
     # tươi mỗi lần chạy, file về local qua pull-output. Chỉ mount mà không đọc
     # (dead mount) mới là rác.
-    "out-reranker": ("models/reranker-lora",),
+    # out-reranker (champion cũ): gỡ 19/09 cùng adopt v5 — không step nào mount
+    # (rollback thì mount tay).
     "out-qa-generator": ("models/qa-lora",),
 }
 
@@ -528,8 +507,6 @@ def _lexical_cache_sources() -> list[Path]:
 # KHÔNG push cả models/ (bundle adapter track khác + rác local đi theo dataset).
 ADAPTER_DATASETS: dict[str, str] = {
     "out-reranker": "reranker-lora",
-    "out-reranker-lambda": "reranker-lambda",
-    "out-reranker-st-bce": "reranker-st-bce",
     "out-reranker-v5": "reranker-v5",
     "out-reranker-v6": "reranker-v6",
 }
@@ -577,10 +554,7 @@ def push_dataset(name: str) -> None:
         "out-index": "legalir-out-index",
         "out-lexical": "legalir-out-lexical",
         "out-pairs-v3": "legalir-out-pairs-v3",
-        "out-pairs-v4": "legalir-out-pairs-v4",
         "out-reranker": "legalir-out-reranker",
-        "out-reranker-lambda": "legalir-out-reranker-lambda",
-        "out-reranker-st-bce": "legalir-out-reranker-st-bce",
         "out-pairs-v5": "legalir-out-pairs-v5",
         "out-reranker-v5": "legalir-out-reranker-v5",
         "out-pairs-v6": "legalir-out-pairs-v6",
@@ -616,20 +590,10 @@ def push_dataset(name: str) -> None:
         sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v3.jsonl"]
         sources = [s for s in sources if s.is_file()]
         title = "LegalIR reranker training pairs v3"
-    elif name == "out-pairs-v4":
-        sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v4.jsonl"]
-        sources = [s for s in sources if s.is_file()]
-        title = "LegalIR reranker training pairs v4 (multi-pos)"
     elif name == "out-reranker":
         # 1-track-1 theo chuẩn models/<adapter>/... (xem ADAPTER_DATASETS) —
         # chỉ stage reranker-lora, không bundle cả models/ local.
         title = "LegalIR reranker full-v3 (LoRA)"
-    elif name == "out-reranker-lambda":
-        # 1-track-1 theo chuẩn models/<adapter>/... (xem ADAPTER_DATASETS).
-        title = "LegalIR reranker Lambda (LoRA)"
-    elif name == "out-reranker-st-bce":
-        # 1-track-1 theo chuẩn models/<adapter>/... (xem ADAPTER_DATASETS).
-        title = "LegalIR reranker BCE-v4 ST (LoRA)"
     elif name == "out-pairs-v5":
         sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v5.jsonl"]
         sources = [s for s in sources if s.is_file()]

@@ -1,173 +1,107 @@
-# UIT Data Science Challenge 2026 — LegalIR & LegalQA
+# LegalIR & LegalQA — Vietnamese Legal Retrieval and QA
 
-Pipeline dùng chung ~8.500 văn bản pháp luật:
+Single pipeline over a shared corpus of ~8,500 legal documents:
 
-- **Task 1 — LegalIR:** truy xuất tối đa 5 `document_id`/câu hỏi; chấm **Recall** (chính) + Precision (phụ).
-- **Task 2 — LegalQA:** sinh câu trả lời tiếng Việt; chấm METEOR + ROUGE-L.
+- **Task 1 — LegalIR:** retrieve up to 5 `document_id` per question. Scored by **Recall** (primary) + Precision (tiebreak).
+- **Task 2 — LegalQA:** generate Vietnamese prose answers. Scored by **METEOR** (primary) + ROUGE-L.
 
-Submission tốt nhất reproduce được: **Task 1 private Recall 0.9311** (19/09, adapter v5 inference-window + RRF fusion — champion hiện tại). Trước đó: public 0.9258 (18/09, RRF + LoRA cũ). Champion lịch sử 0.9343 (02/09, chain champion — KHÔNG còn reproduce được từ data hiện tại: corpus drift 17–26/08, xem timeline 14/09).
+One CLI (`legal --task ir|qa`) drives the whole pipeline from data to `submission.zip`. Heavy steps (dense index, LoRA train, predict) run on Kaggle T4 GPUs via `scripts/kaggle_cli.py`; everything else runs locally.
 
-## 1. Chuẩn bị dữ liệu
+## Requirements
 
-Kéo dữ liệu BTC vào đúng cấu trúc (chi tiết: [data/README.md](data/README.md), [docs/legalir.md](docs/legalir.md), [docs/legalqa.md](docs/legalqa.md)):
+- [uv](https://docs.astral.sh/uv/) for environment management.
+- GPU with ≥4GB VRAM for training/reranking (T4-class 16GB measured; 2 GPUs speed up index/train via DDP, 1 GPU works at ~2x runtime).
+- RTX 50 series if torch reports missing kernel image:
+  `uv pip install --upgrade torch --index-url https://download.pytorch.org/whl/cu128`
 
-```text
-data/legalir/train.json                                # 7.000 câu hỏi train (BTC)
-data/legalir/public_test/public-official.json          # 1.000 câu public test (BTC)
-data/legalir/private_test/private-official.json         # 2.080 câu private test (BTC) — predict vòng hiện tại
-data/legalir/selected_contexts/selected-contexts/      # corpus ~8.500 văn bản — giải nén
-data/legalqa/                                          # task 2, cấu trúc tương tự
-  (selected_contexts/ là thư mục giải nén từ selected-contexts.zip,
-   có cấp con selected-contexts/ chứa các file context_*.json)
+```powershell
+uv sync --extra ml
 ```
 
-`dev_500.json` (500 câu dev có nhãn dùng trong chain bên dưới) đã có sẵn trong
-repo — tách từ `train.json` seed 2026. **Dùng nguyên file này**, không tách lại,
-mọi số kỳ vọng bên dưới mới khớp. Kiểm tra dữ liệu trước khi chạy:
+## Data layout
+
+Place the released files as follows (details: [data/README.md](data/README.md)):
+
+```text
+data/legalir/train.json                             # 7,000 training questions
+data/legalir/public_test/public-official.json       # 1,000 public-test questions
+data/legalir/private_test/private-official.json     # 2,080 private-test questions (current round)
+data/legalir/selected_contexts/selected-contexts/   # corpus, extracted from selected-contexts.zip
+data/legalqa/                                       # same structure for Task 2
+```
+
+`data/legalir/dev_500.json` (500 labeled dev questions, split from `train.json` with seed 2026) is committed. **Use it as-is** — do not re-split; all expected numbers assume this exact file. Sanity-check the data before running:
 
 ```powershell
 uv run legal --task ir inspect --config configs/legacy_sparse.yaml
 uv run legal --task qa inspect --config configs/qa_extractive.yaml
 ```
 
-## 2. Cài đặt
+## Smoke test (<10 minutes, local GPU)
 
-Cài [uv](https://docs.astral.sh/uv/), rồi:
-
-```powershell
-uv sync --extra ml   # core + torch CUDA (group dev: pytest/ruff tự include)
-```
-
-- RTX 50 series nếu torch báo "no kernel image":
-  `uv pip install --upgrade torch --index-url https://download.pytorch.org/whl/cu128`
-- **GPU:** T4-class 16GB đã đo. 2 GPU nhanh hơn (index/train DDP); mọi bước chạy được trên 1 GPU (runtime ~2x).
-
-### Smoke end-to-end — 1 lệnh, <10'
-
-Kiểm tra toàn bộ chain reproduce chạy được trên máy local (GPU ≥4GB), trên
-một phần nhỏ **data thật** (fixture seed 2026: ~104 docs, 60 train, 20 test):
+End-to-end check on a small slice of real data (seed-2026 fixture: ~104 docs, 60 train, 20 test). All artifacts go to `artifacts/smoke*/` and `submissions/ir/submission_smoke.zip` — never overwrites the real chain. First run downloads ~4.5GB of models.
 
 ```powershell
 uv run python scripts/smoke_reproduce.py
 ```
 
-Trích fixture → chạy đúng 6 bước chain (split → mine → index → train LoRA 20
-steps → evaluate → predict + validate) — tất cả dùng chung
-`configs/smoke.yaml`, mỗi bước đọc đúng section của mình; cùng hyperparams
-semantic với production, chỉ đổi data + max_steps + rerank batch/length (GPU
-4GB). Mọi artifact vào `artifacts/smoke*/` + `submissions/ir/submission_smoke.zip`
-— **không đè gì của chain thật**. Cuối chạy in checklist verify + recall eyeball
-(trên 20 câu dev fixture). Lần đầu +~4.5GB download model (dense + reranker).
-
-## 3. Reproduce Task 1 — từ data đến submission.zip
-
-Chain đầy đủ **chỉ từ data BTC**, rerank-only (LTR gỡ 16/09). Tổng ~8-9h trên T4×2.
-
-### Bước 0 — Tách dev set (CPU, vài giây)
+## 3. Reproduce Task 1 — from data to submission.zip
 
 ```powershell
 uv run python scripts/split_dev.py
-```
-
-Sinh `data/legalir/dev_500.json` (500 câu — đo gate và
-`training.exclude_dev` của mine) — shuffle seed 2026, deterministic.
-
-### Bước 1 — Mine training pairs (CPU, ~10')
-
-```powershell
 uv run legal --task ir mine-negatives --config configs/production.yaml
-```
-
-Kỳ vọng: **37.619 pairs / 6.272 câu** ghi vào `artifacts/training_pairs_v3.jsonl`
-— champion protocol 17/08 (đọc từ `production.yaml`): mine trên **train.json
-7.000 câu thứ tự gốc**, cap **1 positive + 5 hard negative** mỗi câu theo thứ tự
-sample, **loại 500 câu dev** (`training.exclude_dev` — chống leak). Mine in
-SHA256 — tham chiếu bản reproduce được hiện tại
-`79e7912f...19e972266` (deterministic: mine lại ra SHA hệt).
-File champion `1666c3b1...41ba5d6f` (17/08) KHÔNG tái tạo được từ data hiện tại
-(corpus drift) — giữ làm reference, không dùng train.
-
-### Bước 2 — Dense index (GPU, ~2-2.5h trên T4×2)
-
-```powershell
 uv run legal --task ir index-dense --config configs/production.yaml
-```
-
-Kỳ vọng: dense cache + FAISS index trong `artifacts/`.
-
-### Bước 3 — Train reranker (GPU, 2.1h trên T4×2; ~4h trên 1 GPU)
-
-```powershell
 uv run legal --task ir train-transformer --config configs/production.yaml
-```
-
-2 GPU: chạy qua `accelerate launch -m legal.cli --task ir train-transformer --config configs/production.yaml` (DDP effective batch 16).
-
-### Bước 4 — Gate + dump rankings (GPU, ~1h)
-
-```powershell
 uv run legal --task ir evaluate --config configs/production.yaml
-```
-
-Kỳ vọng: **dev Recall@5 ≈ 0.9127** (đo 16/09 trên dump tươi); dump `rankings_dev_full.json` tự ghi theo config.
-
-### Bước 5 — Predict + validate (GPU, ~1.5-2h)
-
-```powershell
 uv run legal --task ir predict --config configs/production.yaml
 uv run legal --task ir validate --config configs/production.yaml
 ```
 
-Kỳ vọng: `submissions/ir/submission.zip` hợp lệ (schema + cảnh báo chấm 0: [docs/submission_guide.md](docs/submission_guide.md)). Public chưa đo lại sau khi gỡ LTR 16/09 — số tune cũ 0.9307 không còn áp dụng (xem [docs/benchmark.md](docs/benchmark.md)).
+Steps read their own section of `configs/production.yaml` (mine → `training.pairs_path`, train → `training.*`, evaluate → dev gate + rankings dump, predict/validate → `output.*`). On 2×T4 via `accelerate launch` for training (DDP); on Kaggle use the equivalent chain (`docs/kaggle_workflow.md`). Measured numbers live in [docs/benchmark.md](docs/benchmark.md), not here.
 
 ## 4. Reproduce Task 2 — LegalQA
 
 ```powershell
-# Đường extractive (CPU, chạy ngay):
+# Extractive baseline (CPU, no model download):
 uv run legal --task qa predict --config configs/qa_extractive.yaml
 
-# Đường generator (GPU): train SFT LoRA trước
+# Generator path (GPU): prepare SFT records, train LoRA, predict
 uv run legal --task qa prepare-sft --config configs/qa.yaml
 uv run legal --task qa train-generator --config configs/qa.yaml
 uv run legal --task qa predict --config configs/qa.yaml
 
-# Kiểm tra bài nộp
+# Validate the submission
 uv run legal --task qa validate --config configs/qa.yaml
 ```
 
-## 5. Kiểm tra trước khi nộp
+## Verification
 
 ```powershell
 uv run pytest -q
 uv run ruff check src tests scripts
 ```
 
-## Cấu trúc
+## Project structure
 
 ```text
-configs/                 production.yaml + smoke.yaml (chain 1), qa_*.yaml (chain 2),
-                         legacy_*.yaml (biên bản phép thử — vai trò từng file: configs/README.md)
-data/legalir, legalqa/   Dữ liệu chính thức; sample/ là fixture smoke test
+configs/          production.yaml + smoke.yaml (Task 1), qa_*.yaml (Task 2),
+                  legacy_*.yaml (frozen experiment snapshots — see configs/README.md)
 src/legal/
-  chunking/              Chunk + metadata
-  indexing/              Sparse (TF-IDF), dense (FAISS)
-  retrieval/             Retrieve + rerank + IR metrics/submission
-  generation/            LLM answer + QA metrics/submission
-  prompts/               Prompt YAML
-  training/              Mining pairs + train reranker + SFT generator
-  utils/                 Config, logging, data, io, text
-submissions/ir, qa/      Bài nộp
-scripts/                 split_dev.py, smoke_reproduce.py, mine_pairs.py,
-                         retrieve_candidates.py, score_zeroshot.py, margin_analysis.py,
-                         eval_candidates.py,
-                         kaggle_cli.py + kaggle_runtime.py + kaggle_migrate.py (Kaggle — dev nội bộ)
-                         archive/ (code đóng sổ: LLM fixer/probe, bench dense, eval candidates)
-tests/                   Unit tests
+  chunking/       Chunk + metadata
+  indexing/       Sparse (TF-IDF), dense (FAISS)
+  retrieval/      Retrieve + rerank + IR metrics/submission
+  generation/     LLM answer + QA metrics/submission
+  prompts/        YAML prompts
+  training/       Mine pairs + train reranker + SFT generator
+  utils/          Config, logging, data, io, text
+scripts/          kaggle_cli.py + kaggle_runtime.py (Kaggle execution), smoke/split/dev utilities
+tests/            Unit tests
+docs/             System architecture, benchmarks, submission guide, Kaggle workflow
 ```
 
-## Tài liệu
+## Documentation
 
-- [Kiến trúc hệ thống](docs/system_architecture.md) — pipeline, module, constraint
-- [Benchmark](docs/benchmark.md) — toàn bộ phép thử + số đo đã đóng sổ
-- [Hướng dẫn submission](docs/submission_guide.md) — schema + checklist nộp bài
-- [Quy trình Kaggle](docs/kaggle_workflow.md) — step chi tiết, dataset, migration
+- [System architecture](docs/system_architecture.md) — pipeline, modules, constraints
+- [Benchmark](docs/benchmark.md) — all measured experiments and results
+- [Submission guide](docs/submission_guide.md) — schema and pre-submit checklist
+- [Kaggle workflow](docs/kaggle_workflow.md) — GPU steps, datasets, recovery

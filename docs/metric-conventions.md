@@ -52,7 +52,8 @@ Ghi chú tên (xong 18/09): `retrieve_candidates.py` log `window_hit_rate@K`
   từ doc), MaxP là cầu nối sang doc.
 - Training v3 1-pos/câu (gold thứ 2+ bị drop, không poison neg-pool);
   eval đã cho partial credit đúng. Training v4 multi-pos (giữ tất cả golds
-  trong window, 18/09) — chain-lambda đọc v4, champion giữ v3.
+  trong window, 18/09) — track lambda đã cắt 19/09 (chưa từng ra số);
+  multi-pos thật sự chạy ở v6 (cap null cả 2 tầng).
 
 ## 5. Drift dev↔public (đo 18/09, bổ sung private 19/09)
 

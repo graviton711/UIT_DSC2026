@@ -36,9 +36,12 @@ MANUAL_TOOLS = {
 RETIRED_DATASETS: set[str] = {
     "out-pairs-v2",
     "out-pairs-hybrid",
+    "out-pairs-v4",  # track lambda chết 19/09 (chưa từng ra số gate)
     "out-reranker-micro",
     "out-reranker-micro-hybrid",
     "out-reranker-listnet",  # chain ListNet nghỉ 17/09 (chuyển Lambda)
+    "out-reranker-lambda",  # track lambda chết 19/09
+    "out-reranker-st-bce",  # track ST-parity chết 19/09
 }
 
 
@@ -163,33 +166,73 @@ def test_mount_skip_keys_all_mounted() -> None:
         assert key in mounted, f"_MOUNT_SKIP[{key}] thừa — không step nào mount"
 
 
-def test_chain_mounts_match_producers() -> None:
-    """Khóa chain mounts: train-reranker ăn out-pairs-v3, mine không cần out-scores."""
+def test_consumer_mounts_match_config_adapter() -> None:
+    """Step chấm/predict bằng adapter config phải mount đúng dataset của nó.
+
+    Bug adopt v5 19/09: production đổi model_path → reranker-v5 nhưng 5 steps
+    (dump/eval/predict/predict-private/audit) còn mount out-reranker (champion
+    cũ) → kernel thiếu model, crash Hub error. Test suy dataset từ config.
+    """
+    import yaml
+
     module = _load_cli()
-    assert module.STEPS["train-reranker"][4] == ["data", "out-pairs-v3"]
-    assert module.STEPS["mine-pairs-v3"][4] == ["data", "out-candidates"]
-    assert module.STEPS["predict-lambda"][4] == ["data", "out-index", "out-lexical", "out-reranker-lambda"]
-    assert module.STEPS["predict-private"][4] == ["data", "out-index", "out-lexical", "out-reranker"]
-    assert module.STEPS["predict-v5"][4] == ["data", "out-index", "out-lexical", "out-reranker-v5"]
-    assert "out-reranker" not in module.STEPS["predict-v5"][4]
+    configs: dict[str, dict] = {}
+
+    def cfg_of(args_str: str) -> dict:
+        match = re.search(r"--config\s+(\S+)", args_str)
+        path = ROOT / (match.group(1) if match else "configs/production.yaml")
+        if str(path) not in configs:
+            configs[str(path)] = yaml.safe_load(path.read_text(encoding="utf-8"))
+        return configs[str(path)]
+
+    def expected_dataset(task: str, config: dict) -> str | None:
+        key = "reranker" if task == "ir" else "generation"
+        adapter = Path(str(config.get(key, {}).get("model_path", ""))).name
+        if not adapter:
+            return None
+        for ds_name, (_slug, paths) in module.DATASETS.items():
+            if any(adapter == part for p in paths for part in Path(str(p)).parts):
+                return ds_name
+        return None
+
+    for name, step in sorted(module.STEPS.items()):
+        task, args_str = step[0], step[1]
+        if not any(k in args_str for k in ("predict ", "evaluate ", "eval-rerank ", "audit ")):
+            continue
+        if "reranker.model_path=" in args_str or "reranker.type=none" in args_str:
+            continue
+        need = expected_dataset(task, cfg_of(args_str))
+        if need is None:
+            continue
+        assert need in (step[4] or []), (
+            f"step {name} dùng adapter config nhưng mount thiếu {need}"
+        )
+
+
+def test_chain_mounts_match_producers() -> None:
+    """Khóa chain mounts: train ăn pairs do mine push, predict không lẫn adapter."""
+    module = _load_cli()
+    assert module.STEPS["train-reranker-v5"][4] == ["data", "out-pairs-v5"]
+    assert module.STEPS["mine-pairs-v5"][4] == ["data", "out-index"]
+    assert module.STEPS["predict-private"][4] == ["data", "out-index", "out-lexical", "out-reranker-v5"]
     assert module.STEPS["train-reranker-v6"][4] == ["data", "out-pairs-v6"]
     assert module.STEPS["predict-v6"][4] == ["data", "out-index", "out-lexical", "out-reranker-v6"]
     assert "out-reranker" not in module.STEPS["predict-v6"][4]
     # Hai track không mount chéo adapter nhau (trộn là sai âm thầm).
-    assert "out-reranker-lambda" not in module.STEPS["predict"][4]
-    assert "out-reranker" not in module.STEPS["predict-lambda"][4]
+    assert "out-reranker-v6" not in module.STEPS["predict-private"][4]
+    assert "out-reranker" not in module.STEPS["predict-v6"][4]
     # Mọi mount out-* trong MỌI chain phải do step trước đó push (trừ data).
     # Pass-through/self-mount gỡ sạch 16/09 cùng LTR — mount nào không đọc
     # là dep giả, cấm trở lại.
     chains = {
         group: [name for name, grp in module.STEP_GROUPS.items() if grp == group]
-        for group in ("chain", "chain-lambda")
+        for group in ("chain", "chain-v6")
     }
-    assert set(chains) == {"chain", "chain-lambda"}
-    # chain-lambda nối tiếp chain chính (dùng lại pairs/index/candidates đã push,
-    # không re-run) — duyệt main trước, lambda sau, chung 1 tập pushed.
+    assert set(chains) == {"chain", "chain-v6"}
+    # chain-v6 nối tiếp chain chính (dùng lại index/candidates đã push,
+    # không re-run) — duyệt main trước, v6 sau, chung 1 tập pushed.
     pushed: set[str] = set()
-    for name in chains["chain"] + chains["chain-lambda"]:
+    for name in chains["chain"] + chains["chain-v6"]:
         mounts = module.STEPS[name][4] or []
         push = module.STEPS[name][5]
         for mount in mounts:

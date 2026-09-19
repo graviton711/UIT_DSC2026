@@ -118,7 +118,7 @@ Dev 500 câu tách khỏi train (seed 2026). Tương quan dev→public giữ t�
 | v5 (adapter mới + fusion) | 0.9407 | 0.9311 (private 2080) | **−0.96** |
 
 Public ≈ dev + 1 điểm hầu như mọi lần (2 lần gần nhất là −1.17/−0.79 vì public khó hơn ở near-tie). Không phải bug — khi so sánh 2 số phải đọc cùng tập.
-| **BCE-v4 multi-pos (train ST)** | — | pending — kernel train chạy 19/09 (0 pos_weight=30359 bug → đã fix; đợi eval-bce-v4) |
+| **BCE-v4 multi-pos (train ST)** | — | KILL 19/09 cùng track lambda (train 0-pos, chưa từng ra số gate) |
 
 ## 7. Offline insight hunt — 17/09 (0 GPU, dump dev 500)
 
