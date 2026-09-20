@@ -2,12 +2,12 @@
 
 | File | Vai trò | Ai dùng |
 |---|---|---|
-| `production.yaml` | **Chain Task 1 hiện tại** — 8 bước `split_dev → mine → index → train → evaluate → train_ltr → predict → validate`; đang thử reranker 3 epochs. Mốc 0.9343 là kết quả lịch sử của cấu hình full-v3 1 epoch | README mục 3, kaggle steps production |
+| `production.yaml` | **Chain reproduce Task 1** — production mặc định rerank-only theo `main`; section `ltr` chỉ phục vụ nhánh optional của chain thử nghiệm | README mục 3, kaggle steps production/experiment |
 | `smoke.yaml` | **Smoke end-to-end** trên fixture nhỏ (104 docs/60 train/20 test) — cùng chain, ~5-15' | `scripts/smoke_reproduce.py` |
 | `qa.yaml` | Task 2 competitive (generator LoRA) — **STALE**, QA on hold | QA steps |
 | `qa_extractive.yaml` | Task 2 baseline extractive — tham chiếu | `inspect`, mining QA |
-| `legacy_sparse.yaml` | **[Biên bản phép thử]** sparse-only 0.8153 — không thuộc chain hiện tại | kaggle legacy steps |
-| `legacy_hybrid.yaml` | **[Biên bản phép thử]** hybrid+rerank micro 0.9277; 2 step đang sống còn dùng (`audit-ir-dev-ltr`, `dump-rankings-dev`) | kaggle legacy steps |
+| `legacy_sparse.yaml` | **[Biên bản phép thử]** sparse-only 0.8153 — không thuộc chain hiện tại, không còn kaggle step nào dùng | `tests/test_config_base.py`, `scripts/archive/eval_candidates_dev.py`, `scripts/archive/llm_fixer_smoke.py` |
+| `legacy_hybrid.yaml` | **[Biên bản phép thử]** hybrid+rerank micro 0.9277 — không còn kaggle step nào dùng (audit-ir-dev đã chuyển sang production.yaml) | `tests/test_config_base.py`, `scripts/archive/eval_candidates_dev.py` |
 
 Không có kế thừa giữa file (`base:` đã bỏ 05/09) — mỗi file tự chứa, một lệnh
 = một file. Giá trị trùng giữa các file là **cố ý**: giống nhau vì cùng protocol

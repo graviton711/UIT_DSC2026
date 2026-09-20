@@ -3,14 +3,16 @@
 Template: scripts/kaggle_cli.py replace placeholder __B64_ZIP__, __ARGS__,
 __MOUNTS__, __ENV_VARS__, __PUSH_DATASETS__ rồi `kaggle kernels push`.
 
-Sau job: gom kết quả vào /kaggle/working/output/, push dataset nếu step yêu cầu
-(out-index/out-reranker), cleanup phần còn lại, local pull output sau complete.
+Sau job: gom kết quả vào /kaggle/working/output/, push dataset nếu step yêu
+cầu, chờ version mới `ready`, rồi fire-and-forget step kế tiếp. Lỗi
+publish/handoff dừng chain; local vẫn có thể pull output sau complete.
 
 Layout /kaggle:
 - /kaggle/input/<slug>/             read-only: data + sản phẩm task trước (zip/folder)
 - /kaggle/working/legalir/          writable: source + job
 - /kaggle/working/output/           kết quả gom lại (local pull)
 """
+
 
 from __future__ import annotations
 
@@ -25,6 +27,17 @@ import sys
 import time
 import zipfile
 from pathlib import Path
+
+# Tắt "Loading weights: X%..." khi Transformers materialize model (spam log
+# kernel 100+ dòng mỗi lần load). ENV var chỉ tắt tqdm thường; còn thanh
+# materialize do tqdm trong `modeling_utils` — chặn bằng disable_progress_bar.
+os.environ.setdefault("TRANSFORMERS_TQDM_DISABLE", "1")
+try:
+    from transformers.utils import logging as _hf_logging
+
+    _hf_logging.disable_progress_bar()
+except ImportError:
+    pass  # Trên kernel chưa cài transformers ở bootstrap: env var lo phần còn lại
 
 # ==== GENERATED CONFIG — kaggle_cli.py replace các placeholder (json.dumps) ====
 B64_ZIP = __B64_ZIP__  # type: ignore  # noqa: F821
@@ -218,20 +231,6 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-lexical → artifacts/dense_cache/ (lexical cache — bỏ fit TF-IDF)")
         else:
             LOGGER.warning("Không mount được legalir-out-lexical — lexical sẽ fit từ đầu (~10-12 phút/shard)")
-    if "d1-v36" in MOUNTS:
-        source = find_input("legalir-d1-v36-calibration")
-        if source is not None:
-            extract_dataset_dir(source, PROJECT_DIR / "artifacts" / "d1_pool80_inputs")
-            LOGGER.info("Copy frozen D1 v36 inputs → artifacts/d1_pool80_inputs/")
-        else:
-            LOGGER.warning("Không mount được legalir-d1-v36-calibration")
-    if "d1-c-v40" in MOUNTS:
-        source = find_input("legalir-d1-c-v40-frozen")
-        if source is not None:
-            extract_dataset_dir(source, PROJECT_DIR / "artifacts" / "d2_inputs")
-            LOGGER.info("Copy frozen D1-C v40 inputs → artifacts/d2_inputs/")
-        else:
-            LOGGER.warning("Không mount được legalir-d1-c-v40-frozen")
     if "out-pairs-v3" in MOUNTS:
         source = find_input("legalir-out-pairs-v3")
         if source is not None:
@@ -239,6 +238,20 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-pairs-v3 → artifacts/training_pairs_v3.jsonl")
         else:
             LOGGER.warning("Không mount được legalir-out-pairs-v3 — thiếu training pairs v3")
+    if "out-pairs-v5" in MOUNTS:
+        source = find_input("legalir-out-pairs-v5")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-pairs-v5 → artifacts/training_pairs_v5.jsonl")
+        else:
+            LOGGER.warning("Không mount được legalir-out-pairs-v5 — thiếu training pairs v5 (inference-window)")
+    if "out-pairs-v6" in MOUNTS:
+        source = find_input("legalir-out-pairs-v6")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-pairs-v6 → artifacts/training_pairs_v6.jsonl")
+        else:
+            LOGGER.warning("Không mount được legalir-out-pairs-v6 — thiếu training pairs v6 (full-neg)")
     if "out-candidates" in MOUNTS:
         source = find_input("legalir-out-candidates")
         if source is not None:
@@ -253,13 +266,6 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-scores → artifacts/reranker_scores.jsonl")
         else:
             LOGGER.warning("Không mount được legalir-out-scores — thiếu zero-shot scores")
-    if "out-rankings" in MOUNTS:
-        source = find_input("legalir-out-rankings")
-        if source is not None:
-            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
-            LOGGER.info("Copy out-rankings → artifacts/ (rankings_dev_full.json + booster LTR)")
-        else:
-            LOGGER.warning("Không mount được legalir-out-rankings — thiếu rankings dump")
     if "out-reranker" in MOUNTS:
         source = find_input("legalir-out-reranker")
         if source is not None:
@@ -267,6 +273,70 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-reranker → artifacts/models/")
         else:
             LOGGER.warning("Không mount được legalir-out-reranker — bắt đầu không có model")
+    if "out-reranker-v5" in MOUNTS:
+        source = find_input("legalir-out-reranker-v5")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-reranker-v5 → artifacts/models/")
+        else:
+            LOGGER.warning("Không mount được legalir-out-reranker-v5 — thiếu adapter v5")
+    if "out-reranker-v6" in MOUNTS:
+        source = find_input("legalir-out-reranker-v6")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-reranker-v6 → artifacts/models/")
+        else:
+            LOGGER.warning("Không mount được legalir-out-reranker-v6 — thiếu adapter v6")
+    for mount_name, slug, adapter_name in (
+        (
+            "out-reranker-lce-base",
+            "legalir-out-reranker-lce-base",
+            "reranker-lce-base",
+        ),
+        (
+            "out-reranker-lce-d1c",
+            "legalir-out-reranker-lce-d1c",
+            "reranker-lce-d1c",
+        ),
+    ):
+        if mount_name not in MOUNTS:
+            continue
+        source = find_input(slug)
+        if source is None:
+            raise FileNotFoundError(f"Không mount được {slug}")
+        extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+        adapter_config = (
+            PROJECT_DIR / "artifacts" / "models" / adapter_name / "adapter_config.json"
+        )
+        if not adapter_config.is_file():
+            raise FileNotFoundError(
+                f"Dataset {slug} sai layout; thiếu {adapter_config}"
+            )
+        LOGGER.info("Copy %s → artifacts/models/%s", mount_name, adapter_name)
+    if "out-pairs-d1c" in MOUNTS:
+        source = find_input("legalir-out-pairs-d1c")
+        if source is None:
+            raise FileNotFoundError("Không mount được legalir-out-pairs-d1c")
+        extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+        LOGGER.info("Copy out-pairs-d1c → artifacts/training_pairs_d1c.jsonl")
+    if "out-rankings-lce-d1c" in MOUNTS:
+        source = find_input("legalir-out-rankings-lce-d1c")
+        if source is None:
+            raise FileNotFoundError(
+                "Không mount được legalir-out-rankings-lce-d1c"
+            )
+        extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+        LOGGER.info("Copy out-rankings-lce-d1c → artifacts/")
+    if "d1-v36" in MOUNTS:
+        source = find_input("legalir-d1-v36-calibration")
+        if source is None:
+            raise FileNotFoundError("Không mount được legalir-d1-v36-calibration")
+        extract_dataset_dir(source, PROJECT_DIR / "artifacts" / "d1_pool80_inputs")
+    if "d1-c-v40" in MOUNTS:
+        source = find_input("legalir-d1-c-v40-frozen")
+        if source is None:
+            raise FileNotFoundError("Không mount được legalir-d1-c-v40-frozen")
+        extract_dataset_dir(source, PROJECT_DIR / "artifacts" / "d2_inputs")
     if "out-qa-generator" in MOUNTS:
         source = find_input("legalir-out-qa-generator")
         if source is not None:
@@ -291,11 +361,13 @@ def install_deps() -> None:
         # trong image Kaggle (bare install không nâng cấp). Pin >=4.51,<5 cũ
         # lôi 4.x mới nhất từ PyPI → khác version image champion → gradient
         # checkpointing đổi hành vi, loss 0.59→0.79, gate 0.9177→0.866.
-        # Nếu image bump 5.x (mất group_by_length) → crash sớm, pin lại là xong.
         "transformers",
         "datasets",
         "faiss-cpu",
-        "sentence-transformers",
+        # Train reranker chạy qua ST CrossEncoderTrainer (17/09) — API loss/
+        # trainer phải khớp local 5.6.1 (pin trong pyproject KHÔNG tới được
+        # kernel vì kernel dùng .[core], không phải .[ml]) → pin thẳng ở đây.
+        "sentence-transformers==5.6.1",
         "lightgbm",
         "kaggle>=2.2",
     ]
@@ -303,9 +375,26 @@ def install_deps() -> None:
         raise RuntimeError("pip install thất bại")
     # Fingerprint env — pip -q không lộ version, cần để truy khi kết quả lệch.
     run([sys.executable, "-c",
-         ("import torch,transformers,accelerate,peft;"
+         ("import torch,transformers,accelerate,peft,sentence_transformers;"
           "print('ENV', torch.__version__, transformers.__version__, "
-          "accelerate.__version__, peft.__version__)")])
+          "accelerate.__version__, peft.__version__, "
+          "'st', sentence_transformers.__version__)")])
+    # Sức khỏe GPU host (lottery T4 throttle/noisy-neighbor từng làm pace
+    # lệch vài lần mà code không đổi) — read-only, fail mềm.
+    try:
+        import subprocess as subprocess_mod
+
+        smi = shutil.which("nvidia-smi")
+        if smi:
+            probe = subprocess_mod.run(
+                [smi, "--query-gpu=index,name,clocks.sm,temperature.gpu,utilization.gpu",
+                 "--format=csv,nounits"],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            for line in (probe.stdout or "").strip().splitlines():
+                LOGGER.info("GPUHOST: %s", line)
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.warning("Không đọc được nvidia-smi: %s", exc)
 
 
 def run_job() -> int:
@@ -314,39 +403,22 @@ def run_job() -> int:
     # launch 1 process nếu máy có 1 GPU. Các steps khác (evaluate/predict/
     # audit) vẫn single-process — chạy DDP sẽ nhân đôi công việc vô ích.
     is_migrate = bool(ARGS) and ARGS[0] == "migrate-datasets"
-    is_ltr = bool(ARGS) and ARGS[0] == "train-ltr"
-    is_ltr_tune = bool(ARGS) and ARGS[0] == "tune-ltr"
-    is_ens_check = bool(ARGS) and ARGS[0] == "check-ensemble-oof"
     is_retrieve_candidates = bool(ARGS) and ARGS[0] == "retrieve-candidates"
     is_score_zeroshot = bool(ARGS) and ARGS[0] == "score-zeroshot"
+    is_mine_pairs = bool(ARGS) and ARGS[0] == "mine-pairs"
+    is_eval_rerank = bool(ARGS) and ARGS[0] == "eval-rerank"
+    is_grouped_lce = bool(ARGS) and ARGS[0] == "train-grouped-lce"
+    is_mine_d1c = bool(ARGS) and ARGS[0] == "mine-d1c"
+    is_ltr = bool(ARGS) and ARGS[0] == "train-ltr"
     is_d1_mini_train = bool(ARGS) and ARGS[0] == "d1-mini-train"
     is_d1_semihard_mini = bool(ARGS) and ARGS[0] == "d1-semihard-mini"
     is_d2_grouped_mini = bool(ARGS) and ARGS[0] == "d2-grouped-mini"
     is_d1_pool80_score = bool(ARGS) and ARGS[0] == "d1-pool80-score"
-    is_mine_pairs = bool(ARGS) and ARGS[0] == "mine-pairs"
     is_training = bool(ARGS) and ARGS[0] == "train-transformer"
     if is_migrate:
         # Migration datasets giữa accounts — script độc lập đọc env
         # (KAGGLE_* = acc đích, MIGRATE_SOURCE_* = acc nguồn từ .env).
         command = [sys.executable, str(PROJECT_DIR / "scripts" / "kaggle_migrate.py")]
-    elif is_ltr:
-        # LTR combiner — train LightGBM OOF trên rankings dump (CPU).
-        command = [sys.executable, str(PROJECT_DIR / "scripts" / "train_ltr.py")]
-    elif is_ltr_tune:
-        # Tune LTR one-shot — args sau tên step truyền thẳng cho script
-        # (khác train-ltr nuốt args; giữ nguyên train-ltr, không đụng).
-        command = [
-            sys.executable,
-            str(PROJECT_DIR / "scripts" / "tune_ltr.py"),
-            *ARGS[1:],
-        ]
-    elif is_ens_check:
-        # Check ensemble — script độc lập, args truyền thẳng như tune.
-        command = [
-            sys.executable,
-            str(PROJECT_DIR / "scripts" / "check_ensemble_oof.py"),
-            *ARGS[1:],
-        ]
     elif is_retrieve_candidates:
         # Retrieve lexical top-40 chunks — CPU script độc lập.
         command = [
@@ -361,8 +433,40 @@ def run_job() -> int:
             str(PROJECT_DIR / "scripts" / "score_zeroshot.py"),
             *ARGS[1:],
         ]
+    elif is_eval_rerank:
+        # Chấm lại reranker production trên candidate window có sẵn — GPU script
+        # độc lập, KHÔNG retrieve lại (đọc candidates_top40.jsonl).
+        command = [
+            sys.executable,
+            str(PROJECT_DIR / "scripts" / "eval_candidates.py"),
+            *ARGS[1:],
+        ]
+    elif is_mine_pairs:
+        # Mine pairs từ candidates + scores — CPU script độc lập.
+        command = [
+            sys.executable,
+            str(PROJECT_DIR / "scripts" / "mine_pairs.py"),
+            *ARGS[1:],
+        ]
+    elif is_grouped_lce:
+        command = [
+            sys.executable,
+            str(PROJECT_DIR / "scripts" / "train_grouped_lce.py"),
+            *ARGS[1:],
+        ]
+    elif is_mine_d1c:
+        command = [
+            sys.executable,
+            str(PROJECT_DIR / "scripts" / "mine_d1c.py"),
+            *ARGS[1:],
+        ]
+    elif is_ltr:
+        command = [
+            sys.executable,
+            str(PROJECT_DIR / "scripts" / "train_ltr.py"),
+            *ARGS[1:],
+        ]
     elif is_d1_mini_train:
-        # One isolated process orchestrates fresh paired D0/D1 mini arms.
         command = [
             sys.executable,
             str(PROJECT_DIR / "scripts" / "d1_local_self_mine.py"),
@@ -388,13 +492,6 @@ def run_job() -> int:
             str(PROJECT_DIR / "scripts" / "d1_pool80_score.py"),
             *ARGS[1:],
         ]
-    elif is_mine_pairs:
-        # Mine pairs từ candidates + scores — CPU script độc lập.
-        command = [
-            sys.executable,
-            str(PROJECT_DIR / "scripts" / "mine_pairs.py"),
-            *ARGS[1:],
-        ]
     elif is_training:
         launcher = shutil.which("accelerate") or str(Path(sys.executable).parent / "accelerate")
         command = [launcher, "launch", "-m", "legal.cli", "--task", MODULE, *ARGS]
@@ -410,19 +507,29 @@ def run_job() -> int:
 # phải sản phẩm của step, lần mount sau dataset cung cấp lại. collect_outputs
 # bỏ qua để pull chỉ tải sản phẩm thật (vài MB thay vì ~3.5GB dense/index).
 _MOUNT_SKIP: dict[str, tuple[str, ...]] = {
-    "out-index": ("dense_cache",),
+    # "index" (legal.duckdb, doc-store legacy trong dataset out-index): không
+    # code nào đọc (grep sạch) — collect nó là copy GBs vô ích, góp phần ENOSPC
+    # retrieve 18/09. Step index-dense (producer) có override clear-skip riêng.
+    "out-index": ("dense_cache", "index"),
     "out-lexical": ("dense_cache",),
     "out-pairs-v3": ("training_pairs_v3.jsonl",),
+    "out-pairs-v5": ("training_pairs_v5.jsonl",),
+    "out-pairs-v6": ("training_pairs_v6.jsonl",),
+    "out-pairs-d1c": ("training_pairs_d1c.jsonl", "d1c_self_mining"),
     "out-candidates": ("candidates_top40.jsonl",),
+    "out-reranker-v5": ("models",),
+    "out-reranker-v6": ("models",),
+    "out-reranker-lce-base": ("models",),
+    "out-reranker-lce-d1c": ("models",),
     "d1-v36": ("d1_pool80_inputs",),
     "d1-c-v40": ("d2_inputs",),
     # out-scores không có consumer trong chain (diagnostic chạy tay) nên không
     # skip — step nào mount nó trong tương lai thì thêm lại.
-    # out-rankings KHÔNG skip (fix 14/09): dump + oof + booster chỉ ~6MB mà là
-    # content thiết yếu — skip khiến step nào mount nó (train-ltr/tune) push
-    # version mới LÀM RƠI dump/oof (version replace, không merge). Mọi step
-    # mount out-rankings đều pass-through full content + products của mình.
-    "out-reranker": ("models/reranker-lora",),
+    # Không skip file dump (rankings_dev_full.json): step dump diagnostic ghi
+    # tươi mỗi lần chạy, file về local qua pull-output. Chỉ mount mà không đọc
+    # (dead mount) mới là rác.
+    # out-reranker (champion cũ): gỡ 19/09 cùng adopt v5 — không step nào mount
+    # (rollback thì mount tay).
     "out-qa-generator": ("models/qa-lora",),
 }
 
@@ -505,21 +612,70 @@ def _lexical_cache_sources() -> list[Path]:
     return ordered[:1]
 
 
-def push_dataset(name: str) -> bool:
-    """Push sản phẩm task lên Kaggle và chỉ thành công khi version mới ``ready``.
+# Dataset adapter 1-track-1: stage theo CHUẨN models/<adapter>/... (khớp
+# out-reranker: dataset root chứa models/reranker-lora/...). Mount vào
+# PROJECT_DIR/artifacts khôi phục đúng CLI path artifacts/models/<adapter>.
+# KHÔNG push cả models/ (bundle adapter track khác + rác local đi theo dataset).
+ADAPTER_DATASETS: dict[str, str] = {
+    "out-reranker": "reranker-lora",
+    "out-reranker-v5": "reranker-v5",
+    "out-reranker-v6": "reranker-v6",
+    "out-reranker-lce-base": "reranker-lce-base",
+    "out-reranker-lce-d1c": "reranker-lce-d1c",
+}
 
-    Giá trị trả về là contract của auto-chain: ``False`` phải chặn việc kích
-    hoạt step kế tiếp. Nếu không, một dataset version cũ vẫn tồn tại có thể
-    khiến kernel sau mount nhầm artifact stale dù step hiện tại đã chạy xong.
-    """
+
+def _stage_into(
+    staging: Path,
+    sources: list[Path],
+    stage_map: list[tuple[Path, str]],
+) -> None:
+    """Copy nguồn vào staging — stage_map giữ layout chuẩn (models/<adapter>/...)."""
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True)
+    for source in sources:
+        destination = staging / source.name
+        if source.is_dir():
+            shutil.copytree(source, destination, dirs_exist_ok=True)
+        else:
+            shutil.copy2(source, destination)
+    for src, rel in stage_map:
+        destination = staging / rel
+        if destination.exists():
+            shutil.rmtree(destination) if destination.is_dir() else destination.unlink()
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(src, destination, dirs_exist_ok=True)
+
+
+def _adapter_stage(name: str) -> tuple[Path, str] | None:
+    """(nguồn adapter local, đường dẫn staging) theo chuẩn models/<adapter>/..."""
+    adapter = ADAPTER_DATASETS.get(name)
+    if adapter is None:
+        return None
+    src = OUTPUT_DIR / "artifacts" / "models" / adapter
+    if not src.is_dir():
+        return None
+    return src, f"models/{adapter}"
+
+
+def push_dataset(name: str) -> bool:
+    """Publish a fresh dataset version and return only after it is ready."""
     import json as json_mod
 
     slug = {
         "out-index": "legalir-out-index",
         "out-lexical": "legalir-out-lexical",
         "out-pairs-v3": "legalir-out-pairs-v3",
-        "out-rankings": "legalir-out-rankings",
         "out-reranker": "legalir-out-reranker",
+        "out-pairs-v5": "legalir-out-pairs-v5",
+        "out-reranker-v5": "legalir-out-reranker-v5",
+        "out-pairs-v6": "legalir-out-pairs-v6",
+        "out-reranker-v6": "legalir-out-reranker-v6",
+        "out-reranker-lce-base": "legalir-out-reranker-lce-base",
+        "out-pairs-d1c": "legalir-out-pairs-d1c",
+        "out-reranker-lce-d1c": "legalir-out-reranker-lce-d1c",
+        "out-rankings-lce-d1c": "legalir-out-rankings-lce-d1c",
         "out-qa-generator": "legalir-out-qa-generator",
         "out-candidates": "legalir-out-candidates",
         "out-scores": "legalir-out-scores",
@@ -534,41 +690,63 @@ def push_dataset(name: str) -> bool:
 
     dataset_full = f"{owner}/{slug}"
 
+    # (nguồn, đường dẫn tương đối trong staging) — cho dataset cần layout khác
+    # tên nguồn local (adapter 1-track-1 stage thành models/<adapter>/...).
+    sources: list[Path] = []
+    stage_map: list[tuple[Path, str]] = []
+    staged = _adapter_stage(name)
+    if staged is not None:
+        stage_map.append(staged)
+
     # Xác định nội dung cần push
     if name == "out-index":
         sources = [OUTPUT_DIR / "artifacts" / d for d in ("dense_cache",)]
         sources = [s for s in sources if s.is_dir()]
         title = "LegalIR out-index (dense)"
-    elif name == "out-rankings":
-        # rankings_dev_full.json (dump champion) + booster LTR — push những
-        # file nào đang tồn tại. Gate-1 eval push dump (booster chưa có);
-        # train-ltr push booster fullv3 (production.yaml ltr.save_model).
-        # train-ltr-tune push thêm tune report/params + fold models ensemble.
-        # Backup booster/dump cũ chỉ sống trong version history Kaggle.
-        sources = [
-            OUTPUT_DIR / "artifacts" / f
-            for f in (
-                "rankings_dev_full.json",
-                "ltr_rerank_cross_fullv3.txt",
-                "ltr_oof_orders.json",
-                "ltr_tune_report.json",
-                "ltr_tune_best.json",
-                "ltr_ensemble_fullv3",
-            )
-        ]
-        sources = [s for s in sources if s.is_file() or s.is_dir()]
-        title = "LegalIR out-rankings"
     elif name == "out-pairs-v3":
         sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v3.jsonl"]
         sources = [s for s in sources if s.is_file()]
         title = "LegalIR reranker training pairs v3"
     elif name == "out-reranker":
-        # Keep the dataset layout `models/reranker-lora/...`; mounting it into
-        # PROJECT_DIR/artifacts restores the CLI path
-        # `artifacts/models/reranker-lora` used by predict-ir-rerank.
-        sources = [OUTPUT_DIR / "artifacts" / "models"]
-        sources = [s for s in sources if s.is_dir()]
+        # 1-track-1 theo chuẩn models/<adapter>/... (xem ADAPTER_DATASETS) —
+        # chỉ stage reranker-lora, không bundle cả models/ local.
         title = "LegalIR reranker full-v3 (LoRA)"
+    elif name == "out-pairs-v5":
+        sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v5.jsonl"]
+        sources = [s for s in sources if s.is_file()]
+        title = "LegalIR pairs v5 (inference-window)"
+    elif name == "out-pairs-v6":
+        sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v6.jsonl"]
+        sources = [s for s in sources if s.is_file()]
+        title = "LegalIR pairs v6 (full-neg)"
+    elif name == "out-reranker-v5":
+        # 1-track-1 theo chuẩn models/<adapter>/... (xem ADAPTER_DATASETS).
+        title = "LegalIR reranker v5 (LoRA)"
+    elif name == "out-reranker-v6":
+        # 1-track-1 theo chuẩn models/<adapter>/... (xem ADAPTER_DATASETS).
+        title = "LegalIR reranker v6 (LoRA)"
+    elif name == "out-reranker-lce-base":
+        title = "LegalIR grouped LCE base reranker"
+    elif name == "out-pairs-d1c":
+        sources = [
+            OUTPUT_DIR / "artifacts" / "training_pairs_d1c.jsonl",
+            OUTPUT_DIR / "artifacts" / "d1c_self_mining",
+        ]
+        sources = [source for source in sources if source.exists()]
+        title = "LegalIR D1-C self-mined pairs"
+    elif name == "out-reranker-lce-d1c":
+        title = "LegalIR grouped LCE D1-C reranker"
+    elif name == "out-rankings-lce-d1c":
+        sources = [
+            OUTPUT_DIR / "artifacts" / filename
+            for filename in (
+                "rankings_dev_full.json",
+                "ltr_rerank_cross_fullv3.txt",
+                "ltr_oof_orders.json",
+            )
+        ]
+        sources = [source for source in sources if source.exists()]
+        title = "LegalIR LCE D1-C rankings and LTR"
     elif name == "out-qa-generator":
         # Keep the dataset layout `models/qa-lora/...`; mounting it into
         # PROJECT_DIR/artifacts restores `artifacts/models/qa-lora`.
@@ -591,21 +769,13 @@ def push_dataset(name: str) -> bool:
     else:
         return False
 
-    if not sources:
+    if not sources and not stage_map:
         LOGGER.warning("Không có nội dung %s để push", name)
         return False
 
     # Tạo staging
     staging = WORKING_DIR / "dataset-staging"
-    if staging.exists():
-        shutil.rmtree(staging)
-    staging.mkdir(parents=True)
-    for source in sources:
-        destination = staging / source.name
-        if source.is_dir():
-            shutil.copytree(source, destination, dirs_exist_ok=True)
-        else:
-            shutil.copy2(source, destination)
+    _stage_into(staging, sources, stage_map)
     # Guard vụ 13/09: Kaggle bắt title 6-50 ký tự — fail sớm ở local
     # thay vì cháy kernel 45' rồi mới rớt lúc push.
     if not 6 <= len(title) <= 50:
@@ -629,25 +799,30 @@ def push_dataset(name: str) -> bool:
     if dataset_exists:
         _prev = subprocess.run(
             ["kaggle", "datasets", "status", dataset_full, "--format", "json"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=30, check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
         )
         if _prev.returncode != 0:
             LOGGER.error(
-                "Không đọc được version hiện tại của %s; dừng để tránh nhầm version cũ",
+                "Không đọc được version hiện tại của %s; dừng để tránh artifact stale",
                 dataset_full,
             )
             return False
         try:
-            version_before = int(json_mod.loads(_prev.stdout).get("current_version_number", 0))
+            previous = json_mod.loads(_prev.stdout)
+            raw_version = previous.get("current_version_number")
+            if raw_version is None:
+                raw_version = previous.get("currentVersionNumber")
+            version_before = int(raw_version)
         except (json_mod.JSONDecodeError, AttributeError, TypeError, ValueError):
-            LOGGER.error(
-                "Không parse được version hiện tại của %s; dừng để tránh nhầm version cũ",
-                dataset_full,
-            )
+            LOGGER.error("Không parse được version hiện tại của %s", dataset_full)
             return False
         if version_before < 1:
-            LOGGER.error("Version hiện tại không hợp lệ cho %s: %d", dataset_full, version_before)
+            LOGGER.error("Version hiện tại không hợp lệ cho %s", dataset_full)
             return False
 
     if dataset_exists:
@@ -683,7 +858,10 @@ def push_dataset(name: str) -> bool:
             try:
                 info = json_mod.loads(result.stdout)
                 status = info.get("status", "")
-                version = info.get("current_version_number", 0)
+                version = info.get("current_version_number")
+                if version is None:
+                    version = info.get("currentVersionNumber", 0)
+                version = int(version or 0)
                 if status == "ready":
                     if version > version_before:
                         LOGGER.info("Dataset %s sẵn sàng (v%d)", dataset_full, version)
@@ -697,33 +875,33 @@ def push_dataset(name: str) -> bool:
             except (json_mod.JSONDecodeError, AttributeError):
                 pass
         time.sleep(15)
-    LOGGER.warning("Dataset %s chưa ready sau 10 phút", dataset_full)
+    LOGGER.error("Dataset %s chưa ready sau 10 phút", dataset_full)
     return False
 
 
 def push_next_chain_step() -> bool:
-    """Push step kế tiếp của distributed chain; ``False`` làm kernel fail-fast."""
+    """Push the next distributed step; malformed metadata fails closed."""
+
     import json as json_mod
 
-    try:
-        raw_steps = os.environ.get("LEGALIR_CHAIN_STEPS", "")
-        raw_index = os.environ.get("LEGALIR_CHAIN_INDEX", "")
-        steps = json_mod.loads(raw_steps) if raw_steps else []
-        index = int(raw_index) if raw_index else -1
-    except (ValueError, TypeError, json_mod.JSONDecodeError):
-        LOGGER.error("Chain metadata không hợp lệ; dừng trước khi push step kế tiếp")
-        return False
-    if not isinstance(steps, list):
-        LOGGER.error("LEGALIR_CHAIN_STEPS phải là JSON list; nhận %r", type(steps).__name__)
-        return False
-    if not steps:
+    raw_steps = os.environ.get("LEGALIR_CHAIN_STEPS", "")
+    raw_index = os.environ.get("LEGALIR_CHAIN_INDEX", "")
+    if not raw_steps and not raw_index:
         return True
+    try:
+        steps = json_mod.loads(raw_steps)
+        index = int(raw_index)
+    except (ValueError, TypeError, json_mod.JSONDecodeError):
+        LOGGER.error("Chain metadata không hợp lệ; dừng handoff")
+        return False
+    if not isinstance(steps, list) or not all(isinstance(step, str) for step in steps):
+        LOGGER.error("LEGALIR_CHAIN_STEPS phải là JSON list các tên step")
+        return False
     if not 0 <= index < len(steps):
-        LOGGER.error("LEGALIR_CHAIN_INDEX=%d ngoài phạm vi 0..%d", index, len(steps) - 1)
+        LOGGER.error("LEGALIR_CHAIN_INDEX=%s ngoài phạm vi", index)
         return False
     if index + 1 >= len(steps):
         return True
-
     next_step = steps[index + 1]
     LOGGER.info("Chain: push kernel step '%s' (%d/%d)", next_step, index + 2, len(steps))
     try:
@@ -738,13 +916,7 @@ def push_next_chain_step() -> bool:
             check=True,
         )
     except (subprocess.CalledProcessError, OSError) as exc:
-        LOGGER.error(
-            "Chain: push kernel '%s' thất bại (%s) — dừng chain; "
-            "chạy tay: python scripts/kaggle_cli.py run %s",
-            next_step,
-            exc,
-            next_step,
-        )
+        LOGGER.error("Chain: push kernel '%s' thất bại: %s", next_step, exc)
         return False
     return True
 
@@ -786,14 +958,10 @@ def main() -> None:
             for ds in PUSH_DATASETS:
                 if not push_dataset(ds):
                     LOGGER.error(
-                        "Chain dừng sau step hiện tại: output dataset '%s' chưa có version mới ready",
-                        ds,
+                        "Chain dừng: dataset '%s' không có version mới ready", ds
                     )
                     success = False
                     break
-        # Chain mode (fire-and-forget): push kernel tiếp theo rồi finish ngay,
-        # không poll — kernel con tự chạy độc lập. Handoff lỗi làm kernel hiện
-        # tại fail để không báo chain thành công giả.
         if success and not push_next_chain_step():
             success = False
     finally:

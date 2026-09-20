@@ -133,8 +133,7 @@ def load_chunks(
     """Chunk corpus, dùng cache JSONL theo fingerprint (nội dung + tham số chunking).
 
     Trả về `(chunks, fingerprint)`; fingerprint dùng chung cho cache lexical
-    (joblib), dense (npz) và store (DuckDB) nên artifact copy giữa các máy đều
-    tái dùng được.
+    (joblib) và dense (npz) nên artifact copy giữa các máy đều tái dùng được.
     """
     logger = get_logger("chunking")
     max_chars = int(chunking.get("max_chars", DEFAULT_MAX_CHARS)) if chunking else DEFAULT_MAX_CHARS

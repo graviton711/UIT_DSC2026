@@ -1,12 +1,24 @@
 from __future__ import annotations
 
+# Tắt "Loading weights: X%..." khi Transformers materialize model (spam log
+# kernel 100+ dòng mỗi lần load). TRANSFORMERS_TQDM_DISABLE chỉ tắt tqdm
+# thường; còn thanh này do tqdm trong `modeling_utils` — chặn bằng
+# `transformers.utils.logging.disable_progress_bar()` ngay lúc import.
+import os as _os
 import time
 from dataclasses import dataclass
+
+_os.environ.setdefault("TRANSFORMERS_TQDM_DISABLE", "1")
+try:
+    from transformers.utils import logging as _hf_logging
+
+    _hf_logging.disable_progress_bar()
+except ImportError:
+    pass  # Transformers chưa cài (unit test env): env var lo phần còn lại
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
-import joblib
 import numpy as np
 
 from legal.chunking.metadata import metadata_match_score
@@ -19,6 +31,8 @@ from legal.utils.text import (
     normalize_text,
     tokenize,
 )
+
+_os.environ.setdefault("TRANSFORMERS_TQDM_DISABLE", "1")
 
 FEATURE_NAMES = [
     "retrieval_score",
@@ -49,7 +63,7 @@ class PassageScoreBatch:
 def _doc_static_features(document: Document) -> tuple:
     """Phần feature KHÔNG phụ thuộc query — cache theo document_id.
 
-    pair_features được gọi ~20K lần trên ~6K docs unique (dump LTR):
+    pair_features được gọi ~20K lần trên ~6K docs unique (mỗi dump):
     extract_references quét toàn văn 3 lần/call (2 lần qua searchable property
     join lại mỗi lần truy cập) là chi phí chủ đạo. Memoization thuần — kết
     quả giống hệt. Không cache token set toàn văn (RAM quá lớn cho 6K docs).
@@ -92,22 +106,6 @@ def pair_features(query: str, document: Document, retrieval_score: float = 0.0) 
         log_length,
     ]
     return np.asarray(values, dtype=np.float32)
-
-
-class FeatureReranker:
-    def __init__(self, model_path: str | Path):
-        payload = joblib.load(model_path)
-        self.model = payload["model"] if isinstance(payload, dict) else payload
-
-    def score(
-        self, query: str, documents: list[Document], retrieval_scores: list[float]
-    ) -> np.ndarray:
-        features = np.vstack(
-            [pair_features(query, document, score) for document, score in zip(documents, retrieval_scores)]
-        )
-        if hasattr(self.model, "predict_proba"):
-            return np.asarray(self.model.predict_proba(features)[:, 1], dtype=np.float32)
-        return _sigmoid(np.asarray(self.model.decision_function(features), dtype=np.float32))
 
 
 class TransformerReranker:
@@ -185,35 +183,35 @@ class TransformerReranker:
         return self._score_passages(query, passages)
 
     def score_chunks_raw(self, query: str, passages: list[str]) -> np.ndarray:
-        """Return unmodified model logits in the supplied passage order.
-
-        D1 mining needs the latent score rather than a value reconstructed from
-        clipped sigmoid probabilities. Exceptions intentionally propagate so a
-        challenger can never fall back to sparse scores.
-        """
+        """Return raw model logits for incumbent-aware self-mining."""
 
         return self._score_passages_raw(query, passages)
 
     def score_chunks_with_logits(
         self, query: str, passages: list[str]
     ) -> PassageScoreBatch:
-        """Return raw logits and legacy sigmoid scores from one model pass."""
-
         raw_logits = self._score_passages_raw(query, passages)
-        return PassageScoreBatch(raw_logits=raw_logits, sigmoid_scores=_sigmoid(raw_logits))
+        return PassageScoreBatch(
+            raw_logits=raw_logits,
+            sigmoid_scores=_sigmoid(raw_logits),
+        )
 
     def _score_passages(self, query: str, passages: list[str]) -> np.ndarray:
         return _sigmoid(self._score_passages_raw(query, passages))
 
     def _score_passages_raw(self, query: str, passages: list[str]) -> np.ndarray:
-        logits_out: list[float] = []
-        total_batches = (len(passages) + self.batch_size - 1) // self.batch_size
+        if not passages:
+            return np.zeros(0, dtype=np.float32)
+        order = sorted(range(len(passages)), key=lambda index: len(passages[index]))
+        scores = np.zeros(len(passages), dtype=np.float32)
+        total_batches = (len(order) + self.batch_size - 1) // self.batch_size
         started = time.perf_counter()
         last_heartbeat = started
         for batch_index, start in enumerate(
-            range(0, len(passages), self.batch_size), start=1
+            range(0, len(order), self.batch_size), start=1
         ):
-            batch_passages = passages[start : start + self.batch_size]
+            batch_indices = order[start : start + self.batch_size]
+            batch_passages = [passages[index] for index in batch_indices]
             queries = [query] * len(batch_passages)
             encoded = self.tokenizer(
                 queries,
@@ -225,7 +223,7 @@ class TransformerReranker:
             ).to(self.device)
             with self.torch.inference_mode():
                 logits = self.model(**encoded).logits.reshape(-1).float().cpu().numpy()
-            logits_out.extend(np.asarray(logits, dtype=np.float32).tolist())
+            scores[batch_indices] = logits
             now = time.perf_counter()
             if now - last_heartbeat >= 60.0:
                 log_progress(
@@ -234,10 +232,10 @@ class TransformerReranker:
                     batch_index,
                     total_batches,
                     started,
-                    extra=f"passages={len(logits_out)}/{len(passages)}, device={self.device}",
+                    extra=f"passages={min(start + self.batch_size, len(order))}/{len(order)}, device={self.device}",
                 )
                 last_heartbeat = now
-        return np.asarray(logits_out, dtype=np.float32)
+        return scores
 
 
 def _resolve_path(value: str | Path, project_root: str | Path | None) -> Path:
@@ -250,7 +248,7 @@ def _resolve_path(value: str | Path, project_root: str | Path | None) -> Path:
 def build_reranker(
     config: dict[str, Any] | None,
     project_root: str | Path | None = None,
-) -> FeatureReranker | TransformerReranker | None:
+) -> TransformerReranker | None:
     """Build a reranker from the `reranker` config section, or None when disabled.
 
     Relative model paths are resolved against `project_root`; if the local path
@@ -262,16 +260,19 @@ def build_reranker(
     reranker_type = config.get("type", "none")
     if reranker_type == "none":
         return None
-    if reranker_type == "feature":
-        model_path = _resolve_path(config["model_path"], project_root)
-        if not model_path.exists():
-            raise FileNotFoundError(
-                f"Chưa có feature reranker tại {model_path}. Hãy chạy lệnh train-feature trước."
-            )
-        return FeatureReranker(model_path)
     if reranker_type == "transformer":
         local_model = _resolve_path(config["model_path"], project_root)
-        model_path = local_model if local_model.exists() else config["model_path"]
+        if local_model.exists():
+            model_path = local_model
+        else:
+            raw = str(config["model_path"])
+            if raw.startswith(("artifacts/", "artifacts\\", "models/", "./", "../")) or Path(raw).is_absolute():
+                raise FileNotFoundError(
+                    f"reranker.model_path không tồn tại: {local_model} — "
+                    "dataset adapter mount/extract sai layout? (vụ eval-v5 19/09: "
+                    "zip bung sai tầng nhưng không báo lỗi)"
+                )
+            model_path = config["model_path"]  # Hub id — để transformers tự tải
         return TransformerReranker(
             model_path,
             batch_size=int(config.get("batch_size", 4)),

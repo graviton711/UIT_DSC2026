@@ -76,9 +76,33 @@ def load_locked_pair_groups(
 ) -> list[PairGroup]:
     """Load a frozen exact-1:5 manifest without changing row or group order."""
 
+    return load_pair_groups(
+        pairs_path,
+        expected_sha256=expected_sha256,
+        expected_groups=expected_groups,
+        expected_positive_count=POSITIVE_COUNT,
+        expected_negative_count=NEGATIVE_COUNT,
+    )
+
+
+def load_pair_groups(
+    pairs_path: str | Path,
+    *,
+    expected_sha256: str | None = None,
+    expected_groups: int | None = None,
+    expected_positive_count: int | None = None,
+    expected_negative_count: int | None = None,
+) -> list[PairGroup]:
+    """Load query groups without reordering rows.
+
+    The frozen D2 mini calls this through :func:`load_locked_pair_groups` with
+    exact 1:5 checks.  Full experimental chains may keep every positive and
+    every mined negative, so only the basic group invariants are mandatory.
+    """
+
     path = Path(pairs_path)
     observed_sha256 = sha256_file(path)
-    if observed_sha256 != expected_sha256:
+    if expected_sha256 is not None and observed_sha256 != expected_sha256:
         raise ValueError(
             "Locked D2 pair SHA256 mismatch: "
             f"expected={expected_sha256}, observed={observed_sha256}"
@@ -99,7 +123,7 @@ def load_locked_pair_groups(
                 question_order.append(question_id)
             by_question[question_id].append(row)
 
-    if len(question_order) != expected_groups:
+    if expected_groups is not None and len(question_order) != expected_groups:
         raise ValueError(
             f"D2 cần đúng {expected_groups} groups, nhận {len(question_order)}"
         )
@@ -109,17 +133,30 @@ def load_locked_pair_groups(
     for question_id in question_order:
         rows = by_question[question_id]
         labels = [int(row.get("label", -1)) for row in rows]
-        if len(rows) != GROUP_SIZE:
+        positive_count = labels.count(1)
+        negative_count = labels.count(0)
+        if expected_positive_count is not None and positive_count != expected_positive_count:
             raise ValueError(
-                f"D2 group {question_id} có {len(rows)} rows; cần đúng {GROUP_SIZE}"
+                f"Group {question_id} có {positive_count} positives; "
+                f"cần {expected_positive_count}"
             )
-        if labels.count(1) != POSITIVE_COUNT or labels.count(0) != NEGATIVE_COUNT:
+        if expected_negative_count is not None and negative_count != expected_negative_count:
             raise ValueError(
-                f"D2 group {question_id} sai labels: positives={labels.count(1)}, "
-                f"negatives={labels.count(0)}"
+                f"Group {question_id} có {negative_count} negatives; "
+                f"cần {expected_negative_count}"
+            )
+        if positive_count < 1 or negative_count < 1:
+            raise ValueError(
+                f"Group {question_id} cần ít nhất 1 positive và 1 negative"
             )
         document_ids = [str(row.get("document_id", "")) for row in rows]
-        if not all(document_ids) or len(set(document_ids)) != GROUP_SIZE:
+        if not all(document_ids):
+            raise ValueError(f"Group {question_id} có document_id thiếu")
+        if (
+            expected_positive_count is not None
+            and expected_negative_count is not None
+            and len(set(document_ids)) != len(rows)
+        ):
             raise ValueError(f"D2 group {question_id} có document_id thiếu/trùng")
         for row in rows:
             pair_key = (
@@ -127,15 +164,17 @@ def load_locked_pair_groups(
                 str(row.get("document_id", "")),
                 str(row.get("chunk_id", "")),
             )
-            if pair_key in seen_pairs:
+            if (
+                expected_positive_count is not None
+                and expected_negative_count is not None
+                and pair_key in seen_pairs
+            ):
                 raise ValueError(f"D2 duplicate pair bất thường: {pair_key}")
             seen_pairs.add(pair_key)
             if not str(row.get("query", "")) or not str(row.get("passage", "")):
                 raise ValueError(f"D2 group {question_id} có query/passage rỗng")
         groups.append(PairGroup(question_id=question_id, rows=tuple(rows)))
 
-    if len(seen_pairs) != expected_groups * GROUP_SIZE:
-        raise AssertionError("D2 pair cardinality mismatch sau validation")
     return groups
 
 
@@ -222,6 +261,48 @@ def grouped_lce_loss(
     loss = (per_group * mask).sum() / denominator
     if not torch.isfinite(loss):
         raise FloatingPointError("Grouped LCE loss NaN/inf")
+    return loss
+
+
+def grouped_multi_positive_lce_loss(
+    logits,
+    labels,
+    pair_mask,
+    real_group_mask,
+    *,
+    tau: float = 1.0,
+):
+    """Localized CE for variable groups with one or more positives.
+
+    For one positive this is identical to ordinary grouped cross entropy.
+    With multiple positives it maximizes their combined softmax probability,
+    while padded pairs and padded groups contribute exactly zero.
+    """
+
+    import torch
+
+    if tau <= 0:
+        raise ValueError("tau phải dương")
+    if logits.ndim != 2 or labels.shape != logits.shape or pair_mask.shape != logits.shape:
+        raise ValueError("Grouped multi-positive LCE shape mismatch")
+    if real_group_mask.ndim != 1 or real_group_mask.shape[0] != logits.shape[0]:
+        raise ValueError("Grouped multi-positive real_group_mask shape mismatch")
+    valid = pair_mask.bool()
+    positives = labels.bool() & valid
+    if torch.any(positives.sum(dim=1) < 1):
+        raise ValueError("Mỗi group phải có ít nhất một positive")
+    scaled = logits.float() / float(tau)
+    negative_inf = torch.finfo(scaled.dtype).min
+    denominator = torch.logsumexp(scaled.masked_fill(~valid, negative_inf), dim=1)
+    numerator = torch.logsumexp(scaled.masked_fill(~positives, negative_inf), dim=1)
+    per_group = denominator - numerator
+    mask = real_group_mask.float()
+    count = mask.sum()
+    if count.item() <= 0:
+        raise ValueError("Grouped LCE batch không có real group")
+    loss = (per_group * mask).sum() / count
+    if not torch.isfinite(loss):
+        raise FloatingPointError("Grouped multi-positive LCE loss NaN/inf")
     return loss
 
 
@@ -594,4 +675,243 @@ def train_grouped_reranker(
         "optimizer_steps": int(trainer.state.global_step),
         "loss_finite": True,
         "metrics": metrics,
+    }
+
+
+def train_variable_grouped_lce(
+    groups: Sequence[PairGroup],
+    output_dir: str | Path,
+    *,
+    seed: int = 2026,
+    base_model: str = "BAAI/bge-reranker-v2-m3",
+    max_length: int = 2048,
+    expected_gpu_count: int = 2,
+    learning_rate: float = 2e-4,
+    warmup_ratio: float = 0.1,
+    tau: float = 1.0,
+) -> dict[str, Any]:
+    """Train grouped LCE on variable-size, possibly multi-positive groups.
+
+    This is the full-chain counterpart of the frozen 1:5 D2 mini trainer. It
+    preserves every row produced by the upstream miner and pads only inside a
+    collated batch; padded rows are masked from the localized CE objective.
+    """
+
+    if seed != 2026:
+        raise ValueError("Grouped LCE khóa seed=2026")
+    if not groups:
+        raise ValueError("Grouped LCE cần ít nhất một query group")
+    try:
+        import torch
+        from peft import LoraConfig, TaskType, get_peft_model
+        from torch.utils.data import Dataset, SequentialSampler
+        from transformers import (
+            AutoModelForSequenceClassification,
+            AutoTokenizer,
+            Trainer,
+            TrainingArguments,
+            set_seed,
+        )
+    except ImportError as exc:
+        raise RuntimeError("Cài extra ML bằng: uv sync --extra ml") from exc
+
+    if not torch.cuda.is_available() or torch.cuda.device_count() != expected_gpu_count:
+        raise RuntimeError(
+            "Grouped LCE full chain yêu cầu đúng 2 GPU; "
+            f"cuda={torch.cuda.is_available()}, gpu_count={torch.cuda.device_count()}"
+        )
+    gpu_names = [torch.cuda.get_device_name(index) for index in range(expected_gpu_count)]
+    set_seed(seed)
+    tokenizer = AutoTokenizer.from_pretrained(base_model, trust_remote_code=True)
+    queries = [str(row["query"]) for group in groups for row in group.rows]
+    passages = [str(row["passage"]) for group in groups for row in group.rows]
+    flat_tokens = tokenizer(
+        queries,
+        passages,
+        truncation=True,
+        max_length=max_length,
+        padding=False,
+    )
+    token_keys = list(flat_tokens.keys())
+    tokenized_groups: list[dict[str, Any]] = []
+    group_lengths: list[int] = []
+    cursor = 0
+    for group in groups:
+        size = len(group.rows)
+        pair_features = [
+            {key: flat_tokens[key][row_index] for key in token_keys}
+            for row_index in range(cursor, cursor + size)
+        ]
+        cursor += size
+        labels = [int(row["label"]) for row in group.rows]
+        if not any(labels) or all(labels):
+            raise ValueError(
+                f"Grouped LCE group {group.question_id} cần positive và negative"
+            )
+        group_lengths.append(max(len(item["input_ids"]) for item in pair_features))
+        tokenized_groups.append(
+            {
+                "group_id": group.question_id,
+                "pair_features": pair_features,
+                "labels": labels,
+                "real_group": 1.0,
+            }
+        )
+
+    global_groups_per_step = expected_gpu_count
+    ordered_indices = group_length_bucket_order(
+        [group.question_id for group in groups],
+        group_lengths,
+        seed=seed,
+        global_groups_per_step=global_groups_per_step,
+    )
+    ordered = [tokenized_groups[index] for index in ordered_indices]
+    real_order = [str(group["group_id"]) for group in ordered]
+    plan = synchronized_group_plan(real_order, world_size=global_groups_per_step)
+    slots = list(ordered)
+    for source_id in plan["padding_source_ids"]:
+        source = next(group for group in ordered if group["group_id"] == source_id)
+        slots.append(
+            {**source, "group_id": f"PAD:{source_id}", "real_group": 0.0}
+        )
+    slot_ids = [str(group["group_id"]) for group in slots]
+    if slot_ids != plan["slot_ids"]:
+        raise AssertionError("Grouped LCE synchronized slot plan mismatch")
+    expected_steps = int(plan["optimizer_steps"])
+
+    class GroupDataset(Dataset):
+        def __len__(self) -> int:
+            return len(slots)
+
+        def __getitem__(self, index: int) -> dict[str, Any]:
+            return slots[index]
+
+    class GroupCollator:
+        def __init__(self) -> None:
+            self.seen_slot_ids: list[str] = []
+
+        def __call__(self, features: list[dict[str, Any]]) -> dict[str, Any]:
+            self.seen_slot_ids.extend(str(group["group_id"]) for group in features)
+            max_group_size = max(len(group["pair_features"]) for group in features)
+            flat_features: list[dict[str, Any]] = []
+            labels: list[list[int]] = []
+            pair_masks: list[list[float]] = []
+            for group in features:
+                real_size = len(group["pair_features"])
+                padding = max_group_size - real_size
+                flat_features.extend(group["pair_features"])
+                flat_features.extend([group["pair_features"][-1]] * padding)
+                labels.append([*group["labels"], *([0] * padding)])
+                pair_masks.append([*([1.0] * real_size), *([0.0] * padding)])
+            batch = tokenizer.pad(
+                flat_features,
+                padding=True,
+                pad_to_multiple_of=8,
+                return_tensors="pt",
+            )
+            batch["labels"] = torch.tensor(labels, dtype=torch.float32)
+            batch["pair_mask"] = torch.tensor(pair_masks, dtype=torch.float32)
+            batch["real_group_mask"] = torch.tensor(
+                [group["real_group"] for group in features], dtype=torch.float32
+            )
+            return batch
+
+    set_seed(seed)
+    model = AutoModelForSequenceClassification.from_pretrained(
+        base_model, num_labels=1, trust_remote_code=True
+    )
+    model = get_peft_model(
+        model,
+        LoraConfig(
+            task_type=TaskType.SEQ_CLS,
+            r=16,
+            lora_alpha=32,
+            lora_dropout=0.05,
+            target_modules=["query", "key", "value"],
+            modules_to_save=["classifier"],
+        ),
+    )
+    model.gradient_checkpointing_enable()
+    output_path = Path(output_dir)
+    output_path.mkdir(parents=True, exist_ok=False)
+    from legal.training.reranker import cuda_supports_bf16
+
+    bf16 = cuda_supports_bf16()
+    arguments = TrainingArguments(
+        output_dir=str(output_path),
+        num_train_epochs=1.0,
+        per_device_train_batch_size=1,
+        gradient_accumulation_steps=1,
+        max_steps=expected_steps,
+        learning_rate=learning_rate,
+        warmup_ratio=warmup_ratio,
+        weight_decay=0.01,
+        lr_scheduler_type="cosine",
+        fp16=not bf16,
+        bf16=bf16,
+        logging_steps=10,
+        save_strategy="steps",
+        save_steps=expected_steps,
+        save_total_limit=1,
+        report_to="none",
+        remove_unused_columns=False,
+        seed=seed,
+        data_seed=seed,
+        dataloader_num_workers=0,
+        gradient_checkpointing=True,
+    )
+    collator = GroupCollator()
+
+    class GroupedLCETrainer(Trainer):
+        def _get_train_sampler(self, train_dataset=None):
+            return SequentialSampler(train_dataset or self.train_dataset)
+
+        def compute_loss(
+            self, model, inputs, return_outputs=False, num_items_in_batch=None
+        ):
+            del num_items_in_batch
+            labels = inputs.pop("labels")
+            pair_mask = inputs.pop("pair_mask")
+            real_group_mask = inputs.pop("real_group_mask")
+            outputs = model(**inputs)
+            logits = outputs.logits.float().reshape(labels.shape)
+            loss = grouped_multi_positive_lce_loss(
+                logits,
+                labels,
+                pair_mask,
+                real_group_mask,
+                tau=tau,
+            )
+            return (loss, outputs) if return_outputs else loss
+
+    trainer = GroupedLCETrainer(
+        model=model,
+        args=arguments,
+        train_dataset=GroupDataset(),
+        data_collator=collator,
+        processing_class=tokenizer,
+    )
+    result = trainer.train()
+    trainer.save_model(str(output_path))
+    tokenizer.save_pretrained(str(output_path))
+    if collator.seen_slot_ids != slot_ids:
+        raise AssertionError("Grouped LCE observed slot order drift")
+    if int(trainer.state.global_step) != expected_steps:
+        raise AssertionError("Grouped LCE optimizer step drift")
+    return {
+        "training_mode": "grouped_lce_multi_positive",
+        "tau": tau,
+        "gpu_count": expected_gpu_count,
+        "gpu_names": gpu_names,
+        "num_unique_groups": len(groups),
+        "num_pairs": sum(len(group.rows) for group in groups),
+        "padding_groups": int(plan["padding_count"]),
+        "optimizer_steps": int(trainer.state.global_step),
+        "group_order_sha256": hash_group_order(real_order),
+        "slot_order_sha256": hash_group_order(slot_ids),
+        "metrics": {
+            str(key): float(value)
+            for key, value in result.metrics.items()
+            if isinstance(value, (int, float))
+        },
     }

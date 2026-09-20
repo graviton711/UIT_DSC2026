@@ -270,6 +270,40 @@ class LexicalRetriever:
         chunk_word, chunk_char = self._word_char_chunk_scores(query)
         return chunk_word + chunk_char
 
+    def best_chunk_indices(
+        self,
+        query: str,
+        documents: list[Document],
+        k: int = 1,
+        scores: np.ndarray | None = None,
+    ) -> list[list[int]]:
+        """Top-k chunk GLOBAL INDEX của mỗi doc theo điểm sparse (xếp theo điểm).
+
+        Helper cho cửa sổ candidate doc × chunk (retrieve-candidates): chỉ trả
+        index, không build text — caller map chunk_index → text qua self.chunks.
+        `best_chunk_texts` trước đây duplicate logic này; nay ủy thác về đây.
+        """
+        if k < 1:
+            raise ValueError("k phải là số nguyên dương")
+        if scores is None:
+            scores = self.score_chunks(query)
+        out: list[list[int]] = []
+        for document in documents:
+            index = self.document_indices.get(document.document_id)
+            if index is None:
+                out.append([])
+                continue
+            mask = self.chunk_document_indices == index
+            candidates = np.nonzero(mask)[0]
+            if not len(candidates):
+                out.append([])
+                continue
+            top = min(k, len(candidates))
+            selected = candidates[np.argpartition(-scores[candidates], top - 1)[:top]]
+            selected = selected[np.argsort(-scores[selected])]
+            out.append([int(i) for i in selected])
+        return out
+
     def best_chunk_texts(
         self,
         query: str,
@@ -286,27 +320,15 @@ class LexicalRetriever:
             raise ValueError("k phải là số nguyên dương")
         if scores is None:
             scores = self.score_chunks(query)
+        indices_per_doc = self.best_chunk_indices(query, documents, k=k, scores=scores)
         texts: list[list[str]] = []
-        for document in documents:
-            # BUG cũ: map theo enumerate(documents) (input 40 candidates → index
-            # 0..39) trong khi chunk_document_indices là index GLOBAL trong corpus
-            # → lấy nhầm chunks của corpus[0..39]. Phải map qua self.document_indices.
-            index = self.document_indices.get(document.document_id)
-            if index is None:
+        for document, indices in zip(documents, indices_per_doc):
+            if not indices:
                 fallback = f"{document.title}\n{document.content[:3000]}".strip()
                 texts.append([fallback])
                 continue
-            mask = self.chunk_document_indices == index
-            candidates = np.nonzero(mask)[0]
-            if not len(candidates):
-                fallback = f"{document.title}\n{document.content[:3000]}".strip()
-                texts.append([fallback])
-                continue
-            top = min(k, len(candidates))
-            selected = candidates[np.argpartition(-scores[candidates], top - 1)[:top]]
-            selected = selected[np.argsort(-scores[selected])]
             texts.append(
-                [f"{self.chunks[int(i)].title}\n{self.chunks[int(i)].content}".strip() for i in selected]
+                [f"{self.chunks[int(i)].title}\n{self.chunks[int(i)].content}".strip() for i in indices]
             )
         return texts
 
@@ -314,8 +336,3 @@ class LexicalRetriever:
         if self.metadata_active is None:
             raise RuntimeError("LexicalRetriever chưa được fit")
         return _metadata_scores_from_index(query, self.metadata_index, self.metadata_active)
-
-    def save(self, path: str | Path) -> None:
-        destination = Path(path)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        joblib.dump(self, destination, compress=3)

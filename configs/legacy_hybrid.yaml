@@ -1,7 +1,6 @@
 # [LEGACY — biên bản phép thử, không thuộc chain reproduce hiện tại]
 # Hybrid + rerank micro — mốc 0.9277 (dense rrf + adapter reranker-lora-micro).
-# Vai trò sống sót: audit-ir-dev-ltr + dump-rankings-dev dùng section này
-# (candidate_k 40, chunk_k 5, dense rrf — khớp dump config champion).
+# Không còn kaggle step nào dùng; giữ làm tham chiếu cho tests + eval_candidates_dev.
 seed: 2026
 data:
   documents: data/legalir/selected_contexts

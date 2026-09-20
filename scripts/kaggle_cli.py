@@ -3,24 +3,22 @@
 Chạy lệnh trên Kaggle VM T4 bằng `kaggle kernels push` (kernel_type=script):
 - Source đóng zip → gzip → base64 nhúng vào `kaggle/kernel/kaggle_run.py`
   (generate từ scripts/kaggle_runtime.py, replace placeholder).
-- Dataset chỉ là INPUT (mount read-only), push thủ công từ local:
-  `push-dataset <name>` — kernel KHÔNG push dataset (không cần secrets).
-- Kết quả: kernel gom vào /kaggle/working/output/ rồi cleanup; local pull
-  output sau complete → unpack về artifacts/models/submissions.
+- Input gốc `data` được push từ local một lần. Trong distributed
+  chain, kernel gom output, publish dataset trung gian, chờ version mới
+  `ready`, rồi fire-and-forget step tiếp theo.
+- Chế độ `run <step>` vẫn có thể poll/pull output về local để debug.
 
 Ctrl+C: kernel vẫn chạy ngầm. State ở `kaggle/.run-state.json`; chạy lại
 `run <step>` → poll tiếp (không push kernel mới), xóa state sau complete.
 
 Chạy: `python scripts/kaggle_cli.py <cmd>` (Windows) hoặc `./scripts/kaggle.sh <cmd>`
-cmd: run <step> [--push-only] | run-chain [--from X --to Y] | run-d1-chain |
-     run-d1-semihard-chain | run-d2-chain |
-     push-dataset <name> | pull-output | status | clear-state
+cmd: run <step> [--push-only] | run-chain [--chain NAME] [--from X --to Y] | push-dataset <name> | pull-output | status | clear-state
 
-Step chia 3 nhóm theo `STEP_GROUPS` (production chain chạy qua `run-chain`;
-qa/diagnostic chạy tay `run <step>`, trừ D1 isolated qua `run-d1-chain`).
-Chain chính thức (data → submission, T4×2):
-index-lexical → index-dense → retrieve-candidates → mine-pairs-v3 → train-reranker →
-eval-...-full (gate 1 + dump) → train-ltr → predict-ir-chunk-sparse-ltr-cross-full.
+Step chia nhóm theo `STEP_GROUPS` (chain chạy qua `run-chain`; qa/diagnostic
+chạy tay `run <step>`). Production chain (data → submission, T4×2) là
+v5 rerank-only của `main`. Challenger biệt lập dùng multi-positive v6
+→ grouped LCE → D1-C self-mining → grouped LCE; LTR là nhánh tùy chọn
+sau checkpoint reranker cuối.
 Chi tiết: docs/kaggle_workflow.md.
 """
 
@@ -91,8 +89,9 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     "retrieve-candidates": (
         # Retrieve hybrid RRF top-40 docs × top-5 chunks (mirrors inference: rrf_fuse + MaxP chunk_k).
         # Window = đúng cửa sổ serve (40 docs × 5 chunk/doc → 200/câu) để zero-shot phơi điểm yếu reranker.
+        # --parallel 2: shard câu hỏi 2 GPUs + batch dense-encode cross-question (deterministic-identical output).
         "ir",
-        "retrieve-candidates --config configs/production.yaml",
+        "retrieve-candidates --config configs/production.yaml --parallel 2",
         4,
         True,
         ["data", "out-index", "out-lexical"],
@@ -119,12 +118,11 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-pairs-v3"],
         "out-reranker",
     ),
-    "eval-ir-reranker-dev-maxp-hybrid-chunkk5-full": (
-        # Gate 1 + dump champion trong cùng kernel (config production = adapter
-        # full-v3): eval dev 500 pre-LTR + dump 6 scores×40 candidates với TÊN
-        # CHUẨN rankings_dev_full.json — dump luôn sinh bởi adapter full-v3,
-        # khớp phân phối predict (bài học 02/09: dump micro + predict full là
-        # lệch phân phối). Tự push out-rankings cho train-ltr.
+    "dump": (
+        # Diagnostic chạy tay, KHÔNG vào chain (không step nào đọc dump sau khi
+        # gỡ LTR): chấm dev 500 + dump 6 scores×40 candidates ra
+        # rankings_dev_full.json. File về local qua pull-output (như eval_report);
+        # không push dataset. Nguồn duy nhất cho margin/confuser analysis.
         "ir",
         (
             "evaluate --config configs/production.yaml "
@@ -135,32 +133,35 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         3,
         True,
         # out-lexical: cache TF-IDF — skip fit ~10-12'/shard.
-        # out-rankings: mount để push pass-through full content (fix 14/09 —
-        # không mount thì push version mới LÀM RƠI booster/oof của train-ltr).
-        ["data", "out-index", "out-reranker", "out-lexical", "out-rankings"],
-        "out-rankings",
+        # adopt v5 19/09: adapter production là reranker-v5.
+        ["data", "out-index", "out-reranker-v5", "out-lexical"],
+        None,
     ),
-    "train-ltr": (
-        # LTR combiner - LightGBM OOF 5-fold trên rankings dump (CPU kernel,
-        # không tốn quota GPU). Push out-rankings (bao gồm booster mới)
-        # để predict-ir-chunk-sparse-ltr-cross-full mount.
-        "ir",
-        "train-ltr --config configs/production.yaml",
-        3,
-        False,
-        ["data", "out-rankings"],
-        "out-rankings",
-    ),
-    "predict-ir-chunk-sparse-ltr-cross-full": (
-        # Submission full-v3-sạch: adapter reranker-lora (1 epoch, dev pre-LTR
-        # 0.9177 vs 0.9067) + booster LTR trên dump mới (OOF 0.9518 vs 0.9477).
-        # Gate 2 PASS 02/09. out-rankings mới phải chứa ltr_rerank_cross_fullv3.txt.
-        # Config production.yaml (reranker + ltr_model) — dùng chung local.
+    "predict": (
+        # Submission rerank-only (LTR gỡ 16/09).
+        # Config production.yaml — dùng chung local (adopt v5 19/09: adapter
+        # production là reranker-v5 → mount out-reranker-v5).
+        # Vòng private (19/09): step này về diagnostic (chạy tay cho public);
+        # chain chính dùng predict-private.
         "ir",
         "predict --config configs/production.yaml --parallel 2",
         8,
         True,
-        ["data", "out-index", "out-lexical", "out-reranker", "out-rankings"],
+        ["data", "out-index", "out-lexical", "out-reranker-v5"],
+        None,
+    ),
+    "predict-private": (
+        # Submission vòng private (19/09): test_questions trong
+        # production.yaml đã trỏ private_test/private-official.json (2080 câu).
+        # Zip riêng — không đè submission.zip public. Mount y hệt predict.
+        "ir",
+        (
+            "predict --config configs/production.yaml --parallel 2 "
+            "--zip-output submissions/ir/submission_private.zip"
+        ),
+        8,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-v5"],
         None,
     ),
     "prepare-sft": (
@@ -195,6 +196,235 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-qa-generator"],
         None,
     ),
+    "eval": (
+        # Chấm lại reranker production (adopt v5 19/09 → mount out-reranker-v5)
+        # trên candidate window có sẵn (KHÔNG retrieve lại) + quét retrieval_blend.
+        # Diagnostic, không push dataset.
+        # --parallel 2: shard questions[i::2], mỗi shard 1 GPU (như dump).
+        "ir",
+        "eval-rerank --config configs/production.yaml --sweep-blend --parallel 2",
+        4,
+        True,
+        ["data", "out-candidates", "out-reranker-v5"],
+        None,
+    ),
+    "mine-pairs-v5": (
+        # Mine v5 (19/09): mirror ĐÚNG cửa sổ serve — top-40 doc RRF hybrid →
+        # mỗi doc top-`chunk_k` chunk theo chunk_selection inference (dense).
+        # Fix 2 mismatch đo được 17/09: (1) train negative chỉ phủ ~6 doc /
+        # rank 2-5 (0% rank 21-40) vs inference 40 doc; (2) doc dense-only
+        # bị đưa header chunk (sparse all-zero → 5 chunk đầu) mà train chưa
+        # từng thấy. caps 1+5 champion (file 6.0 pairs/câu đúng chóc — KHÔNG
+        # multi-pos như timeline từng ghi nhầm). Output riêng.
+        "ir",
+        (
+            "mine-negatives --config configs/production.yaml "
+            "--use-hybrid-candidates --inference-window "
+            "--negatives 15 --random 0 "
+            "--neg-min-rank 1 "
+            "--out artifacts/training_pairs_v5.jsonl"
+        ),
+        4,
+        False,
+        ["data", "out-index"],
+        "out-pairs-v5",
+    ),
+    "train-reranker-v5": (
+        # Train trên pairs v5 (inference-window mining) — adapter riêng.
+        # Gate: dev recall ≥ 0.9247 (+0.5 vs 0.9203 near-tie).
+        "ir",
+        (
+            "train-transformer --config configs/production.yaml --loss bce "
+            "--epochs 1.0 --max-steps=-1 "
+            "--pairs artifacts/training_pairs_v5.jsonl "
+            "--output artifacts/models/reranker-v5"
+        ),
+        10,
+        True,
+        ["data", "out-pairs-v5"],
+        "out-reranker-v5",
+    ),
+    "eval-v5": (
+        # Gate v5: chấm adapter v5 trên candidate window — như eval-bce-v4.
+        "ir",
+        (
+            "eval-rerank --config configs/production.yaml --sweep-blend --parallel 2 "
+            "--out artifacts/eval_report_v5.json "
+            "--override reranker.model_path=artifacts/models/reranker-v5"
+        ),
+        4,
+        True,
+        ["data", "out-candidates", "out-reranker-v5"],
+        None,
+    ),
+    "mine-pairs-v6": (
+        # Mine v6 full-neg (KHÔNG cap): giữ hết pos + 15 neg/window (multi-pos),
+        # neg mang hạng RRF doc (hardest-blocker) thay vì sparse chunk score.
+        # Effort-not-issue track: mật độ neg dày như jina (25/câu) trên window đúng.
+        "ir",
+        (
+            "mine-negatives --config configs/production.yaml "
+            "--use-hybrid-candidates --inference-window "
+            "--negatives 15 --random 0 "
+            "--neg-min-rank 1 "
+            "--out artifacts/training_pairs_v6.jsonl "
+            "--override training.cap_pos=null --override training.cap_hard=null"
+        ),
+        4,
+        False,
+        ["data", "out-index"],
+        "out-pairs-v6",
+    ),
+    "train-reranker-v6": (
+        # Train full multi-pos + full 15 neg (~120k pairs, ~7.5k steps, ~4h):
+        # caps null cả 2 tầng (mine đã giữ hết, train không cắt lại).
+        # Cùng hyperparams v5/BCE (1 biến duy nhất = data) — gate ≥ 0.9457.
+        "ir",
+        (
+            "train-transformer --config configs/production.yaml --loss bce "
+            "--epochs 1.0 --max-steps=-1 "
+            "--pairs artifacts/training_pairs_v6.jsonl "
+            "--output artifacts/models/reranker-v6 "
+            "--override training.pos_per_question=null "
+            "--override training.neg_hard_per_question=null"
+        ),
+        10,
+        True,
+        ["data", "out-pairs-v6"],
+        "out-reranker-v6",
+    ),
+    "eval-v6": (
+        # Gate v6: chấm adapter v6 trên candidate window — như eval-v5.
+        "ir",
+        (
+            "eval-rerank --config configs/production.yaml --sweep-blend --parallel 2 "
+            "--out artifacts/eval_report_v6.json "
+            "--override reranker.model_path=artifacts/models/reranker-v6"
+        ),
+        4,
+        True,
+        ["data", "out-candidates", "out-reranker-v6"],
+        None,
+    ),
+    "predict-v6": (
+        # Submission v6 (chạy sau khi eval-v6 pass gate): như predict-v5.
+        "ir",
+        (
+            "predict --config configs/production.yaml --parallel 2 "
+            "--override reranker.model_path=artifacts/models/reranker-v6 "
+            "--zip-output submissions/ir/submission_v6.zip"
+        ),
+        8,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-v6"],
+        None,
+    ),
+    "train-lce-base": (
+        # Full multi-positive/full-negative groups from main's v6 miner.
+        "ir",
+        (
+            "train-grouped-lce --config configs/production.yaml "
+            "--pairs artifacts/training_pairs_v6.jsonl "
+            "--output artifacts/models/reranker-lce-base "
+            "--manifest artifacts/lce_base_train_manifest.json"
+        ),
+        10,
+        True,
+        ["data", "out-pairs-v6"],
+        "out-reranker-lce-base",
+    ),
+    "mine-d1c": (
+        # Score the serving top-40 with the first LCE incumbent, uniformly
+        # sample five safe documents from pre-LTR ranks 6--40, exact 1:5.
+        "ir",
+        (
+            "mine-d1c --config configs/production.yaml "
+            "--incumbent artifacts/models/reranker-lce-base "
+            "--out artifacts/training_pairs_d1c.jsonl "
+            "--manifest-dir artifacts/d1c_self_mining"
+        ),
+        10,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-lce-base"],
+        "out-pairs-d1c",
+    ),
+    "train-lce-d1c": (
+        "ir",
+        (
+            "train-grouped-lce --config configs/production.yaml "
+            "--pairs artifacts/training_pairs_d1c.jsonl "
+            "--output artifacts/models/reranker-lce-d1c "
+            "--manifest artifacts/lce_d1c_train_manifest.json"
+        ),
+        10,
+        True,
+        ["data", "out-pairs-d1c"],
+        "out-reranker-lce-d1c",
+    ),
+    "eval-lce-d1c": (
+        "ir",
+        (
+            "eval-rerank --config configs/production.yaml --parallel 2 "
+            "--out artifacts/eval_report_lce_d1c.json "
+            "--override reranker.model_path=artifacts/models/reranker-lce-d1c"
+        ),
+        4,
+        True,
+        ["data", "out-candidates", "out-reranker-lce-d1c"],
+        None,
+    ),
+    "dump-lce-d1c": (
+        "ir",
+        (
+            "evaluate --config configs/production.yaml "
+            "--rankings-out artifacts/rankings_dev_full.json --parallel 2 "
+            "--questions data/legalir/dev_500.json "
+            "--override reranker.model_path=artifacts/models/reranker-lce-d1c"
+        ),
+        3,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-lce-d1c"],
+        "out-rankings-lce-d1c",
+    ),
+    "train-ltr-lce-d1c": (
+        "ir",
+        "train-ltr --config configs/production.yaml",
+        3,
+        False,
+        ["data", "out-rankings-lce-d1c"],
+        "out-rankings-lce-d1c",
+    ),
+    "predict-lce-d1c": (
+        "ir",
+        (
+            "predict --config configs/production.yaml --parallel 2 "
+            "--override reranker.model_path=artifacts/models/reranker-lce-d1c "
+            "--zip-output submissions/ir/submission_lce_d1c.zip"
+        ),
+        8,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-lce-d1c"],
+        None,
+    ),
+    "predict-lce-d1c-ltr": (
+        "ir",
+        (
+            "predict --config configs/production.yaml --parallel 2 "
+            "--override reranker.model_path=artifacts/models/reranker-lce-d1c "
+            "--override reranker.ltr_model=artifacts/ltr_rerank_cross_fullv3.txt "
+            "--zip-output submissions/ir/submission_lce_d1c_ltr.zip"
+        ),
+        8,
+        True,
+        [
+            "data",
+            "out-index",
+            "out-lexical",
+            "out-reranker-lce-d1c",
+            "out-rankings-lce-d1c",
+        ],
+        None,
+    ),
     "score-zeroshot": (
         # Zero-shot bge-reranker-v2-m3 score on candidates — GPU T4.
         # Dùng DataParallel khi 2×T4 (tăng ~1.7× throughput với 200/câu).
@@ -207,9 +437,6 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         "out-scores",
     ),
     "d1-mini-train": (
-        # Isolated D1-v2 experiment. Local no-GPU preflight must pass before
-        # this step can be launched. Inside the step, Phase A must pass before
-        # paired D0/D1-v2 400-step training. No production artifact is mutated.
         "ir",
         (
             "d1-mini-train --config configs/production.yaml "
@@ -222,9 +449,6 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         None,
     ),
     "d1-semihard-mini": (
-        # Paired D0 vs frozen uniform ranks 6--40 semi-hard policy.  The local
-        # 300-label audit is a launch preflight only and is never mounted into
-        # the trainer or used as training data.
         "ir",
         (
             "d1-semihard-mini --config configs/production.yaml "
@@ -237,9 +461,6 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         None,
     ),
     "d2-grouped-mini": (
-        # D2 objective-only ablation.  Consumes the exact frozen D1-C v40
-        # pairs/shadow candidates, trains fresh grouped-BCE and grouped-LCE
-        # arms, then evaluates both.  No retrieval or mining is repeated.
         "ir",
         (
             "d2-grouped-mini --config configs/production.yaml "
@@ -251,8 +472,6 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         None,
     ),
     "d1-pool80-score": (
-        # Exploratory score-only D1-v3 diagnostic. Reuses the exact v36 D0
-        # adapter/query population, doubles only candidate_k, and cannot train.
         "ir",
         (
             "d1-pool80-score --config configs/production.yaml "
@@ -264,10 +483,10 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         None,
     ),
     
-    "audit-ir-dev-ltr": (
-        # Re-audit dev 500 dưới ĐÚNG pipeline production (adapter full-v3 + LTR
-        # booster) — bản đồ miss còn lại (outside / rank_6_20 / rank_21_40) để
-        # quyết định lever kế tiếp. Config production.yaml dùng chung local.
+    "audit-ir-dev": (
+        # Re-audit dev 500 dưới ĐÚNG pipeline production (adapter full-v3,
+        # LTR gỡ 16/09) — bản đồ miss còn lại (outside / rank_6_20 /
+        # rank_21_40) để quyết định lever kế tiếp. Config production dùng chung.
         "ir",
         (
             "audit --config configs/production.yaml "
@@ -277,30 +496,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ),
         3,
         True,
-        ["data", "out-index", "out-lexical", "out-reranker", "out-rankings"],
-        None,
-    ),
-    "train-ltr-tune": (
-        # One-shot tune + final (CPU): random search 60 trials hyperparams
-        # (objective/rounds/lr/leaves/min_data/fractions/reg) trên OOF-honest,
-        # adopt gate +0.3 & lost<=6. Fail → giữ booster cũ, chỉ ghi tune report.
-        # Đậu → drop-in booster + fold models ensemble (dormant) + params json.
-        "ir",
-        "tune-ltr --config configs/production.yaml --trials 60",
-        3,
-        False,
-        ["data", "out-rankings"],
-        "out-rankings",
-    ),
-    "check-ensemble-oof": (
-        # Kiểm chứng ensemble (CPU, push None — chỉ đọc): repeated-CV seeds
-        # mới với best params + fold-agreement trên folds đã ship. Chạy sau
-        # clear-state để không tranh tracking (predict manual pull).
-        "ir",
-        "check-ensemble-oof --config configs/production.yaml",
-        3,
-        False,
-        ["data", "out-rankings"],
+        ["data", "out-index", "out-lexical", "out-reranker-v5"],
         None,
     ),
     "migrate-datasets": (
@@ -315,35 +511,106 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     ),
 }
 
-# Vong doi tung step: chain = run-chain chay; qa = Task 2; diagnostic = chay tay.
+# Vong doi tung step: chain = run-chain chay (best end-to-end hien tai);
+# chain-v6 = track thi nghiem duy nhat; qa = Task 2; diagnostic = chay tay.
+# Track chet (lambda/st/vn/no-rerank) da xoa 19/09 — muon chay lai moi tu history.
 STEP_GROUPS: dict[str, str] = {
     "index-lexical": "chain",
     "index-dense": "chain",
     "retrieve-candidates": "chain",
-    "mine-pairs-v3": "chain",
-    "train-reranker": "chain",
-    "eval-ir-reranker-dev-maxp-hybrid-chunkk5-full": "chain",
-    "train-ltr": "chain",
-    "predict-ir-chunk-sparse-ltr-cross-full": "chain",
+    "mine-pairs-v5": "chain",
+    "train-reranker-v5": "chain",
+    "eval-v5": "chain",
+    "predict-private": "chain",
+    # v6 full-neg (KHÔNG cap): mine giữ hết pos + 15 neg (hardest-hybrid) →
+    # train multi-pos full (~120k pairs, ~4h) → eval gate ≥ 0.9457.
+    "mine-pairs-v6": "chain-v6",
+    "train-reranker-v6": "chain-v6",
+    "eval-v6": "chain-v6",
+    "predict-v6": "chain-v6",
+    "train-lce-base": "experiment",
+    "mine-d1c": "experiment",
+    "train-lce-d1c": "experiment",
+    "eval-lce-d1c": "experiment",
+    "dump-lce-d1c": "experiment",
+    "train-ltr-lce-d1c": "experiment",
+    "predict-lce-d1c": "experiment",
+    "predict-lce-d1c-ltr": "experiment",
     "prepare-sft": "qa",
     "train-generator": "qa",
     "predict-qa": "qa",
+    # Track v3 ve diagnostic (giu code reproduce baseline cu, khong chay dinh ky).
+    "mine-pairs-v3": "diagnostic",
+    "train-reranker": "diagnostic",
+    "dump": "diagnostic",
+    "eval": "diagnostic",
+    "predict": "diagnostic",
     "score-zeroshot": "diagnostic",
     "d1-mini-train": "diagnostic",
     "d1-semihard-mini": "diagnostic",
     "d2-grouped-mini": "diagnostic",
     "d1-pool80-score": "diagnostic",
-    
-    "audit-ir-dev-ltr": "diagnostic",
-    "train-ltr-tune": "diagnostic",
-    "check-ensemble-oof": "diagnostic",
+    "audit-ir-dev": "diagnostic",
     "migrate-datasets": "diagnostic",
 }
 
-CHAIN = [name for name, group in STEP_GROUPS.items() if group == "chain"]
-D1_CHAIN = ["index-lexical", "index-dense", "d1-mini-train"]
-D1_SEMIHARD_CHAIN = ["index-lexical", "index-dense", "d1-semihard-mini"]
-D2_CHAIN = ["d2-grouped-mini"]
+CHAINS: dict[str, list[str]] = {
+    "chain": [
+        "index-lexical",
+        "index-dense",
+        "retrieve-candidates",
+        "mine-pairs-v5",
+        "train-reranker-v5",
+        "eval-v5",
+        "predict-private",
+    ],
+    "chain-v6": [
+        "mine-pairs-v6",
+        "train-reranker-v6",
+        "eval-v6",
+        "predict-v6",
+    ],
+    "chain-lce-d1c": [
+        "index-lexical",
+        "index-dense",
+        "retrieve-candidates",
+        "mine-pairs-v6",
+        "train-reranker-v6",
+        "mine-d1c",
+        "train-lce-d1c",
+        "eval-lce-d1c",
+        "predict-lce-d1c",
+    ],
+    "chain-lce-d1c-ltr": [
+        "index-lexical",
+        "index-dense",
+        "retrieve-candidates",
+        "mine-pairs-v6",
+        "train-reranker-v6",
+        "mine-d1c",
+        "train-lce-d1c",
+        "eval-lce-d1c",
+        "dump-lce-d1c",
+        "train-ltr-lce-d1c",
+        "predict-lce-d1c-ltr",
+    ],
+    "d1-v2": ["index-lexical", "index-dense", "d1-mini-train"],
+    "d1-semihard": ["index-lexical", "index-dense", "d1-semihard-mini"],
+    "d2-grouped": ["d2-grouped-mini"],
+}
+CHAIN = CHAINS["chain"]
+D1_CHAIN = CHAINS["d1-v2"]
+D1_SEMIHARD_CHAIN = CHAINS["d1-semihard"]
+D2_CHAIN = CHAINS["d2-grouped"]
+
+
+def chain_steps(name: str = "chain") -> list[str]:
+    """Steps của 1 chain theo tên group (mặc định chain chính)."""
+    steps = CHAINS.get(name, [])
+    if not steps:
+        known = sorted(CHAINS)
+        die(f"Chain '{name}' không tồn tại (có: {', '.join(known)})")
+    return steps
 
 # name → (slug, [thư mục nguồn local]) — nguồn được copy vào staging khi push.
 def _lexical_caches() -> list[Path]:
@@ -370,6 +637,47 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
         [ROOT / "artifacts" / "training_pairs_v3.jsonl"],
     ),
     "out-reranker": ("legalir-out-reranker", [ROOT / "artifacts" / "models"]),
+    # Mine v5 (inference-window): pairs v5 + adapter v5 — subdir riêng.
+    "out-pairs-v5": (
+        "legalir-out-pairs-v5",
+        [ROOT / "artifacts" / "training_pairs_v5.jsonl"],
+    ),
+    "out-reranker-v5": (
+        "legalir-out-reranker-v5",
+        [ROOT / "artifacts" / "models" / "reranker-v5"],
+    ),
+    # v6 full-neg: pairs + adapter riêng như v5.
+    "out-pairs-v6": (
+        "legalir-out-pairs-v6",
+        [ROOT / "artifacts" / "training_pairs_v6.jsonl"],
+    ),
+    "out-reranker-v6": (
+        "legalir-out-reranker-v6",
+        [ROOT / "artifacts" / "models" / "reranker-v6"],
+    ),
+    "out-reranker-lce-base": (
+        "legalir-out-reranker-lce-base",
+        [ROOT / "artifacts" / "models" / "reranker-lce-base"],
+    ),
+    "out-pairs-d1c": (
+        "legalir-out-pairs-d1c",
+        [
+            ROOT / "artifacts" / "training_pairs_d1c.jsonl",
+            ROOT / "artifacts" / "d1c_self_mining",
+        ],
+    ),
+    "out-reranker-lce-d1c": (
+        "legalir-out-reranker-lce-d1c",
+        [ROOT / "artifacts" / "models" / "reranker-lce-d1c"],
+    ),
+    "out-rankings-lce-d1c": (
+        "legalir-out-rankings-lce-d1c",
+        [
+            ROOT / "artifacts" / "rankings_dev_full.json",
+            ROOT / "artifacts" / "ltr_rerank_cross_fullv3.txt",
+            ROOT / "artifacts" / "ltr_oof_orders.json",
+        ],
+    ),
     "out-qa-generator": ("legalir-out-qa-generator", [ROOT / "artifacts" / "models"]),
     "out-lexical": ("legalir-out-lexical", _lexical_caches()),
     "out-candidates": (
@@ -383,35 +691,19 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
     "d1-v36": (
         "legalir-d1-v36-calibration",
         [
-            ROOT
-            / "artifacts"
-            / "challengers"
-            / "d1-local-20260917-kaggle-mini"
-            / "models"
-            / "d0-local-smoke-incumbent",
-            ROOT
-            / "artifacts"
-            / "challengers"
-            / "d1-local-20260917-kaggle-mini"
+            ROOT / "artifacts" / "challengers" / "d1-local-20260917-kaggle-mini"
+            / "models" / "d0-local-smoke-incumbent",
+            ROOT / "artifacts" / "challengers" / "d1-local-20260917-kaggle-mini"
             / "training_pairs_d0.jsonl",
-            ROOT
-            / "artifacts"
-            / "challengers"
-            / "d1-local-20260917-kaggle-mini"
+            ROOT / "artifacts" / "challengers" / "d1-local-20260917-kaggle-mini"
             / "run_manifest.json",
-            ROOT
-            / "artifacts"
-            / "challengers"
+            ROOT / "artifacts" / "challengers"
             / "d1-v2-rc-safeband-20260917-human-adjudicated-grid-20260918"
             / "risk_model.json",
-            ROOT
-            / "artifacts"
-            / "challengers"
+            ROOT / "artifacts" / "challengers"
             / "d1-v2-rc-safeband-20260917-human-adjudicated-grid-20260918"
             / "threshold_grid.json",
-            ROOT
-            / "artifacts"
-            / "challengers"
+            ROOT / "artifacts" / "challengers"
             / "d1-v2-rc-safeband-20260917-human-adjudicated-grid-20260918"
             / "calibration_adjudications.jsonl",
         ],
@@ -419,11 +711,8 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
     "d1-c-v40": (
         "legalir-d1-c-v40-frozen",
         [
-            ROOT
-            / "artifacts"
-            / "challengers"
-            / "d1-c-semihard-6-40-20260918-sh6-40-mini"
-            / name
+            ROOT / "artifacts" / "challengers"
+            / "d1-c-semihard-6-40-20260918-sh6-40-mini" / name
             for name in (
                 "training_pairs_d1.jsonl",
                 "candidate_manifest_shadow.json",
@@ -431,16 +720,6 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
                 "local_metrics.json",
                 "run_manifest.json",
             )
-        ],
-    ),
-    "out-rankings": (
-        "legalir-out-rankings",
-        [
-            ROOT / "artifacts" / "rankings_dev_full.json",
-            ROOT / "artifacts" / "ltr_rerank_cross_fullv3.txt",
-            ROOT / "artifacts" / "ltr_tune_report.json",
-            ROOT / "artifacts" / "ltr_tune_best.json",
-            ROOT / "artifacts" / "ltr_ensemble_fullv3",
         ],
     ),
 }
@@ -451,14 +730,29 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
 # Guard 6-50 ký tự fail-sớm ở local thay vì server reject.
 DATASET_TITLES: dict[str, str] = {
     "out-index": "LegalIR out-index (dense)",
-    "out-rankings": "LegalIR out-rankings",
     "out-pairs-v3": "LegalIR reranker training pairs v3",
     "out-reranker": "LegalIR reranker full-v3 (LoRA)",
+    "out-pairs-v5": "LegalIR pairs v5 (inference-window)",
+    "out-reranker-v5": "LegalIR reranker v5 (LoRA)",
+    "out-pairs-v6": "LegalIR pairs v6 (full-neg)",
+    "out-reranker-v6": "LegalIR reranker v6 (LoRA)",
+    "out-reranker-lce-base": "LegalIR grouped LCE base reranker",
+    "out-pairs-d1c": "LegalIR D1-C self-mined pairs",
+    "out-reranker-lce-d1c": "LegalIR grouped LCE D1-C reranker",
+    "out-rankings-lce-d1c": "LegalIR LCE D1-C rankings and LTR",
     "out-qa-generator": "LegalIR QA generator (LoRA Qwen3-1.7B)",
+    "out-lexical": "LegalIR lexical cache",
     "out-candidates": "LegalIR candidates top-40",
     "out-scores": "LegalIR reranker zero-shot scores",
     "d1-v36": "LegalIR D1 v36 frozen calibration inputs",
     "d1-c-v40": "LegalIR D1-C v40 frozen D2 inputs",
+}
+
+LOCAL_ADAPTER_DATASETS: dict[str, str] = {
+    "out-reranker-v5": "reranker-v5",
+    "out-reranker-v6": "reranker-v6",
+    "out-reranker-lce-base": "reranker-lce-base",
+    "out-reranker-lce-d1c": "reranker-lce-d1c",
 }
 
 
@@ -467,38 +761,41 @@ DATASET_TITLES: dict[str, str] = {
 # Adapter LoRA là thư mục — khóa bằng adapter_config.json (is_file) thay vì dir.
 REQUIRED_OUTPUTS: dict[str, tuple[str, ...]] = {
     "mine-pairs-v3": ("artifacts/training_pairs_v3.jsonl",),
+    "mine-pairs-v5": ("artifacts/training_pairs_v5.jsonl",),
+    "mine-pairs-v6": ("artifacts/training_pairs_v6.jsonl",),
+    "train-lce-base": (
+        "artifacts/models/reranker-lce-base/adapter_config.json",
+        "artifacts/lce_base_train_manifest.json",
+    ),
+    "mine-d1c": (
+        "artifacts/training_pairs_d1c.jsonl",
+        "artifacts/d1c_self_mining/run_manifest.json",
+    ),
+    "train-lce-d1c": (
+        "artifacts/models/reranker-lce-d1c/adapter_config.json",
+        "artifacts/lce_d1c_train_manifest.json",
+    ),
+    "eval-lce-d1c": ("artifacts/eval_report_lce_d1c.json",),
+    "dump-lce-d1c": ("artifacts/rankings_dev_full.json",),
+    "train-ltr-lce-d1c": ("artifacts/ltr_rerank_cross_fullv3.txt",),
     "train-reranker": ("artifacts/models/reranker-lora/adapter_config.json",),
-    "eval-ir-reranker-dev-maxp-hybrid-chunkk5-full": ("artifacts/rankings_dev_full.json",),
-    # production.yaml ltr.save_model — booster champion fullv3 (không phải ltr_rerank.txt cũ)
-    "train-ltr": ("artifacts/ltr_rerank_cross_fullv3.txt",),
-    "train-ltr-tune": ("artifacts/ltr_tune_report.json",),
-    "check-ensemble-oof": ("artifacts/ensemble_check_report.json",),
-    
+    "dump": ("artifacts/rankings_dev_full.json",),
+
     "retrieve-candidates": ("artifacts/candidates_top40.jsonl",),
     "score-zeroshot": ("artifacts/reranker_scores.jsonl",),
+    "audit-ir-dev": ("artifacts/audit_ltr/report.json",),
     "d1-mini-train": (
         "artifacts/challengers/d1-v2-rc-safeband-20260917-v2-rc-safeband-mini/run_manifest.json",
-        "artifacts/challengers/d1-v2-rc-safeband-20260917-v2-rc-safeband-mini/local_metrics.json",
-        "artifacts/challengers/d1-v2-rc-safeband-20260917-v2-rc-safeband-mini/training_pairs_d1.jsonl",
     ),
     "d1-semihard-mini": (
         "artifacts/challengers/d1-c-semihard-6-40-20260918-sh6-40-mini/run_manifest.json",
-        "artifacts/challengers/d1-c-semihard-6-40-20260918-sh6-40-mini/local_metrics.json",
-        "artifacts/challengers/d1-c-semihard-6-40-20260918-sh6-40-mini/training_pairs_d1.jsonl",
-        "artifacts/challengers/d1-c-semihard-6-40-20260918-sh6-40-mini/candidate_manifest_full.json",
     ),
     "d2-grouped-mini": (
         "artifacts/challengers/d2-grouped-lce-20260918-grouped-objective-mini/run_manifest.json",
-        "artifacts/challengers/d2-grouped-lce-20260918-grouped-objective-mini/local_metrics.json",
-        "artifacts/challengers/d2-grouped-lce-20260918-grouped-objective-mini/models/grouped_bce/adapter_config.json",
-        "artifacts/challengers/d2-grouped-lce-20260918-grouped-objective-mini/models/grouped_lce_tau1/adapter_config.json",
     ),
     "d1-pool80-score": (
         "artifacts/challengers/d1-v3-pool80-score-20260918-pool80-score/run_manifest.json",
-        "artifacts/challengers/d1-v3-pool80-score-20260918-pool80-score/phase_a_gate.json",
-        "artifacts/challengers/d1-v3-pool80-score-20260918-pool80-score/scored_manifest.json",
     ),
-    "audit-ir-dev-ltr": ("artifacts/audit_ltr/report.json",),
 }
 
 
@@ -596,11 +893,15 @@ def kaggle_env() -> dict[str, str]:
 def kaggle(
     *args: str, check: bool = True, capture: bool = True, timeout: int = 120
 ) -> subprocess.CompletedProcess[str]:
-    module_python = os.environ.get("LEGALIR_KAGGLE_PYTHON")
-    command = [module_python, "-m", "kaggle.cli"] if module_python else ["kaggle"]
+    kaggle_python = os.environ.get("LEGALIR_KAGGLE_PYTHON", "").strip()
+    command = (
+        [kaggle_python, "-m", "kaggle.cli", *args]
+        if kaggle_python
+        else ["kaggle", *args]
+    )
     try:
         result = subprocess.run(
-            [*command, *args],
+            command,
             env=kaggle_env(),
             text=True,
             encoding="utf-8",
@@ -789,32 +1090,49 @@ def _chain_from_env() -> tuple[list[str] | None, int | None]:
     return steps, index
 
 
-def _check_mounts(mounts: list[str]) -> None:
-    """Check datasets tồn tại song song (tiết kiệm network latency)."""
+def _check_mounts(mounts: list[str], allow_missing: set[str] | None = None) -> set[str]:
+    """Check datasets tồn tại song song (tiết kiệm network latency).
+
+    allow_missing: dataset do chính step push mà mount chỉ để pass-through
+    content cũ — chưa có thì step tạo version 1, không chặn.
+
+    Trả về set tên mount KHÔNG mount được (để caller prune khỏi dataset_sources
+    — Kaggle reject kernel push nếu source trỏ dataset không tồn tại).
+    """
+    allow_missing = allow_missing or set()
+    missing: set[str] = set()
     from concurrent.futures import ThreadPoolExecutor, TimeoutError, as_completed
-    if not mounts:
-        return
     with ThreadPoolExecutor(max_workers=min(len(mounts), 5)) as pool:
         futures = {
-            pool.submit(dataset_status, DATASETS[name][0]): name
+            pool.submit(dataset_status_detail, DATASETS[name][0]): name
             for name in mounts
         }
         for future in as_completed(futures):
             name = futures[future]
             slug = DATASETS[name][0]
             try:
-                status, version = future.result(timeout=150)
+                status, _version, error = future.result(timeout=150)
             except TimeoutError:
                 die(f"Kaggle API treo khi check dataset {slug} — chạy lại lệnh")
             if status is None:
+                missing.add(name)
+                if name in allow_missing:
+                    logger.warning(
+                        "Dataset %s chưa mount được — step này tự tạo version đầu", slug
+                    )
+                    continue
+                if "403" in error or "Forbidden" in error:
+                    die(
+                        f"Dataset {slug} bị từ chối truy cập (403) — account hiện tại "
+                        f"không phải owner. Kiểm tra KAGGLE_USERNAME/KAGGLE_API_TOKEN "
+                        f"trong .env rồi chạy lại."
+                    )
                 die(
-                    f"Dataset {slug} chưa tồn tại — chạy: python scripts/kaggle_cli.py push-dataset {name}"
+                    f"Dataset {slug} chưa tồn tại"
+                    + (f" — {error}" if error else "")
+                    + f" — chạy: python scripts/kaggle_cli.py push-dataset {name}"
                 )
-            if status != "ready":
-                die(
-                    f"Dataset {slug} chưa ready (status={status!r}, version={version!r}) — "
-                    "không push kernel để tránh mount artifact cũ/chưa hoàn tất"
-                )
+    return missing
 
 
 def _push_step(
@@ -825,8 +1143,20 @@ def _push_step(
     """Check mounts + push kernel cho 1 step (dùng chung cho run và run-chain)."""
     module, args, _, use_gpu, mounts, push_dataset = STEPS[step]
     push_datasets = [push_dataset] if isinstance(push_dataset, str) else list(push_dataset) if push_dataset else None
-    _check_mounts(mounts or [])
-    push_kernel(module, args, use_gpu, mounts or [], push_datasets, chain_steps, chain_index)
+    # Fail-fast title 6-50 (bug 19/09: title v5 dài 53 chars — mine xong 1.75h
+    # rồi kernel mới rớt ở push_dataset, chain đứng luôn).
+    for target in push_datasets or []:
+        title = DATASET_TITLES.get(target, f"LegalIR {target}")
+        if not 6 <= len(title) <= 50:
+            die(
+                f"Dataset title của '{target}' dài {len(title)} ký tự "
+                f"(giới hạn 6-50): {title!r} — sửa DATASET_TITLES trước khi đốt GPU"
+            )
+    # Không ngoại lệ mount-missing (tách 16/09 gỡ _BOOTSTRAP_STEPS): producer
+    # đầu (dump) không mount gì nó push; thiếu mount là thiếu input thật.
+    missing = _check_mounts(mounts or [], set())
+    active_mounts = [m for m in (mounts or []) if m not in missing]
+    push_kernel(module, args, use_gpu, active_mounts, push_datasets, chain_steps, chain_index)
     return module, args, use_gpu
 
 
@@ -835,16 +1165,31 @@ def _push_step(
 # ---------------------------------------------------------------------------
 
 
-def dataset_status(slug: str) -> tuple[str | None, int | None]:
-    """(status, current_version_number) — None khi dataset chưa tồn tại."""
+def dataset_status_detail(slug: str) -> tuple[str | None, int | None, str]:
+    """(status, version, error) — error = thông báo thật khi API fail.
+
+    Phân biệt 403 (credentials/owner) với 404 (chưa tồn tại) thay vì gộp
+    thành None rồi báo sai "dataset chưa tồn tại".
+    """
     result = kaggle("datasets", "status", f"{username()}/{slug}", "--format", "json", check=False)
     if result.returncode != 0:
-        return None, None
+        return None, None, (result.stderr or "").strip()
     try:
         data = json.loads(result.stdout)
-        return data.get("status"), data.get("current_version_number")
     except (json.JSONDecodeError, AttributeError):
-        return None, None
+        return None, None, f"JSON không parse được: {result.stdout[:200]!r}"
+    # Kaggle API doi casing theo dataset (currentVersionNumber vs
+    # current_version_number) — doc ca hai keo version luon None.
+    version = data.get("current_version_number")
+    if version is None:
+        version = data.get("currentVersionNumber")
+    return data.get("status"), version, ""
+
+
+def dataset_status(slug: str) -> tuple[str | None, int | None]:
+    """(status, current_version_number) — None khi dataset chưa tồn tại."""
+    status, version, _error = dataset_status_detail(slug)
+    return status, version
 
 
 def wait_dataset_ready(slug: str, old_version: int | None, timeout_min: int = 15) -> None:
@@ -866,22 +1211,6 @@ def cmd_push_dataset(name: str) -> None:
     if name not in DATASETS:
         die(f"Dataset không hợp lệ: {name} (có: {', '.join(DATASETS)})")
     slug, sources = DATASETS[name]
-    # Resolve every source before touching the staging directory.  Besides
-    # avoiding a half-rebuilt staging tree when a source becomes unreadable,
-    # this keeps Windows file/AV races during large copy operations from
-    # affecting the subsequent source-type checks.
-    resolved_sources: list[tuple[Path, str]] = []
-    for source in sources:
-        try:
-            if source.is_file():
-                resolved_sources.append((source, "file"))
-            elif source.is_dir():
-                resolved_sources.append((source, "dir"))
-            else:
-                logger.warning("Bỏ qua %s (chưa tồn tại)", source)
-        except OSError as exc:
-            die(f"Không thể đọc nguồn dataset {name}: {source}: {exc}")
-
     staging = KAGGLE_DIR / "dataset-stage" / slug
     # Staging = đúng nội dung sources khai báo (bài học 30/08: file rác sót lại
     # trong staging từ lần push trước đi theo dataset vĩnh viễn).
@@ -889,15 +1218,24 @@ def cmd_push_dataset(name: str) -> None:
         shutil.rmtree(staging)
     staging.mkdir(parents=True, exist_ok=True)
     staged = 0
-    for source, source_type in resolved_sources:
-        if source_type == "file":
-            target = staging / source.name
+    for source in sources:
+        adapter_name = LOCAL_ADAPTER_DATASETS.get(name)
+        target = (
+            staging / "models" / adapter_name
+            if adapter_name is not None
+            else staging / source.name
+        )
+        if source.is_file():
+            target.parent.mkdir(parents=True, exist_ok=True)
             if target.exists():
                 target.unlink()
             shutil.copy2(source, target)
             staged += 1
             continue
-        target = staging / source.name
+        if not source.is_dir():
+            logger.warning("Bỏ qua %s (chưa tồn tại)", source)
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
         if target.exists():
             shutil.rmtree(target)
         shutil.copytree(source, target)
@@ -1087,6 +1425,17 @@ def finish_run(step: str, status: str) -> None:
         logger.info("→ Step '%s' xong — %s files đã đồng bộ về local", step, count)
     else:
         print_log_tail(results)
+        # Kernel error ≠ không có artifact: job chính có thể đã xong (vd train
+        # save adapter vào output/) rồi chết ở bước sau (push_dataset KeyError
+        # 19/09 → mất adapter 70'). Vẫn pull để cứu phần đã sinh.
+        try:
+            salvage = OUTPUT_DIR / time.strftime("%Y%m%d-%H%M%S-error")
+            salvage.mkdir(parents=True, exist_ok=True)
+            pull_output(salvage)
+            salvaged = unpack_output(salvage)
+            logger.info("→ Kernel error — đã cứu %s files vào local (raw: %s)", salvaged, salvage)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            logger.warning("Không pull được output của kernel lỗi: %s", exc)
         clear_state()
         logger.info("→ Kernel error — xem log ở trên hoặc mở web: %s", kernel_url())
         sys.exit(1)
@@ -1126,24 +1475,28 @@ def cmd_run(step: str, *argv: str) -> None:
     finish_run(step, status)
 
 
-def _run_named_chain(chain: list[str], command_name: str, *argv: str) -> None:
-    """Push a bounded distributed chain; each kernel hands off to the next."""
+def cmd_run_chain(*argv: str) -> None:
+    """Chạy chain kernels — mỗi kernel tự push kernel tiếp theo sau khi xong.
 
+    Usage: run-chain [--chain NAME] [--from STEP] [--to STEP]
+    """
+    chain_name = "chain"
     chain_from = None
     chain_to = None
     i = 0
     while i < len(argv):
-        if argv[i] == "--from" and i + 1 < len(argv):
+        if argv[i] == "--chain" and i + 1 < len(argv):
+            chain_name = argv[i + 1]
+            i += 2
+        elif argv[i] == "--from" and i + 1 < len(argv):
             chain_from = argv[i + 1]
             i += 2
         elif argv[i] == "--to" and i + 1 < len(argv):
             chain_to = argv[i + 1]
             i += 2
         else:
-            die(
-                f"{command_name} arg không hợp lệ: {argv[i]} "
-                "(dùng --from STEP --to STEP)"
-            )
+            die(f"run-chain arg không hợp lệ: {argv[i]} (dùng --chain NAME --from STEP --to STEP)")
+    chain = chain_steps(chain_name)
     start_name = chain_from or chain[0]
     end_name = chain_to or chain[-1]
     try:
@@ -1157,7 +1510,7 @@ def _run_named_chain(chain: list[str], command_name: str, *argv: str) -> None:
     if start_idx > end_idx:
         die(f"Step '{start_name}' (idx={start_idx}) đứng sau '{end_name}' (idx={end_idx}) — --from phải đứng trước --to")
     steps = chain[start_idx:end_idx + 1]
-    logger.info("Chain: %d steps — %s", len(steps), " → ".join(steps))
+    logger.info("Chain '%s': %d steps — %s", chain_name, len(steps), " → ".join(steps))
 
     # Push kernel đầu tiên (fire-and-forget) — mỗi step tự resolve mounts/push
     # của nó khi tới lượt, nên không dùng union mounts/push ở đây.
@@ -1171,63 +1524,39 @@ def _run_named_chain(chain: list[str], command_name: str, *argv: str) -> None:
     )
     module, args_str, _use_gpu = _push_step(first_step, steps, 0)
     logger.info("→ VM: python -m legal.cli --task %s %s", module, args_str)
-    logger.info(
-        "→ Kernel sẽ tự push step tiếp theo sau khi xong — "
-        "theo dõi tại kaggle.com/code/%s/%s",
-        username(),
-        KERNEL_SLUG_NAME,
-    )
+    logger.info("→ Kernel sẽ tự push step tiếp theo sau khi xong — theo dõi tại kaggle.com/code/%s/%s",
+                username(), KERNEL_SLUG_NAME)
 
 
-def cmd_run_chain(*argv: str) -> None:
-    """Run the production LegalIR chain."""
-
-    _run_named_chain(CHAIN, "run-chain", *argv)
-
-
-def _run_d1_v2_preflight() -> dict[str, object]:
-    """Run the mandatory local no-GPU gate before any D1 Kaggle push."""
-
+def _run_d1_v2_preflight() -> None:
     run_id = "controller-preflight-" + time.strftime("%Y%m%d-%H%M%S")
-    script = ROOT / "scripts" / "d1_v2_phase_a.py"
-    command = [sys.executable, str(script), "--run-id", run_id]
-    logger.info("→ D1-v2 local Phase-A preflight (no GPU): %s", run_id)
-    result = subprocess.run(command, cwd=ROOT, check=False)
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "d1_v2_phase_a.py"), "--run-id", run_id],
+        cwd=ROOT,
+        check=False,
+    )
     if result.returncode != 0:
         die(f"D1-v2 preflight lỗi (exit={result.returncode}); Kaggle chưa được push")
-    root = (
-        ROOT
-        / "artifacts"
-        / "challengers"
-        / f"d1-v2-rc-safeband-20260917-{run_id}"
-    )
+    root = ROOT / "artifacts" / "challengers" / f"d1-v2-rc-safeband-20260917-{run_id}"
     gate_path = root / "phase_a_gate.json"
     if not gate_path.is_file():
         die(f"D1-v2 preflight thiếu gate artifact: {gate_path}")
     gate = json.loads(gate_path.read_text(encoding="utf-8"))
     if gate.get("status") != "PASS_PHASE_A":
-        verdict = gate.get("verdict") or gate.get("reason") or gate.get("status")
         die(
             "D1-v2 dừng trước Kaggle/GPU theo research contract: "
-            f"{verdict}. Artifacts: {root}"
+            f"{gate.get('verdict') or gate.get('reason') or gate.get('status')}"
         )
-    return gate
 
 
 def cmd_run_d1_chain(*argv: str) -> None:
-    """Build lexical+dense prerequisites, then run isolated D1 mini-train."""
-
     _run_d1_v2_preflight()
-    _run_named_chain(D1_CHAIN, "run-d1-chain", *argv)
+    cmd_run_chain("--chain", "d1-v2", *argv)
 
 
-def _require_d1_semihard_audit() -> dict[str, object]:
-    """Verify the frozen no-GPU audit before a semi-hard remote launch."""
-
+def _require_d1_semihard_audit() -> None:
     root = (
-        ROOT
-        / "artifacts"
-        / "challengers"
+        ROOT / "artifacts" / "challengers"
         / "d1-c-semihard-6-40-20260918-policy-audit-002"
     )
     report_path = root / "audit_report.json"
@@ -1254,19 +1583,14 @@ def _require_d1_semihard_audit() -> dict[str, object]:
         die(f"Semi-hard audit chưa sẵn sàng: {report.get('status')}")
     if not all(report.get("gates", {}).get(name) is True for name in required_gates):
         die("Semi-hard audit thiếu core provenance/coverage/safety gate")
-    return report
 
 
 def cmd_run_d1_semihard_chain(*argv: str) -> None:
-    """Run the isolated semi-hard chain after the frozen local audit passes."""
-
     _require_d1_semihard_audit()
-    _run_named_chain(D1_SEMIHARD_CHAIN, "run-d1-semihard-chain", *argv)
+    cmd_run_chain("--chain", "d1-semihard", *argv)
 
 
-def _require_d2_frozen_inputs() -> dict[str, object]:
-    """Validate every frozen D1-C input before any D2 dataset/kernel write."""
-
+def _require_d2_frozen_inputs() -> None:
     from legal.training.grouped_reranker import load_locked_pair_groups
 
     sources = {path.name: path for path in DATASETS["d1-c-v40"][1]}
@@ -1279,27 +1603,18 @@ def _require_d2_frozen_inputs() -> dict[str, object]:
     }
     for name, digest in expected.items():
         path = sources.get(name)
-        if path is None or not path.is_file():
-            die(f"Thiếu frozen D2 input: {name}")
-        if _sha256_file(path) != digest:
-            die(f"Frozen D2 input hash mismatch: {name}")
-    groups = load_locked_pair_groups(
+        if path is None or not path.is_file() or _sha256_file(path) != digest:
+            die(f"Frozen D2 input thiếu hoặc hash mismatch: {name}")
+    load_locked_pair_groups(
         sources["training_pairs_d1.jsonl"],
         expected_sha256=expected["training_pairs_d1.jsonl"],
         expected_groups=497,
     )
-    return {
-        "status": "READY_FOR_D2",
-        "groups": len(groups),
-        "pair_sha256": expected["training_pairs_d1.jsonl"],
-    }
 
 
 def cmd_run_d2_chain(*argv: str) -> None:
-    """Run the isolated one-step D2 objective ablation on frozen D1-C inputs."""
-
     _require_d2_frozen_inputs()
-    _run_named_chain(D2_CHAIN, "run-d2-chain", *argv)
+    cmd_run_chain("--chain", "d2-grouped", *argv)
 
 
 def cmd_status() -> None:

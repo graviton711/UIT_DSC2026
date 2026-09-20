@@ -35,7 +35,7 @@ def _documents() -> list[Document]:
 
 def _config(chunk_selection: str | None) -> dict:
     reranker: dict = {
-        "type": "feature",
+        "type": "none",
         "candidate_k": 2,
         "chunk_k": 1,
         "retrieval_blend": 0.25,

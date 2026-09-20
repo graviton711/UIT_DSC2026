@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from legal.cli import build_parser
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,7 +22,6 @@ def test_train_transformer_no_flags_defaults(tmp_path: Path) -> None:
     assert args.max_length is None  # command sẽ resolve về 768
     assert args.batch_size is None
     assert args.gradient_checkpointing is None
-    assert args.group_by_length is None
     assert args.max_steps is None
 
 
@@ -72,9 +73,11 @@ def test_train_transformer_resolves_nested_config_keys(monkeypatch) -> None:
     assert captured["base_model"] == "BAAI/bge-reranker-v2-m3"
     assert captured["max_length"] == 2048
     assert captured["batch_size"] == 8
-    assert captured["max_steps"] == -1
+    # Production main khóa đúng checkpoint ~1 epoch; challenger LCE dùng
+    # trainer/chain riêng nên không nới cap này trong config production.
+    assert captured["max_steps"] == 2351
     assert captured["gradient_checkpointing"] is True
-    assert captured["group_by_length"] is True
+    assert captured["seed"] == 2026  # fix 14/09: seed từ config, không default câm
 
 
 def test_train_transformer_flags_override_config(monkeypatch) -> None:
@@ -93,6 +96,22 @@ def test_train_transformer_flags_override_config(monkeypatch) -> None:
     ])
     cli_mod.command_ir_train_transformer(args)
     assert captured["max_steps"] == 10  # CLI flag vẫn đè config
+
+
+def test_train_transformer_no_seed_no_config_fails(monkeypatch, tmp_path: Path) -> None:
+    """Fix 14/09: không --seed mà config thiếu seed → lỗi ngay, không train câm."""
+    import legal.cli as cli_mod
+
+    def fake_train(*a, **k):
+        raise AssertionError("không được train khi thiếu seed")
+
+    monkeypatch.setattr(cli_mod, "train_transformer_reranker", fake_train)
+    cfg = tmp_path / "noseed.yaml"
+    cfg.write_text("training: {}\n", encoding="utf-8")
+    args = _parse_ir(["train-transformer", "--config", str(cfg),
+                      "--pairs", "p", "--output", "o"])
+    with pytest.raises(ValueError, match="seed"):
+        cli_mod.command_ir_train_transformer(args)
 
 
 def test_train_transformer_config_resolves_via_command_path() -> None:

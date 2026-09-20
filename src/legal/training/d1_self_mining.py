@@ -26,6 +26,7 @@ import numpy as np
 from legal.retrieval.ranking import (
     HybridRanker,
     blend_reranker_scores,
+    rrf_fuse,
     stable_descending_ranks,
 )
 from legal.retrieval.rerank import _sigmoid
@@ -241,7 +242,17 @@ def make_serving_candidate_provider(
         sparse_ranks = stable_descending_ranks(bundle.sparse_combined)
         dense_ranks = stable_descending_ranks(bundle.dense)
         rrf_ranks = stable_descending_ranks(bundle.combined)
-        chunk_scores = ranker.lexical.score_chunks(query)
+        sparse_chunk_scores = ranker.lexical.score_chunks(query)
+        # Older/frozen D1 test doubles predate the production chunk-selection
+        # switch.  Treat a missing attribute as the historical sparse mode.
+        if getattr(ranker, "chunk_selection", "sparse") == "dense":
+            if ranker.dense is None:
+                raise RuntimeError(
+                    "D1 chunk_selection=dense cần retrieval.dense.enabled=true"
+                )
+            chunk_scores = ranker.dense.chunk_scores(query)
+        else:
+            chunk_scores = sparse_chunk_scores
         ordered_docs = [documents[int(index)] for index in initial_order]
         groups = ranker.lexical.best_chunk_indices(
             query, ordered_docs, k=chunk_k, scores=chunk_scores
@@ -273,7 +284,8 @@ def make_serving_candidate_provider(
                         "chunk_text": chunk_text,
                         "chunk_text_sha256": sha256_bytes(chunk_text.encode("utf-8")),
                         "sparse_chunk_rank": chunk_rank,
-                        "sparse_score": float(chunk_scores[int(chunk_index)]),
+                        "selection_score": float(chunk_scores[int(chunk_index)]),
+                        "sparse_score": float(sparse_chunk_scores[int(chunk_index)]),
                     }
                 )
             metadata_observed = {
@@ -567,6 +579,8 @@ def score_candidate_manifest(
     scorer: RawChunkScorer,
     *,
     retrieval_blend: float = 0.25,
+    reranker_fusion: str = "weighted",
+    rrf_k: float = 60.0,
     progress_label: str = "D1 raw MaxP scoring",
 ) -> dict[str, Any]:
     """Score five frozen chunks/doc and persist MaxP plus exact pre-LTR order."""
@@ -574,6 +588,8 @@ def score_candidate_manifest(
     _validate_candidate_manifest(candidate_manifest)
     if not math.isclose(float(retrieval_blend), 0.25, abs_tol=1e-12):
         raise ValueError("D1 khóa retrieval_blend=0.25")
+    if reranker_fusion not in {"weighted", "rrf"}:
+        raise ValueError("D1 reranker_fusion phải là weighted hoặc rrf")
     scored_queries: list[dict[str, Any]] = []
     total_queries = len(candidate_manifest["queries"])
     total_passages = sum(
@@ -620,20 +636,25 @@ def score_candidate_manifest(
             candidate["maxp_argmax_chunk_text_sha256"] = max_chunk["chunk_text_sha256"]
             candidate["maxp_raw_logit"] = float(raw_logits[argmax])
             candidate["maxp_sigmoid_score"] = float(sigmoid_scores[argmax])
-            candidate["serving_score"] = float(
-                blend_reranker_scores(
-                    np.asarray([sigmoid_scores[argmax]], dtype=np.float32),
-                    np.asarray([candidate["rrf_score"]], dtype=np.float32),
-                    retrieval_blend,
-                )[0]
-            )
             scored_candidates.append(candidate)
         if offset != len(flat_raw_logits):
             raise AssertionError("D1 flat chunk-score offsets không khớp manifest")
-        serving_scores = np.asarray(
-            [candidate["serving_score"] for candidate in scored_candidates],
+        maxp_scores = np.asarray(
+            [candidate["maxp_sigmoid_score"] for candidate in scored_candidates],
             dtype=np.float32,
         )
+        retrieval_scores = np.asarray(
+            [candidate["rrf_score"] for candidate in scored_candidates],
+            dtype=np.float32,
+        )
+        if reranker_fusion == "rrf":
+            serving_scores = rrf_fuse(maxp_scores, retrieval_scores, k=rrf_k)
+        else:
+            serving_scores = blend_reranker_scores(
+                maxp_scores, retrieval_scores, retrieval_blend
+            )
+        for candidate, serving_score in zip(scored_candidates, serving_scores):
+            candidate["serving_score"] = float(serving_score)
         serving_ranks = stable_descending_ranks(serving_scores)
         for candidate, rank in zip(scored_candidates, serving_ranks):
             candidate["candidate_pre_ltr_rank"] = int(rank)
@@ -691,6 +712,8 @@ def score_candidate_manifest(
         "candidate_k": int(candidate_manifest["candidate_k"]),
         "chunk_k": 5,
         "retrieval_blend": retrieval_blend,
+        "reranker_fusion": reranker_fusion,
+        "rrf_k": rrf_k if reranker_fusion == "rrf" else None,
         "provenance": copy.deepcopy(candidate_manifest["provenance"]),
         "source_candidate_manifest_sha256": sha256_bytes(
             canonical_json_bytes(candidate_manifest)
@@ -710,6 +733,9 @@ def validate_scored_manifest(manifest: Mapping[str, Any]) -> None:
         raise ValueError("Scored manifest sai seed")
     if not math.isclose(float(manifest.get("retrieval_blend", -1)), 0.25, abs_tol=1e-12):
         raise ValueError("Scored manifest sai retrieval blend")
+    reranker_fusion = str(manifest.get("reranker_fusion", "weighted"))
+    if reranker_fusion not in {"weighted", "rrf"}:
+        raise ValueError("Scored manifest sai reranker fusion")
     validate_provenance(manifest.get("provenance", {}))
     _validate_hash(manifest.get("source_candidate_manifest_sha256"), "candidate_cache_sha256")
     candidate_k = int(manifest.get("candidate_k", -1))

@@ -40,31 +40,22 @@ def test_production_training_config_resolution() -> None:
     assert training["pairs_path"] == "artifacts/training_pairs_v3.jsonl"
     assert training["output"] == "artifacts/models/reranker-lora"
     assert training["base_model"] == "BAAI/bge-reranker-v2-m3"
-    assert training["epochs"] == 3.0
+    assert training["epochs"] == 1.0
     assert training["max_length"] == 2048
     assert training["batch_size"] == 8
     assert training["gradient_accumulation"] == 1
-    assert training["max_steps"] == -1
+    assert training["max_steps"] == 2351
     assert training["save_steps"] == 400
     assert training["gradient_checkpointing"] is True
-    assert training["group_by_length"] is True
     assert training["pos_per_question"] == 1
     assert training["neg_hard_per_question"] == 5
     assert training["neg_random_per_question"] == 0
-    # mining loại dev
-    assert config["data"]["train_questions"] == "data/legalir/train_rest.json"
-
-
-def test_production_ltr_config_resolution() -> None:
-    config = load_config(ROOT / "configs/production.yaml")
-    assert config["ltr"]["rankings"] == "artifacts/rankings_dev_full.json"
-    assert config["ltr"]["save_model"] == "artifacts/ltr_rerank_cross_fullv3.txt"
-    assert config["ltr"]["cross_variant"] == "v3"
-    assert config["ltr"]["folds"] == 5
-    assert config["data"]["dev_questions"] == "data/legalir/dev_500.json"
-    # adapter full + chunk_k 5 + dense rrf (khớp dump config)
-    assert config["reranker"]["model_path"] == "artifacts/models/reranker-lora"
-    assert config["reranker"]["chunk_k"] == 5
+    # Champion protocol mine: cap trên thứ tự sample + loại dev ở tầng pairs
+    assert training["cap_pos"] == 1
+    assert training["cap_hard"] == 5
+    assert training["exclude_dev"] is True
+    # mine chạy trên FULL train.json (thứ tự gốc — đúng mine gốc 17/08)
+    assert config["data"]["train_questions"] == "data/legalir/train.json"
 
 
 def test_production_rankings_out() -> None:
@@ -97,32 +88,18 @@ def test_production_configs_exist(config_name: str) -> None:
     assert "base" not in config
 
 
-# Path output của smoke — KHÔNG được trùng artifact production. model_path kế
-# thừa từ base chỉ dùng bởi evaluate/predict (các config đó tự override);
-# train_ltr.py không đọc nó. db_path chỉ ghi bởi step index-dense.
-SMOKE_OUTPUT_KEYS_BY_STEP = {
-    "smoke.mine": [("training", "pairs_path")],
-    "smoke.index": [("indexing", "db_path")],
-    "smoke.train": [("training", "output")],
-    "smoke.preltr": [("output", "rankings_out")],
-    "smoke.ltr": [("ltr", "rankings"), ("ltr", "save_model"), ("ltr", "oof_out")],
-    "smoke.champion": [("reranker", "model_path"), ("reranker", "ltr_model"),
-                          ("output", "submission")],
-}
-
 PRODUCTION_ARTIFACTS = {
     "artifacts/training_pairs_v3.jsonl",
     "artifacts/models/reranker-lora",
+    "artifacts/models/reranker-v5",
     "artifacts/rankings_dev_full.json",
-    "artifacts/ltr_rerank_cross_fullv3.txt",
-    "artifacts/ltr_oof_orders.json",
-    "artifacts/index/legal.duckdb",
     "submissions/ir/submission.zip",
     "data/legalir/documents.json",
     "data/legalir/train.json",
     "data/legalir/train_rest.json",
     "data/legalir/dev_500.json",
     "data/legalir/public_test/public-official.json",
+    "data/legalir/private_test/private-official.json",
 }
 
 # Input data mà bước đó thực sự đọc — smoke phải trỏ fixture (nếu step dùng).
@@ -143,10 +120,8 @@ def test_smoke_configs_do_not_clobber_production() -> None:
     config = load_config(ROOT / "configs/smoke.yaml")
     smoke_outputs = [
         ("training", "pairs_path"), ("training", "output"),
-        ("indexing", "db_path"), ("output", "rankings_out"),
+        ("output", "rankings_out"),
         ("output", "submission"), ("reranker", "model_path"),
-        ("reranker", "ltr_model"), ("ltr", "rankings"),
-        ("ltr", "save_model"), ("ltr", "oof_out"),
     ]
     for section, key in smoke_outputs:
         value = _config_value(config, section, key)
@@ -171,8 +146,7 @@ def test_smoke_configs_inherit_production_params() -> None:
     assert reranker["max_length"] == 512  # cắt đuôi chunk — eyeball thôi
     assert reranker["chunk_k"] == 5
     assert reranker["type"] == "transformer"
-    assert smoke["ltr"]["cross_variant"] == "v3"  # kế thừa production
-    assert smoke["ltr"]["folds"] == 5
+    assert "ltr" not in smoke  # LTR gỡ 16/09
     assert smoke["output"]["top_k"] == 5
     assert smoke["output"]["minimum_documents"] == 3
     assert smoke["output"]["maximum_documents"] == 5

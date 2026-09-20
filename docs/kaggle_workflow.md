@@ -15,26 +15,77 @@ echo KAGGLE_API_TOKEN=<token> > .env
 python scripts/kaggle_cli.py push-dataset data
 ```
 
-## Chain chính thức
+## Chain chính thức (best end-to-end hiện tại)
 
 ```bash
-# Cách 1: chạy từng bước (chain chính — không qua score-zeroshot)
+# Cách 1: chạy từng bước
 python scripts/kaggle_cli.py run index-lexical
 python scripts/kaggle_cli.py run index-dense
 python scripts/kaggle_cli.py run retrieve-candidates
-python scripts/kaggle_cli.py run mine-pairs-v3
-python scripts/kaggle_cli.py run train-reranker
-python scripts/kaggle_cli.py run eval-ir-reranker-dev-maxp-hybrid-chunkk5-full
-python scripts/kaggle_cli.py run train-ltr
-python scripts/kaggle_cli.py run predict-ir-chunk-sparse-ltr-cross-full
+python scripts/kaggle_cli.py run mine-pairs-v5
+python scripts/kaggle_cli.py run train-reranker-v5
+python scripts/kaggle_cli.py run eval-v5
+python scripts/kaggle_cli.py run predict-private   # private 2080 câu → submission_private.zip
 
-# Diagnostic tùy chọn (không chặn chain): đo confusion/re-rerank trên window 200/câu
-python scripts/kaggle_cli.py run score-zeroshot
+# Diagnostic tùy chọn (không chặn chain):
+python scripts/kaggle_cli.py run dump              # gate end-to-end + dump 6 scores/câu cho margin/confuser (file về qua pull-output, không push)
+python scripts/kaggle_cli.py run eval              # chấm adapter production trên candidates có sẵn + quét blend
+python scripts/kaggle_cli.py run score-zeroshot    # đo confusion/re-rerank trên window 200/câu
 
 # Cách 2: chain tự động (fire-and-forget)
 python scripts/kaggle_cli.py run-chain
-python scripts/kaggle_cli.py run-chain --from retrieve-candidates --to train-ltr
+python scripts/kaggle_cli.py run-chain --from retrieve-candidates --to predict-private
 ```
+
+## Các track thí nghiệm
+
+Full-neg + hardest-hybrid (mine giữ hết pos + 15 neg, train multi-pos full ~4h):
+
+```bash
+python scripts/kaggle_cli.py run-chain --chain chain-v6
+```
+
+Gate: `eval-v6` dev recall ≥ **0.9457** (+0.5 vs v5 0.9407). Pass → merge thành chain chính (như v5 đã merge 19/09), fail → kill.
+
+### Grouped LCE → D1-C → grouped LCE
+
+Chain mới giữ nguyên toàn bộ index/retrieval và lần mine multi-positive v6 của
+`main`; phần khác biệt chỉ bắt đầu ở objective train reranker:
+
+```text
+index/retrieve (main)
+  → mine-pairs-v6 (main: multi-positive + full hard negatives)
+  → train-lce-base (grouped multi-positive LCE)
+  → mine-d1c (incumbent-aware self-mining bằng adapter vừa train)
+  → train-lce-d1c (grouped LCE lần hai)
+  → eval-lce-d1c
+  → predict-lce-d1c
+```
+
+```bash
+# Đường mặc định: dừng ở checkpoint reranker rồi predict trực tiếp, không LTR.
+python scripts/kaggle_cli.py run-chain --chain chain-lce-d1c
+
+# Nhánh tùy chọn: dump ranking → LTR OOF 5-fold → predict bằng LTR.
+python scripts/kaggle_cli.py run-chain --chain chain-lce-d1c-ltr
+```
+
+`out-reranker-lce-d1c` là checkpoint biên rõ ràng: có thể chạy lại
+`predict-lce-d1c` trực tiếp hoặc rẽ sang `dump-lce-d1c` /
+`train-ltr-lce-d1c`. Hai đường dùng output/submission riêng và không thay
+adapter production v5. Hợp đồng, gate và điều kiện dừng nằm tại
+[`research/lce-d1c-full-chain-contract-2026-09-19.md`](research/lce-d1c-full-chain-contract-2026-09-19.md).
+
+Các chain D1/D2 mini cũ của `minhphu` vẫn được giữ để replay/diagnostic qua
+`run-d1-chain`, `run-d1-semihard-chain`, `run-d2-chain`; chúng không thuộc
+production và không được dùng để tự động promote model.
+
+## Track đã chết (giữ trong git history, moi lại khi cần)
+
+- `chain-lambda`/`chain-st` (mine-v4/train-lambda/eval-lambda/predict-lambda/train-bce-v4/eval-bce-v4): train crash / 0-pos, chưa từng ra số gate — cắt 19/09.
+- `eval-vn`/`predict-vn`: kill 13/09 (VN zero-shot 0.8153 < bge 0.8453).
+- `eval-no-rerank`/`predict-no-rerank`: số drift đã đóng sổ vào benchmark.
+- Muốn chạy lại: `git log -S '<tên step>' -- scripts/kaggle_cli.py` lấy code cũ.
 
 ## Lệnh tiện ích
 
@@ -49,7 +100,7 @@ python scripts/kaggle_cli.py clear-state                # xóa state cũ
 ### Flow kernel
 
 Mỗi lần `run <step>`:
-1. Check mount datasets tồn tại.
+1. Check mount datasets tồn tại (+ fail-fast title 6-50 ký tự trước khi đốt GPU).
 2. Generate kernel script (source nhúng base64).
 3. `kaggle kernels push` → poll → complete → pull output → unpack → clear state.
 
@@ -61,139 +112,54 @@ Mỗi lần `run <step>`:
 |---|---|---|---|
 | `index-lexical` | CPU | data | Fit TF-IDF lexical index → push `out-lexical` |
 | `index-dense` | T4×2 | data, out-lexical | Encode corpus Vietnamese_Embedding_v2 max_length 1024 → push `out-index` |
-| `retrieve-candidates` | T4×2 | data, out-index, out-lexical | Retrieve **hybrid RRF** top-40 docs × top-5 chunks (mirrors serve: 40 docs × 5 chunk/doc → 200/câu, MaxP), Recall@40 doc-window → push `out-candidates` |
+| `retrieve-candidates` | T4×2 | data, out-index, out-lexical | Retrieve **hybrid RRF** top-40 docs × top-5 chunks (mirrors serve: 40 docs × 5 chunk/doc → 200/câu, MaxP), `--parallel 2` shard câu hỏi + batch dense-encode cross-question, window_hit_rate/window_recall @40/@5 + lát cắt dev + lưu doc-level `docs` (combined/lexical/dense/reference/metadata) cho tầng sau → push `out-candidates` |
 | `score-zeroshot` | T4×2 | data, out-candidates | *(diagnostic)* Zero-shot bge-reranker-v2-m3 (DataParallel) trên 200/câu |
-| `mine-pairs-v3` | CPU | data, out-candidates | Mine **doc-level retrieval-based semi-hard** (pos=gold doc max sparse; hard doc=non-gold `doc_rank>5` + `sparse<=0.95*pos`, random) → push `out-pairs-v3` |
-| `train-reranker` | T4×2 | data, out-pairs-v3 | LoRA bge-reranker-v2-m3, 1 epoch → push `out-reranker` |
-| `eval-...-chunkk5-full` | T4×2 | data, out-index, out-reranker, out-lexical, out-rankings | Gate 1 + dump rankings dev 500 → push `out-rankings` |
-| `train-ltr` | CPU | data, out-rankings | LightGBM OOF 5-fold, 23 features → push `out-rankings` |
-| `predict-...-cross-full` | T4×2 | data, out-index, out-lexical, out-reranker, out-rankings | Submission |
+| `mine-pairs-v3` | CPU | data, out-candidates | *(diagnostic — reproduce baseline cũ)* Mine sparse top-100 chunk, caps 1+5 → push `out-pairs-v3` |
+| `train-reranker` | T4×2 | data, out-pairs-v3 | *(diagnostic — reproduce baseline cũ)* LoRA bge-reranker-v2-m3 qua ST `CrossEncoderTrainer` (pin `sentence-transformers==5.6.1`), 1 epoch → push `out-reranker` |
+| `eval` | T4×2 | data, out-candidates, out-reranker-v5 | *(diagnostic)* Chấm lại adapter production trên candidate window có sẵn (**KHÔNG retrieve lại**) + quét `retrieval_blend` → `artifacts/eval_report.json` (không push) |
+| `mine-pairs-v5` | CPU | data, out-index | *(inference-window)* Mirror đúng cửa sổ serve: top-40 doc RRF → mỗi doc top-`chunk_k` chunk theo chunk_selection inference → push `out-pairs-v5` (caps 1+5, file 6.0 pairs/câu). Fix 2 mismatch train/inference 17/09 |
+| `train-reranker-v5` | T4×2 | data, out-pairs-v5 | Train BCE trên pairs v5 → push `out-reranker-v5` (output riêng). Đã pass gate, adapter production hiện tại |
+| `eval-v5` | T4×2 | data, out-candidates, out-reranker-v5 | *(diagnostic)* Gate v5 → `eval_report_v5.json` (không push) |
+| `mine-pairs-v6` | CPU | data, out-index | *(full-neg)* Giữ hết pos + 15 neg/window (multi-pos, neg mang hạng RRF) → push `out-pairs-v6` (~115k pairs) |
+| `train-reranker-v6` | T4×2 | data, out-pairs-v6 | *(full)* Train BCE multi-pos full (~7.5k steps, ~4h) → push `out-reranker-v6`. Gate ≥ 0.9457 |
+| `eval-v6` | T4×2 | data, out-candidates, out-reranker-v6 | *(diagnostic)* Gate v6 → `eval_report_v6.json` (không push) |
+| `predict-v6` | T4×2 | data, out-index, out-lexical, out-reranker-v6 | Submission v6 → `submissions/ir/submission_v6.zip` (không đè v5) |
+| `train-lce-base` | T4×2 | data, out-pairs-v6 | Train grouped multi-positive LCE trên pairs v6 → `out-reranker-lce-base` |
+| `mine-d1c` | T4×2 | data, out-index, out-lexical, out-reranker-lce-base | Chấm cửa sổ serve bằng incumbent, chọn D1-C exact 1:5 → `out-pairs-d1c` |
+| `train-lce-d1c` | T4×2 | data, out-pairs-d1c | Retrain grouped LCE từ base model sạch, output checkpoint `out-reranker-lce-d1c` |
+| `eval-lce-d1c` | T4×2 | data, out-candidates, out-reranker-lce-d1c | Gate challenger trên dev, không thay production |
+| `dump-lce-d1c` | T4×2 | data, out-index, out-lexical, out-reranker-lce-d1c | Dump ranking cho nhánh LTR → `out-rankings-lce-d1c` |
+| `train-ltr-lce-d1c` | CPU | data, out-rankings-lce-d1c | Train LightGBM OOF 5-fold tùy chọn, update dataset ranking |
+| `predict-lce-d1c` | T4×2 | data, out-index, out-lexical, out-reranker-lce-d1c | Predict trực tiếp từ checkpoint reranker |
+| `predict-lce-d1c-ltr` | T4×2 | data, out-index, out-lexical, out-reranker-lce-d1c, out-rankings-lce-d1c | Predict bằng nhánh LTR tùy chọn |
+| `dump` | T4×2 | data, out-index, out-reranker-v5, out-lexical | *(diagnostic)* Gate end-to-end + dump 6 scores×40/câu → `rankings_dev_full.json` (về qua pull-output, không push) |
+| `predict` | T4×2 | data, out-index, out-lexical, out-reranker-v5 | *(diagnostic)* Submission bằng adapter production (`submission.zip`) |
+| `predict-private` | T4×2 | data, out-index, out-lexical, out-reranker-v5 | *(chain chính)* Submission vòng private → `submissions/ir/submission_private.zip` |
 
-### D1 mini-train chain biệt lập
-
-Direction 1 có chain riêng, không thuộc production `run-chain` và không publish
-challenger thành Kaggle dataset:
-
-> Trạng thái 18/09/2026: P10-v1 và `D1-v2-RC-SafeBand-v1` đã KILL. C-v1
-> ranks 6--30 trước đây chỉ là diagnostic và chưa từng được train. Với 300
-> calibration rows đã human-adjudicate, 17 điểm qua
-> safety nhưng 0 điểm đạt đồng thời exact coverage + hardness. Controller vẫn
-> bắt buộc chạy Phase A no-GPU và exit trước `_push_step`; không khởi động
-> Kaggle kernel/GPU.
-
-Nhánh exploratory `D1-v3-RC-SafeBand-Pool80-v1` chỉ thay đổi cửa sổ candidate
-40→80 và **không train**. Nó giữ lower edge D0, risk/delta guard, family cap và
-deterministic random sampling; không chuyển sang top-down. Job score-only v37
-đã hoàn tất nhưng chỉ đạt 108/122 coverage, còn 14 query thiếu negatives và 0
-điểm joint-feasible. Verdict là `KILL_POOL80_FEASIBILITY`; không rerun, widen
-tiếp hoặc relax filter trên cùng evidence. Các lệnh dưới đây chỉ giữ cho mục
-đích tái lập/audit:
-
-```powershell
-python scripts/kaggle_cli.py push-dataset d1-v36
-python scripts/kaggle_cli.py run d1-pool80-score
-```
-
-Vì coverage/hardness joint gate fail, selected-policy certification queue 480
-không được tạo và mini-train không được phép. Contract và kết quả:
-`docs/research/d1-v3-pool80-contract-2026-09-18.md`,
-`docs/experiments/d1-v3-pool80-result-2026-09-18.md`.
-
-```powershell
-# Lệnh được giữ để audit fail-fast; policy hiện tại sẽ dừng ở Phase A.
-powershell -ExecutionPolicy Bypass -File scripts/run_d1_kaggle_chain.ps1 start
-
-# Kiểm tra runner hiện tại
-powershell -ExecutionPolicy Bypass -File scripts/run_d1_kaggle_chain.ps1 status
-
-# Chỉ pull sau khi runner cuối đã COMPLETE
-powershell -ExecutionPolicy Bypass -File scripts/run_d1_kaggle_chain.ps1 pull
-```
-
-Preflight blocked hoặc output cuối phải nằm dưới root mới
-`artifacts/challengers/d1-v2-rc-safeband-20260917-<run-id>/`, không overwrite
-v35/v36. Review queues lưu `maxp_chunk_id`, raw MaxP logit và passage đầy đủ.
-`KILL_D1_FEASIBILITY` là gate hiện tại và có nghĩa `MINI NOT RUN BY DESIGN`.
-Không được relax threshold/cap, backfill D0 hay chạy lại các policy P10/C-v1
-cũ để né gate v2/v3. Một
-mini pass trong policy tương lai cũng chỉ cho phép request full experiment;
-không tự chạy production 2.351 bước và không được dùng để `ADOPT`.
-
-### Semi-hard C ranks 6--40 (mini đã hoàn tất)
-
-Policy `D1-C-SH6-40-v1` là một challenger mới, không sửa parser và không dùng
-risk filter v2/v3. Nó uniform-sample năm negatives từ serving ranks 6--40 sau
-hard guard; 300 nhãn chỉ làm development audit và không được mount hoặc train.
-No-GPU audit đã khóa full top-40 payload, selection/pairs replay và hashes tại:
-
-`artifacts/challengers/d1-c-semihard-6-40-20260918-policy-audit-002/`.
-
-Controller biệt lập đã chạy chain versions 38--40 và pull output version 40:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts/run_d1_semihard_kaggle_chain.ps1 start
-powershell -ExecutionPolicy Bypass -File scripts/run_d1_semihard_kaggle_chain.ps1 status
-powershell -ExecutionPolicy Bypass -File scripts/run_d1_semihard_kaggle_chain.ps1 pull
-```
-
-`start` kiểm tra hash/core gates của audit trước khi push. Chain là
-`index-lexical -> index-dense -> d1-semihard-mini`; output không publish thành
-dataset và không đụng production pointers. Contract đầy đủ:
-`docs/research/d1-c-semihard-6-40-contract-2026-09-18.md`.
-
-Paired shadow 256 query của mini cho Recall@5 D0 0,885091 và D1-C 0,881185
-(delta -0,003906), rescued/lost 3/3, bootstrap 95% CI
-[-0,023438; +0,015625]. Run không chạm kill gate đã khóa nhưng không có bằng
-chứng gain; verdict `PARK`, full experiment chỉ là tùy chọn và tuyệt đối chưa adopt
-production. Artifact và audit đầy đủ:
-`docs/experiments/d1-c-semihard-6-40-mini-result-2026-09-18.md`.
-
-### D2 grouped objective (mini đã hoàn tất)
-
-D2 dùng nguyên 497 group D1-C đã khóa để so sánh fresh grouped-BCE với
-grouped-LCE tau=1.0. Batch train là 1 group/GPU = 6 pairs/GPU trên đúng 2 T4;
-global update gồm 2 groups/12 pairs. Hai arm cùng initialization, thứ tự,
-padding và 249 optimizer steps, nên biến chính duy nhất là loss objective.
-
-Kaggle version 42 hoàn tất và được pull về:
-
-`artifacts/challengers/d2-grouped-lce-20260918-grouped-objective-mini/`.
-
-Audit xác minh 42/42 hashes, 497/497 group và checkpoint loadable. Grouped-LCE
-Recall@5 0,888997 so với grouped-BCE 0,882161, delta +0,006836; rescued/lost
-4/2, median margin +0,136963 và mọi gate mini đạt. Verdict `PROMOTE` chỉ cho
-phép đăng ký full experiment; CI hậu kiểm [-0,0078125; +0,0234375] còn chứa 0
-và không được dùng shadow này để tune tiếp. Báo cáo:
-`docs/experiments/d2-grouped-lce-mini-result-2026-09-19.md`.
-
-Mỗi step đều log recall nếu có:
-- `retrieve-candidates`: Recall@40 doc-window hybrid (đúng candidate set 40 docs, không phải pool toàn corpus) + Recall@5 doc-window, candidates/câu
+Mỗi step đều log recall nếu có — tra `docs/metric-conventions.md` (nguồn duy
+nhất: công thức, tập câu, số nào so được với số nào) trước khi so sánh:
+- `retrieve-candidates`: window_hit_rate/window_recall @40/@5 doc-window hybrid + lát cắt dev, candidates/câu
 - `score-zeroshot`: Recall@40 reranked + confusion rate
-- `mine-pairs-v3`: Mining recall (% câu có ≥1 positive mined)
-- `train-reranker`: Training loss
-- `eval-full`: Recall@5 dev
+- `mine-pairs-v5/v6`: Mining recall (% câu có ≥1 positive mined) + window giữ gold
+- `train-reranker-v5/v6`: Training loss + eval_loss held-out
+- `eval`: Recall@5 + đường cong `retrieval_blend` (0.00–0.50)
+- `dump`: Recall@5 dev
 
-Các phase model/scoring dài log lifecycle `tokenizer -> materialize weights ->
-move device -> ready`, GPU memory khi có, và heartbeat mỗi 10 query với elapsed,
-throughput, ETA cùng số passage đã xử lý. Cơ chế này dùng chung cho D1 mini,
-pool80/zero-shot diagnostic và `evaluate`/`predict` full; thanh
-`Loading weights: 100%` không còn là tín hiệu cuối duy nhất trước scoring.
-
-### Mining pipeline — retrieval-based doc-level, tối đa Recall@5
+### Mining pipeline — inference-window, tối đa Recall@5
 
 ```
 retrieve-candidates (hybrid RRF 40 docs × 5 chunk/doc → 200/câu, MaxP window)
-  → mine-pairs-v3 (CPU, mine hard DOC mà retriever đưa lên — retrieval-based semi-hard)
-  → train-reranker (doc-level MaxP: 1 pos doc +5 hard doc, mỗi doc max 5 chunk)
+  → mine-negatives --use-hybrid-candidates --inference-window (chunk theo đúng scorer serve)
+  → train-reranker (BCE pointwise, 1 epoch, caps theo track)
 ```
 
 `score-zeroshot` giữ làm **diagnostic tùy chọn** (`run score-zeroshot` riêng, không chặn chain chính) — đo confusion/re-rerank, không bắt buộc cho mine.
 
-Mine doc-level: mỗi doc 5 chunk, `doc_score = max(5 chunk sparse)`, pos = gold doc có max sparse cao nhất, hard docs = non-gold trong window `doc_rank>neg_min_rank` và `sparse <= perc_pos*pos` (guard false-negative), `dedup 2/doc`, random semi-hard.
+Mine chunk-level: mỗi doc top-`chunk_k` chunk theo chunk_selection inference, pos = chunk thuộc gold doc (giữ hết khi cap null, 1 đầu khi cap 1), hard = chunk sai doc (dedup 2/doc, `neg_min_rank` bỏ hạng đầu tránh false negative), v6 neg mang hạng RRF doc để train giữ hardest-blocker.
 
 Mỗi step produce intermediate artifact riêng, fault domain tách rõ:
 - Retrieve sai → rrf/index problem (sai window 40 doc).
-- Mining sai → logic chọn hard doc (PercPos/dedup/rank).
+- Mining sai → logic chọn hard doc (caps/dedup/rank).
 
 ## Datasets
 
@@ -202,19 +168,36 @@ Mỗi step produce intermediate artifact riêng, fault domain tách rõ:
 | `legalir-data` | data (legalir + legalqa) | local `push-dataset data` |
 | `legalir-out-lexical` | lexical TF-IDF joblib production (local + kernel push cùng nội dung) | kernel `index-lexical` |
 | `legalir-out-index` | dense cache (FAISS npz) | kernel `index-dense` |
-| `legalir-out-candidates` | `candidates_top40.jsonl` (40 docs × 5 chunk/doc → 200/câu, MaxP window) | kernel `retrieve-candidates` |
+| `legalir-out-candidates` | `candidates_top40.jsonl` (per câu: `docs` doc-level scores + `candidates` 40 doc × 5 chunk/doc → 200/câu, MaxP window) | kernel `retrieve-candidates` |
 | `legalir-out-scores` | `reranker_scores.jsonl` (diagnostic 200/câu, DataParallel) — không chặn chain | `run score-zeroshot` riêng |
-| `legalir-out-pairs-v3` | `training_pairs_v3.jsonl` (doc-level 1 pos +5 hard) | kernel `mine-pairs-v3` |
-| `legalir-out-reranker` | `models/reranker-lora/` (LoRA adapter) | kernel `train-reranker` |
-| `legalir-out-rankings` | `rankings_dev_full.json` + boosters | kernel `eval-full` + `train-ltr` |
+| `legalir-out-pairs-v3` | `training_pairs_v3.jsonl` (1 pos +5 hard) | kernel `mine-pairs-v3` |
+| `legalir-out-pairs-v5` | `training_pairs_v5.jsonl` (inference-window, caps 1+5) | kernel `mine-pairs-v5` |
+| `legalir-out-pairs-v6` | `training_pairs_v6.jsonl` (full-neg multi-pos + hardest-hybrid) | kernel `mine-pairs-v6` |
+| `legalir-out-reranker` | `models/reranker-lora/` (LoRA adapter baseline cũ — rollback) | kernel `train-reranker` |
+| `legalir-out-reranker-v5` | `models/reranker-v5/` (LoRA adapter production) | kernel `train-reranker-v5` |
+| `legalir-out-reranker-v6` | `models/reranker-v6/` (LoRA adapter thí nghiệm) | kernel `train-reranker-v6` |
+| `legalir-out-reranker-lce-base` | `models/reranker-lce-base/` (checkpoint grouped LCE lần 1) | kernel `train-lce-base` |
+| `legalir-out-pairs-d1c` | pairs D1-C exact 1:5 + manifest/audit provenance | kernel `mine-d1c` |
+| `legalir-out-reranker-lce-d1c` | `models/reranker-lce-d1c/` (checkpoint cuối, trước nhánh LTR) | kernel `train-lce-d1c` |
+| `legalir-out-rankings-lce-d1c` | ranking dump + booster LTR tùy chọn | kernel `dump-lce-d1c`, `train-ltr-lce-d1c` |
 
-### Lưu ý mount (bug 15/09)
+### Layout dataset adapter (bug 19/09)
 
-- Push dùng `--dir-mode zip` → dataset mount chứa `<dir>.zip`.
-  `extract_dataset_dir` tự bung nested zip (chịu cả 2 layout: giữ prefix
-  `dense_cache/...` hoặc file phẳng). Không bung tay trên kernel.
+- Mọi dataset adapter stage theo **chuẩn duy nhất `models/<adapter>/...`**
+  (`ADAPTER_DATASETS` + `_stage_into`, test khóa) — mount vào `artifacts/`
+  khôi phục đúng CLI path. Không push cả `models/` (bundle track khác).
+- Sau extract, thiếu `adapter_config.json` ở đúng chỗ là lỗi ngay
+  (trước đây bung sai im lặng → eval crash Hub error 200 dòng).
+- `build_reranker` fail-fast khi `model_path` local thiếu (không rơi vào Hub).
 - Pool chunk→doc luôn dùng `lexical.chunk_document_indices` (int position);
   `document_id` là str, không đưa vào `np.maximum.at` (IndexError).
+
+### ENOSPC khi collect (18–19/09, đã fix)
+
+- `out-index` dataset chứa `index/legal.duckdb` (doc-store legacy, không code
+  nào đọc) + `dense_cache/` — collect copy toàn bộ vào `output/` → nhân đôi
+  GB-scale → ENOSPC → **push dataset không chạy** (mất output cả job).
+- Fix: `_MOUNT_SKIP` bỏ qua subdir mount (producer có clear-skip riêng).
 
 ## Ctrl+C / Resume
 
@@ -230,6 +213,7 @@ Mỗi step produce intermediate artifact riêng, fault domain tách rõ:
 | Kernel `queued` lâu | Kaggle bận — chờ |
 | Kernel `error` | `pull-output` → xem log |
 | `kaggle ... 403` | Kiểm tra `.env` |
+| `FileNotFoundError: reranker.model_path` | Adapter mount sai dataset — kiểm tra mounts của step |
 
 ## Hạn chế
 

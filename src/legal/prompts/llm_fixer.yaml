@@ -2,52 +2,51 @@
 # Thiết kế theo NGUYÊN TẮC task (không liệt kê bệnh đóng) — 4 tiêu chí là
 # hệ quả thường gặp; model được ủy quyền suy tình huống ngoài ví dụ.
 # Dùng bởi scripts/llm_fixer_smoke.py + tầng fixer tương lai (Qwen3-1.7B,
-# thinking mode, sampling 0.6/0.95/20, 2 lượt đảo thứ tự — disagree giữ LTR).
-# Format theo pattern đã chứng minh ở project HACKAITHON: MCQ chữ cái
-# (model trả FINAL_ANSWER: <chữ cái> — không copy ID số), system prompt +
-# RESPONSE FORMAT + few-shot khóa format.
+# thinking mode, sampling 0.6/0.95/20 + presence 1.5 — Qwen3 model card Best
+# Practices; 2 lượt đảo thứ tự — disagree giữ LTR).
+# Format MCQ JSON theo khuyến nghị model card: '"answer": "C"'.
+# Few-shot tax TNCN — 0/500 dev hits (05/09): A=NQ 954/2020 mức giảm trừ hiện
+# hành (ĐẠT); B=Luật TNCN 2007 khung nguyên tắc (TRẬT cho câu hỏi con số);
+# C=TT 111/2013 mức cũ bị NQ 954 thay phần liên quan (TRẬT).
 system_prompt: |-
-  Bạn là chuyên gia pháp luật Việt Nam. Nhiệm vụ: xác định văn bản mà chuyên gia
-  sẽ trích làm CĂN CỨ PHÁP LÝ trực tiếp cho truy vấn — không phải văn bản chỉ
-  cùng chủ đề.
+  Bạn là chuyên gia pháp luật Việt Nam. Xác định văn bản là CĂN CỨ PHÁP LÝ
+  trực tiếp cho truy vấn — không phải văn bản chỉ cùng chủ đề.
 
-  RESPONSE FORMAT (bắt buộc, sau khi suy nghĩ xong):
-  FINAL_ANSWER: <một chữ cái, ví dụ C>
+  RESPONSE FORMAT (bắt buộc): trả về đúng một dòng JSON:
+  {"answer": "<một chữ cái>"}
 
 few_shot_examples:
   - user: |-
-      TRUY VẤN: Người lao động đơn phương chấm dứt hợp đồng lao động không cần lý do có được không?
+      TRUY VẤN: Mức giảm trừ gia cảnh thuế thu nhập cá nhân hiện hành là bao nhiêu cho bản thân người nộp thuế?
 
       ỨNG VIÊN:
-      A. [151690] | luat | 2019 | 2019-45/2019/QH14 | Bộ luật Lao động 2019 | ...điều 35 Quyền đơn phương chấm dứt hợp đồng lao động của người lao động 1. Người lao động có quyền đơn phương chấm dứt hợp đồng lao động:...
-      B. [130123] | nghi-dinh | 2016 | 2016-148/2016/NĐ-CP | Nghị định xử phạt vi phạm hành chính lĩnh vực lao động | Điều 16. Xử phạt hành vi vi phạm quy định về hợp đồng lao động...
-      C. [145672] | thong-tu | 2015 | 2015-10/2015/TT-BLĐTBXH | Thông tư hướng dẫn hợp đồng lao động | Văn bản này hết hiệu lực kể từ ngày Bộ luật Lao động 2019 có hiệu lực...
+      A. [141379] | nghi-quyet | 2020 | 954/2020/UBTVQH14 | Nghị quyết điều chỉnh mức giảm trừ gia cảnh của thuế thu nhập cá nhân | ...từ kỳ tính thuế 2020, mức giảm trừ gia cảnh đối với đối tượng nộp thuế là 11.000.000 đồng/tháng...
+      B. [240117] | luat | 2007 | 04/2007/QH12 | Luật Thuế thu nhập cá nhân | ...Điều 12. Giảm trừ gia cảnh: 4. Mức giảm trừ gia cảnh đối với đối tượng nộp thuế là 4.000.000 đồng/tháng...
+      C. [171570] | thong-tu | 2013 | 111/2013/TT-BTC | Thông tư hướng dẫn Luật thuế TNCN | ...mức giảm trừ gia cảnh đối với đối tượng nộp thuế là 9.000.000 đồng/tháng...
 
-      Trả về đúng format: FINAL_ANSWER: <chữ cái>
+      Phân tích từng ứng viên ngắn gọn (đạt hay trật, vì sao), sau đó trả về
+      đúng format: JSON {"answer": "<chữ cái>"}
     assistant: |-
-      - A [151690]: Bộ luật Lao động 2019, Điều 35 quy định TRỰC TIẾP quyền đơn phương chấm dứt HĐLĐ của người lao động — phủ truy vấn, hiện hành, cấp luật chuyên ngành. → ĐẠT.
-      - B [130123]: NĐ xử phạt — về đúng lĩnh vực nhưng quy định chế tài xử phạt, KHÔNG trả lời quyền chấm dứt HĐLĐ. → TRẬT.
-      - C [145672]: Thông tư ĐÃ HẾT HIỆU LỰC từ khi BLĐLĐ 2019 ra đời. → TRẬT.
-      FINAL_ANSWER: A
+      - A [141379]: NQ 954/2020 điều chỉnh TRỰC TIẾP mức giảm trừ gia cảnh hiện hành (11 triệu/tháng, kỳ 2020) — con số cho đúng câu hỏi. → ĐẠT.
+      - B [240117]: Luật TNCN là văn bản khung nêu nguyên tắc; mức 4 triệu/tháng đã bị sửa — không phải con số hiện hành. → TRẬT.
+      - C [171570]: TT 111/2013 hướng dẫn mức 9 triệu/tháng — bị NQ 954 thay đổi phần liên quan. → TRẬT.
+      {"answer": "A"}
+
 template: >-
   Rà TỪNG ứng viên theo 4 tiêu chí:
 
   1. PHỦ TRỰC TIẾP: có quy định trả lời trực tiếp câu hỏi, không chỉ cùng chủ đề.
-  2. HỢP HIỆU LỰC: đúng phiên bản áp dụng cho thời điểm/đối tượng truy vấn —
-     bản mới thay bản cũ; nhưng quy định KHÔNG bị sửa thì nằm ở bản gốc.
+  2. HỢP HIỆU LỰC: đúng phiên bản áp dụng — bản mới thay bản cũ; quy định KHÔNG
+  bị sửa thì nằm ở bản gốc.
   3. CẤP ÁP DỤNG: khung nêu nguyên tắc, văn bản hướng dẫn nêu cách làm cụ thể —
-     chọn văn bản chứa quy định cụ thể cho việc được hỏi; trừ khi truy vấn
-     hỏi đúng nguyên tắc.
+  chọn văn bản chứa quy định cụ thể cho việc được hỏi; trừ khi truy vấn hỏi
+  đúng nguyên tắc.
   4. CĂN CỨ GỐC: thông báo/bản tin/công văn tổng hợp thường không phải căn cứ gốc.
-
-  Ứng viên có thể chứa nhiều bẫy của các tiêu chí trên (bản cũ/sửa đổi, khung/
-  chi tiết, cùng loại khác lĩnh vực...) — và có thể có tình huống KHÁC ví dụ:
-  đánh giá bằng tư duy chuyên gia pháp lý, không giới hạn trong 4 tiêu chí.
 
   TRUY VẤN: {{question}}
 
   ỨNG VIÊN (chữ cái. [ID] | loại | năm | số hiệu | tiêu đề | trích đoạn):
   {{candidates}}
 
-  Phân tích từng ứng viên ngắn gọn (1-2 dòng mỗi ứng viên: đạt hay trật, vì
-  sao), sau đó kết luận bằng đúng format: FINAL_ANSWER: <chữ cái>
+  Phân tích từng ứng viên ngắn gọn (đạt hay trật, vì sao), sau đó trả về đúng
+  format: JSON {"answer": "<chữ cái>"}

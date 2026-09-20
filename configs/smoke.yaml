@@ -8,7 +8,7 @@
 # Chỉ 2 nhóm tham số giảm so với production: training.max_steps 20 (thời gian,
 # train batch 4×accum 2 = effective 8 giữ nguyên) và rerank batch 4 ×
 # max_length 512 (VRAM 4GB + tốc độ — recall eyeball chỉ để nhìn, không so số).
-# Hyperparams semantic (candidate_k 40, chunk_k 5, LTR v3, folds 5, top_k 5...)
+# Hyperparams semantic (candidate_k 40, chunk_k 5, top_k 5...)
 # = y nguyên production. Smoke tổng ~5-7' sau khi model/cache sẵn.
 # =====================================================================================
 seed: 2026
@@ -40,18 +40,14 @@ retrieval:
     max_length: 512
     fusion: rrf
 
-indexing:
-  db_path: artifacts/smoke/index/legal.duckdb   # ChunkStore có unlink — tách db tránh đè index thật
-
 reranker:
   type: transformer
   model_path: artifacts/smoke/reranker-lora
   candidate_k: 40
-  batch_size: 4          # VRAM 4GB (production 16 trên T4)
+  batch_size: 4          # VRAM 4GB (production 64 trên T4)
   max_length: 512        # cắt đuôi chunk — smoke bắt plumbing, không đo điểm
   chunk_k: 5
   retrieval_blend: 0.25
-  ltr_model: artifacts/smoke/ltr_rerank.txt
 
 training:
   pairs_path: artifacts/smoke/pairs.jsonl
@@ -62,20 +58,12 @@ training:
   batch_size: 4          # × gradient_accumulation 2 = effective 8 như production
   gradient_accumulation: 2
   max_steps: 20          # chỉ chạy qua plumbing
-  save_steps: 400
+  save_steps: 10         # < max_steps để eval/checkpoint chạy được (400 là dead config ở smoke)
   save_total_limit: 2
   gradient_checkpointing: true
-  group_by_length: true
   pos_per_question: 1
   neg_hard_per_question: 5
   neg_random_per_question: 0
-
-ltr:
-  rankings: artifacts/smoke/rankings_dev_full.json
-  save_model: artifacts/smoke/ltr_rerank.txt
-  oof_out: artifacts/smoke/ltr_oof_orders.json
-  cross_variant: v3
-  folds: 5
 
 output:
   rankings_out: artifacts/smoke/rankings_dev_full.json

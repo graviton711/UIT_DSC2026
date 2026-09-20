@@ -1,4 +1,16 @@
-from legal.training.reranker import _cap_pairs_per_question
+import pytest
+
+from legal.training.reranker import (
+    LISTWISE_LOSSES,
+    TRAIN_DEFAULTS,
+    _assert_no_leak,
+    _cap_pairs_per_question,
+    _split_eval,
+    _to_bce_rows,
+    _to_listwise_rows,
+    cuda_supports_bf16,
+    train_transformer_reranker,
+)
 
 
 def _row(qid: str, label: int, score: float) -> dict:
@@ -58,5 +70,169 @@ def test_cap_hard_sorts_by_retrieval_score_desc():
 
 
 def test_cap_no_limits_returns_all():
-    kept = _cap_pairs_per_question(ROWS, None, None, None)
-    assert kept == ROWS
+    assert _cap_pairs_per_question(ROWS, None, None, None) == ROWS
+
+
+def test_train_rejects_unknown_loss(tmp_path):
+    with pytest.raises(ValueError, match="loss"):
+        train_transformer_reranker(tmp_path / "p.jsonl", tmp_path / "o", seed=1, loss="hinge")
+
+
+def test_train_rejects_max_train_samples_with_listnet(tmp_path):
+    with pytest.raises(ValueError, match="max-train-samples"):
+        train_transformer_reranker(
+            tmp_path / "p.jsonl", tmp_path / "o", seed=1, loss="listnet", max_train_samples=10
+        )
+
+
+def test_train_rejects_max_train_samples_with_lambdaloss(tmp_path):
+    with pytest.raises(ValueError, match="max-train-samples"):
+        train_transformer_reranker(
+            tmp_path / "p.jsonl", tmp_path / "o", seed=1, loss="lambdaloss", max_train_samples=10
+        )
+
+
+def test_listwise_losses_known():
+    assert set(LISTWISE_LOSSES) == {"listnet", "lambdaloss"}
+
+
+def test_assert_no_leak():
+    _assert_no_leak(["q1"], ["q2"], {"q9"})
+    _assert_no_leak(["q1"], ["q2"], None)
+    with pytest.raises(ValueError, match="dev"):
+        _assert_no_leak(["q1", "q9"], ["q2"], {"q9"})
+
+
+def test_cuda_supports_bf16_matches_capability():
+    # Gate sm>=80 (is_bf16_supported() nói dối trên T4) — khớp công thức thủ công.
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        assert cuda_supports_bf16() is False
+    else:
+        cap_major, _ = torch.cuda.get_device_capability()
+        assert cuda_supports_bf16() == bool(cap_major >= 8 and torch.cuda.is_bf16_supported())
+
+
+def test_cap_none_means_keep_all_not_drop():
+    # Regression 19/09: None = KHÔNG cap (giữ hết), không phải "bỏ hết".
+    # Tổ hợp pos=None + neg_hard=5 từng làm rơi toàn bộ positive (train 0 pos).
+    kept = _cap_pairs_per_question(ROWS, pos_per_question=None, neg_hard_per_question=1, neg_random_per_question=0)
+    positives = [row for row in kept if int(row["label"])]
+    assert len(positives) == 3  # q1: 1, q2: 2 — giữ hết
+    assert len(kept) == 5  # 3 pos + 1 hard/câu
+
+
+def test_cap_zero_drops_all_of_that_kind():
+    kept = _cap_pairs_per_question(ROWS, pos_per_question=0, neg_hard_per_question=1, neg_random_per_question=0)
+    assert not [row for row in kept if int(row["label"])]
+    assert len(kept) == 2  # mỗi câu 1 hard negative
+
+
+def test_train_rejects_zero_positive_data(tmp_path):
+    # BCE im lặng học "đoán 0" nếu train set toàn negative — phải fail sớm.
+    pairs = tmp_path / "p.jsonl"
+    rows = [
+        {
+            "question_id": f"q{i}",
+            "label": 0,
+            "retrieval_score": 0.4,
+            "query": f"câu {i}",
+            "passage": "đoạn",
+        }
+        for i in range(4)
+    ]
+    pairs.write_text(
+        "\n".join(__import__("json").dumps(row) for row in rows), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="0 positive"):
+        train_transformer_reranker(pairs, tmp_path / "o", seed=1, loss="bce", eval_fraction=0.0)
+
+
+def test_train_defaults_single_source():
+    # Signature và cli resolve() cùng trỏ TRAIN_DEFAULTS — thêm param mà quên
+    # dict (hoặc ngược lại) là fail ngay, khỏi lệch âm thầm.
+    import inspect
+
+    from legal.training import reranker as module
+
+    params = inspect.signature(module.train_transformer_reranker).parameters
+    defaulted = {
+        name for name, param in params.items()
+        if param.default is not inspect.Parameter.empty
+    }
+    assert defaulted == set(TRAIN_DEFAULTS)
+    for name in defaulted:
+        assert params[name].default == TRAIN_DEFAULTS[name]
+
+
+def test_train_command_resolves_all_defaults(tmp_path):
+    # Config gần rỗng + pairs rỗng: đi qua MỌI resolve() rồi chết ở "file rỗng"
+    # (chứng minh không KeyError/AttributeError đường flag>config>default).
+    import argparse
+
+    from legal.cli import command_ir_train_transformer
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("seed: 2026\n", encoding="utf-8")
+    pairs_path = tmp_path / "pairs.jsonl"
+    pairs_path.write_text("", encoding="utf-8")
+    args = argparse.Namespace(
+        config=str(config_path), override=[], pairs=str(pairs_path),
+        output=str(tmp_path / "out"), seed=None, base_model=None, epochs=None,
+        max_length=None, batch_size=None, gradient_accumulation=None,
+        max_steps=None, max_train_samples=None, resume=None, save_steps=None,
+        save_total_limit=None, gradient_checkpointing=None,
+        pos_per_question=None, neg_hard_per_question=None,
+        neg_random_per_question=None, learning_rate=None, eval_fraction=None,
+        loss=None, warmup_ratio=None, weight_decay=None, lr_scheduler_type=None,
+        logging_steps=None,
+    )
+    with pytest.raises(ValueError, match="rỗng"):
+        command_ir_train_transformer(args)
+
+
+def _pair(qid: str, label: int) -> dict:
+    return {
+        "question_id": qid,
+        "label": label,
+        "retrieval_score": 0.5,
+        "query": f"câu hỏi {qid}",
+        "passage": f"{qid}-{label}",
+    }
+
+
+def test_to_bce_rows_flat_pairs():
+    out = _to_bce_rows([_pair("q1", 1), _pair("q1", 0)])
+    assert out[0] == {"sentence_1": "câu hỏi q1", "sentence_2": "q1-1", "label": 1.0}
+    assert all(set(r) == {"sentence_1", "sentence_2", "label"} for r in out)
+
+
+def test_to_listwise_rows_groups_and_keeps_multi_pos():
+    records = _to_listwise_rows([_pair("q1", 1), _pair("q2", 1), _pair("q2", 1), _pair("q2", 0)])
+    assert len(records) == 2
+    q2 = next(r for r in records if r["query"] == "câu hỏi q2")
+    assert q2["labels"] == [1.0, 1.0, 0.0]  # multi-pos giữ nguyên
+    assert len(q2["docs"]) == 3
+    assert all(r["query"] for r in records)
+
+
+def test_to_listwise_rows_skips_group_without_positive():
+    records = _to_listwise_rows([_pair("q1", 0), _pair("q1", 0), _pair("q2", 1)])
+    assert len(records) == 1
+    assert records[0]["query"] == "câu hỏi q2"
+
+
+def test_split_eval_deterministic_and_disjoint():
+    rows = [_row(f"q{i}", 1, 0.5) for i in range(100)]
+    train_rows, eval_rows = _split_eval(rows, eval_fraction=0.2, seed=2026)
+    train_q = {r["question_id"] for r in train_rows}
+    eval_q = {r["question_id"] for r in eval_rows}
+    assert len(eval_q) == 20  # fraction 0.2 × 100 câu
+    assert not (train_q & eval_q)
+    assert train_q | eval_q == {f"q{i}" for i in range(100)}
+    # Deterministic theo seed
+    _, eval2 = _split_eval(rows, 0.2, 2026)
+    assert {r["question_id"] for r in eval2} == eval_q
+    # Fraction 0 → giữ nguyên
+    all_train, no_eval = _split_eval(rows, 0.0, 2026)
+    assert not no_eval and len(all_train) == 100

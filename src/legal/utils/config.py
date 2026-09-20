@@ -11,14 +11,15 @@ import yaml
 # Top-level keys hợp lệ — typo trong yaml phải lỗi ngay thay vì im lặng rơi vào
 # defaults (config gộp 1-file-per-profile: sai key = sai pipeline).
 KNOWN_TOP_LEVEL_KEYS = frozenset(
-    {"seed", "logging", "data", "retrieval", "indexing", "reranker", "training",
+    {"seed", "logging", "data", "retrieval", "reranker", "training",
      "ltr", "generation", "memory", "output"}
 )
 
 DEFAULT_CONFIG: dict[str, Any] = {
-    "seed": 2026,
+    # KHÔNG có "seed" ở đây (fix 14/09): seed là load-bearing, default câm
+    # gây lệch reproduce khó truy — thiếu là lỗi ngay qua require_seed().
+    # Mọi file configs/ đều đã khai seed.
     "logging": {"level": "INFO", "file": "artifacts/logs/runtime.log"},
-    "indexing": {"db_path": "artifacts/index/legal.duckdb"},
     "retrieval": {
         "word_weight": 0.55,
         "char_weight": 0.35,
@@ -99,6 +100,23 @@ def load_config(path: str | Path, overrides: Iterable[str] = ()) -> dict[str, An
     config["_config_path"] = str(config_path)
     config["_project_root"] = str(config_path.parent.parent)
     return config
+
+
+def require_seed(config: dict[str, Any]) -> int:
+    """Seed BẮT BUỘC — fail-loud thay vì default câm.
+
+    `config.get("seed", 2026)` từng che mất config thiếu seed, gây lệch
+    reproduce không truy được nguồn. Thiếu/sai type là lỗi ngay tại load.
+    """
+    seed = config.get("seed")
+    if seed is None:
+        raise ValueError(
+            f"config thiếu 'seed' integer — mọi file configs/ phải khai "
+            f"(nhận được: {seed!r})"
+        )
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise TypeError(f"config 'seed' phải là integer — nhận được {seed!r}")
+    return seed
 
 
 def project_path(config: dict[str, Any], value: str | Path) -> Path:

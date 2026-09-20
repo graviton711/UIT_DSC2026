@@ -1,22 +1,66 @@
+"""Train reranker LoRA trên sentence-transformers CrossEncoderTrainer.
+
+Migrate 17/09 từ custom Trainer (LambdaNDCG tay + whole-group sampler +
+collator + DDP-shard) sang ST: xóa 3 failure class PEFT+GC+DDP gây
+"element 0 of tensors does not require grad" trên kernel. Loss: bce (champion)
+/ lambdaloss / listnet — ST tự xử lý group (listwise dataset 1 row/câu),
+mini_batch_size thay group sampler, DDP/fp16/GC native.
+"""
+
 from __future__ import annotations
 
 import json
 import logging
 import os
+import random
 import time
 from pathlib import Path
 from typing import Any
 
-import joblib
-import numpy as np
-from sklearn.linear_model import LogisticRegression
-
-from legal.retrieval.rerank import FEATURE_NAMES, pair_features
-from legal.utils.models import Document, Question
-
-from .pairs import mine_training_pairs
+# Tắt tqdm progress bar khi load model weights (spam log kernel 100+ dòng).
+os.environ.setdefault("TRANSFORMERS_TQDM_DISABLE", "1")
 
 logger = logging.getLogger("legal.training.reranker")
+
+#: Loss listwise theo group câu — dataset 1 row/câu `(query, docs[], labels[])`.
+LISTWISE_LOSSES = ("listnet", "lambdaloss")
+
+#: Default duy nhất cho mọi knob train (cli resolve() và signature đều trỏ vào
+#: đây; production.yaml override khi cần). Debug flags (max-steps/max-train-
+#: samples/resume) mặc định TẮT — không nhét vào yaml.
+TRAIN_DEFAULTS: dict[str, Any] = {
+    "base_model": "BAAI/bge-reranker-v2-m3",
+    "epochs": 2.0,
+    "max_length": 768,
+    "batch_size": 1,
+    "gradient_accumulation_steps": 16,
+    "max_steps": -1,
+    "max_train_samples": None,
+    "resume": False,
+    "save_steps": None,
+    "save_total_limit": 2,
+    "gradient_checkpointing": False,
+    "pos_per_question": None,
+    "neg_hard_per_question": None,
+    "neg_random_per_question": None,
+    "learning_rate": 2e-4,
+    "eval_fraction": 0.05,
+    "loss": "bce",
+    "forbidden_question_ids": None,
+    "warmup_ratio": 0.1,
+    "weight_decay": 0.01,
+    "lr_scheduler_type": "cosine",
+    "logging_steps": 10,
+    # Compatibility knobs used by the frozen D1 local runner. They remain
+    # disabled unless that runner opts in explicitly.
+    "group_by_length": False,
+    "reset_seed_before_model_init": False,
+}
+
+LORA_R = 16
+LORA_ALPHA = 32
+LORA_DROPOUT = 0.05
+LORA_TARGET_MODULES = ["query", "key", "value"]
 
 
 def _cap_pairs_per_question(
@@ -28,12 +72,18 @@ def _cap_pairs_per_question(
     """Giữ tối đa P positive + H hard negative + R random negative mỗi câu.
 
     Duy trì 100% coverage câu thay vì cắt ngang file (`--max-train-samples`).
-    Positives giữ theo thứ tự sparse rank (file đã sort desc). Hard negatives
-    mỗi câu được sort theo `retrieval_score` DESC rồi giữ H đầu — lấy 5 hard
-    cạnh tranh nhất (thứ tự gốc trong file là random sample từ window, KHÔNG
-    phản ánh độ khó). Hard/random phân nhóm theo `retrieval_score`: score > 0
-    = hard (liên quan vừa phải), score == 0 = random (không liên quan hoàn
-    toàn). Thứ tự rows xuất ra không quan trọng (Trainer shuffle).
+    Hard negatives sort theo `retrieval_score` DESC rồi giữ H đầu.
+
+    Ngữ nghĩa cap (khớp phía mine: `cap_pos=None` = giữ TẤT CẢ gold):
+    - ``None``  = KHÔNG cap (giữ hết nhóm đó)
+    - ``0``     = bỏ hết nhóm đó
+    - ``N > 0`` = giữ N đầu
+
+    BUG 19/09: bản cũ hiểu ``None`` = "bỏ hết" → tổ hợp `pos_per_question=None`
+    + `neg_hard_per_question=5` (step lambda/BCE-v4) làm **rơi toàn bộ
+    positive**: train set 0 pos/30.359 neg → pos_weight 30359 → BCE học đoán 0
+    (loss 0.0002) / LambdaNDCG tay trả hằng số 0 → backward "does not require
+    grad" trên kernel (crash tốn 2 ngày, không phải lỗi custom Trainer).
     """
     d1_rows = [row for row in rows if row.get("pair_contract")]
     if d1_rows:
@@ -42,13 +92,16 @@ def _cap_pairs_per_question(
         from legal.training.d1_self_mining import validate_d1_pair_rows
 
         validate_d1_pair_rows(rows)
-        requested = (pos_per_question, neg_hard_per_question, neg_random_per_question)
+        requested = (
+            pos_per_question,
+            neg_hard_per_question,
+            neg_random_per_question,
+        )
         if requested not in ((None, None, None), (1, 5, 0)):
             raise ValueError(
                 "D1 pair contract khóa exact 1:5; trainer cap không được reselect "
                 f"(nhận {requested})"
             )
-        # Preserve exact document, passage, and selection order byte-for-byte.
         return rows
     if pos_per_question is None and neg_hard_per_question is None and neg_random_per_question is None:
         return rows
@@ -60,229 +113,312 @@ def _cap_pairs_per_question(
         positives = [row for row in group if int(row["label"])]
         hard = [row for row in group if not int(row["label"]) and row.get("retrieval_score", 0.0) > 0]
         random_neg = [row for row in group if not int(row["label"]) and row.get("retrieval_score", 0.0) == 0]
-        if pos_per_question is not None:
-            kept.extend(positives[:pos_per_question])
-        if neg_hard_per_question is not None:
+        kept.extend(positives if pos_per_question is None else positives[:pos_per_question])
+        if neg_hard_per_question is None:
+            kept.extend(hard)
+        else:
             hard.sort(key=lambda row: row.get("retrieval_score", 0.0), reverse=True)
             kept.extend(hard[:neg_hard_per_question])
-        if neg_random_per_question is not None:
-            kept.extend(random_neg[:neg_random_per_question])
+        kept.extend(random_neg if neg_random_per_question is None else random_neg[:neg_random_per_question])
     return kept
 
 
-def train_feature_reranker(
-    config: dict[str, Any],
-    documents: list[Document],
-    questions: list[Question],
-    output_path: str | Path,
-    negatives_per_query: int = 12,
-) -> dict[str, Any]:
-    records = mine_training_pairs(
-        config,
-        documents,
-        questions,
-        negatives_per_query=negatives_per_query,
-        random_negatives=2,
-    )
-    by_id = {document.document_id: document for document in documents}
-    features = np.vstack(
-        [
-            pair_features(row["query"], by_id[row["document_id"]], row["retrieval_score"])
-            for row in records
-        ]
-    )
-    labels = np.asarray([row["label"] for row in records], dtype=np.int64)
-    model = LogisticRegression(
-        C=1.0,
-        class_weight="balanced",
-        max_iter=2000,
-        random_state=int(config.get("seed", 2026)),
-    )
-    model.fit(features, labels)
-    destination = Path(output_path)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "model": model,
-        "feature_names": FEATURE_NAMES,
-        "training_questions": len(questions),
-        "training_pairs": len(records),
-    }
-    joblib.dump(payload, destination, compress=3)
-    return {"questions": len(questions), "pairs": len(records), "features": features.shape[1]}
+def _assert_no_leak(train_qids, eval_qids, forbidden: set[str] | None) -> None:
+    if not forbidden:
+        return
+    banned = {str(qid) for qid in forbidden}
+    leaked = ({str(qid) for qid in train_qids} | {str(qid) for qid in eval_qids}) & banned
+    if leaked:
+        sample = sorted(leaked)[:5]
+        raise ValueError(f"{len(leaked)} câu dev lọt train/eval (vd {sample})")
 
 
-def train_transformer_reranker(
-    pairs_path: str | Path,
-    output_dir: str | Path,
-    base_model: str = "BAAI/bge-reranker-v2-m3",
-    epochs: float = 2.0,
-    max_length: int = 768,
-    batch_size: int = 1,
-    gradient_accumulation_steps: int = 16,
-    max_steps: int = -1,
-    max_train_samples: int | None = None,
-    resume: bool = False,
-    save_steps: int | None = None,
-    save_total_limit: int = 2,
-    gradient_checkpointing: bool = False,
-    pos_per_question: int | None = None,
-    neg_hard_per_question: int | None = None,
-    neg_random_per_question: int | None = None,
-    group_by_length: bool = False,
-    reset_seed_before_model_init: bool = False,
-) -> dict[str, float]:
+def cuda_supports_bf16() -> bool:
+    """True khi GPU có tensor-cores bf16 (Ampere+, sm>=80).
+
+    `torch.cuda.is_bf16_supported()` trả True cả trên T4 (chỉ check
+    driver/CUDA) — bật bf16-autocast ở đó làm mọi fused SDPA backend từ chối
+    Q/K/V bf16 → rớt MATH chậm ~3× (log kernel 18/09). Gate theo compute
+    capability mới đúng; fallback an toàn = fp16/fp32.
+    """
     try:
         import torch
-        from datasets import Dataset
-        from peft import LoraConfig, TaskType, get_peft_model
-        from transformers import (
-            AutoModelForSequenceClassification,
-            AutoTokenizer,
-            DataCollatorWithPadding,
-            Trainer,
-            TrainingArguments,
-            set_seed,
-        )
-    except ImportError as exc:
-        raise RuntimeError("Cài extra ML bằng: uv sync --extra ml") from exc
 
-    rows = []
+        if not torch.cuda.is_available():
+            return False
+        major, _ = torch.cuda.get_device_capability()
+        return bool(major >= 8 and torch.cuda.is_bf16_supported())
+    except Exception:  # noqa: BLE001 — driver lạ: về fp16/fp32 an toàn
+        return False
+
+
+def _load_pairs(pairs_path: str | Path) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
     with Path(pairs_path).open("r", encoding="utf-8-sig") as handle:
         for line in handle:
             if line.strip():
                 rows.append(json.loads(line))
     if not rows:
         raise ValueError("File pair rỗng")
-    rows = _cap_pairs_per_question(
-        rows, pos_per_question, neg_hard_per_question, neg_random_per_question
-    )
+    return rows
+
+
+def _split_eval(
+    rows: list[dict[str, Any]], eval_fraction: float, seed: int
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Tách eval held-out theo question_id (mặc định 5%), deterministic."""
+    if not eval_fraction or eval_fraction <= 0 or len(rows) < 2:
+        return rows, []
+    unique_qids = sorted({str(row["question_id"]) for row in rows})
+    rng = random.Random(seed)
+    rng.shuffle(unique_qids)
+    n_eval = max(1, int(len(unique_qids) * eval_fraction))
+    eval_qids = set(unique_qids[:n_eval])
+    eval_rows = [row for row in rows if str(row["question_id"]) in eval_qids]
+    train_rows = [row for row in rows if str(row["question_id"]) not in eval_qids]
+    if not train_rows or not eval_rows:
+        return rows, []
+    return train_rows, eval_rows
+
+
+def _to_bce_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Flat pairs — BinaryCrossEntropyLoss: 2 cột text + label."""
+    return [
+        {"sentence_1": row["query"], "sentence_2": row["passage"], "label": float(row["label"])}
+        for row in rows
+    ]
+
+
+def _to_listwise_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Gom pairs theo question_id → (query, docs[], labels[]) — 1 row/câu.
+
+    ST loss (Lambda/ListNet) nhận ragged docs tự nhiên; multi-pos giữ nguyên.
+    Bỏ group không có positive (loss listwise không định nghĩa).
+    """
+    groups: dict[str, list[dict[str, Any]]] = {}
+    order: list[str] = []
+    for row in rows:
+        qid = str(row["question_id"])
+        if qid not in groups:
+            groups[qid] = []
+            order.append(qid)
+        groups[qid].append(row)
+    records: list[dict[str, Any]] = []
+    for qid in order:
+        members = groups[qid]
+        if not any(int(member["label"]) for member in members):
+            continue
+        records.append(
+            {
+                "query": members[0]["query"],
+                "docs": [member["passage"] for member in members],
+                "labels": [float(member["label"]) for member in members],
+            }
+        )
+    return records
+
+
+
+def train_transformer_reranker(
+    pairs_path: str | Path,
+    output_dir: str | Path,
+    seed: int,
+    base_model: str = TRAIN_DEFAULTS["base_model"],
+    epochs: float = TRAIN_DEFAULTS["epochs"],
+    max_length: int = TRAIN_DEFAULTS["max_length"],
+    batch_size: int = TRAIN_DEFAULTS["batch_size"],
+    gradient_accumulation_steps: int = TRAIN_DEFAULTS["gradient_accumulation_steps"],
+    max_steps: int = TRAIN_DEFAULTS["max_steps"],
+    max_train_samples: int | None = TRAIN_DEFAULTS["max_train_samples"],
+    resume: bool = TRAIN_DEFAULTS["resume"],
+    save_steps: int | None = TRAIN_DEFAULTS["save_steps"],
+    save_total_limit: int = TRAIN_DEFAULTS["save_total_limit"],
+    gradient_checkpointing: bool = TRAIN_DEFAULTS["gradient_checkpointing"],
+    pos_per_question: int | None = TRAIN_DEFAULTS["pos_per_question"],
+    neg_hard_per_question: int | None = TRAIN_DEFAULTS["neg_hard_per_question"],
+    neg_random_per_question: int | None = TRAIN_DEFAULTS["neg_random_per_question"],
+    learning_rate: float = TRAIN_DEFAULTS["learning_rate"],
+    eval_fraction: float = TRAIN_DEFAULTS["eval_fraction"],
+    loss: str = TRAIN_DEFAULTS["loss"],
+    forbidden_question_ids: set[str] | None = TRAIN_DEFAULTS["forbidden_question_ids"],
+    warmup_ratio: float = TRAIN_DEFAULTS["warmup_ratio"],
+    weight_decay: float = TRAIN_DEFAULTS["weight_decay"],
+    lr_scheduler_type: str = TRAIN_DEFAULTS["lr_scheduler_type"],
+    logging_steps: int = TRAIN_DEFAULTS["logging_steps"],
+    group_by_length: bool = TRAIN_DEFAULTS["group_by_length"],
+    reset_seed_before_model_init: bool = TRAIN_DEFAULTS["reset_seed_before_model_init"],
+) -> dict[str, float]:
+    """Fine-tune LoRA reranker trên sentence-transformers CrossEncoderTrainer."""
+    if loss not in ("bce", *LISTWISE_LOSSES):
+        raise ValueError(f"loss phải là 'bce', 'listnet' hoặc 'lambdaloss', nhận {loss!r}")
+    use_listwise = loss in LISTWISE_LOSSES
+    if use_listwise and max_train_samples is not None:
+        raise ValueError("listwise cấm --max-train-samples (xé group) — smoke bằng --max-steps")
+    logger.info("Objective=%s (bce champion | listwise theo group câu)", loss)
+    try:
+        import torch
+        from peft import LoraConfig, TaskType
+        from sentence_transformers.cross_encoder import (
+            CrossEncoder,
+            CrossEncoderTrainer,
+            CrossEncoderTrainingArguments,
+        )
+        from sentence_transformers.cross_encoder.losses import (
+            BinaryCrossEntropyLoss,
+            LambdaLoss,
+            ListNetLoss,
+        )
+        from transformers import set_seed
+    except ImportError as exc:
+        raise RuntimeError("Cài extra ML bằng: uv sync --extra ml") from exc
+
+    rows = _load_pairs(pairs_path)
+    rows = _cap_pairs_per_question(rows, pos_per_question, neg_hard_per_question, neg_random_per_question)
     if max_train_samples is not None and any(row.get("pair_contract") for row in rows):
         raise ValueError(
-            "max_train_samples có thể cắt giữa D1 group; hãy materialize population nhỏ "
-            "trước khi train"
+            "max_train_samples có thể cắt giữa D1 group; hãy materialize population "
+            "nhỏ trước khi train"
         )
-    if max_train_samples is not None:
+    if max_train_samples is not None and not use_listwise:
         rows = rows[:max_train_samples]
         if not rows:
             raise ValueError("max_train_samples phải lớn hơn 0")
-    logger.info("Nạp %d reranker training pairs", len(rows))
+    train_rows, eval_rows = _split_eval(rows, eval_fraction, seed)
+    _assert_no_leak(
+        [row["question_id"] for row in train_rows],
+        [row["question_id"] for row in eval_rows],
+        forbidden_question_ids,
+    )
+    n_pos = sum(int(row["label"]) for row in train_rows)
+    if n_pos == 0:
+        raise ValueError(
+            "Train set 0 positive — cap sai? (None = giữ hết, 0 = bỏ hết; "
+            "kiểm tra training.pos_per_question trong config/--override)"
+        )
+    logger.info(
+        "Nạp %d reranker training pairs (%d positive / %d negative, %d câu eval held-out)",
+        len(train_rows),
+        n_pos,
+        len(train_rows) - n_pos,
+        len({row["question_id"] for row in eval_rows}),
+    )
+
+    from datasets import Dataset
+
+    if use_listwise:
+        train_ds = Dataset.from_list(_to_listwise_rows(train_rows))
+        eval_dataset = Dataset.from_list(_to_listwise_rows(eval_rows)) if eval_rows else None
+    else:
+        train_ds = Dataset.from_list(_to_bce_rows(train_rows))
+        eval_dataset = Dataset.from_list(_to_bce_rows(eval_rows)) if eval_rows else None
+    logger.info(
+        "Dataset: %d train rows / %d eval — loss %s",
+        len(train_ds),
+        len(eval_dataset) if eval_dataset is not None else 0,
+        loss,
+    )
+
+    # ---- Model + LoRA: path chính thức ST add_adapter (KHÔNG get_peft_model tay —
+    # BaseModel.forward truyền BatchEncoding positional, PEFT reject, ST #3916).
     if reset_seed_before_model_init:
-        # D1 paired pilots must start both arms from the same base/LoRA RNG
-        # state. Keep this opt-in so the established production path does not
-        # silently change initialization semantics.
         set_seed(seed)
-    tokenizer = AutoTokenizer.from_pretrained(base_model, trust_remote_code=True)
-    model = AutoModelForSequenceClassification.from_pretrained(
-        base_model, num_labels=1, trust_remote_code=True
+    model = CrossEncoder(
+        base_model,
+        num_labels=1,
+        activation_fn=torch.nn.Identity(),  # logits thô — Sigmoid làm ranking collapse
+        model_kwargs={"torch_dtype": torch.float32},
     )
-    lora_config = LoraConfig(
-        task_type=TaskType.SEQ_CLS,
-        r=16,
-        lora_alpha=32,
-        lora_dropout=0.05,
-        target_modules=["query", "key", "value"],
-        modules_to_save=["classifier"],
+    model.max_length = max_length
+    model.add_adapter(
+        LoraConfig(
+            task_type=TaskType.SEQ_CLS,
+            r=LORA_R,
+            lora_alpha=LORA_ALPHA,
+            lora_dropout=LORA_DROPOUT,
+            target_modules=LORA_TARGET_MODULES,
+            modules_to_save=["classifier"],
+        )
     )
-    model = get_peft_model(model, lora_config)
-    if gradient_checkpointing and hasattr(model, "gradient_checkpointing_enable"):
-        model.gradient_checkpointing_enable()
-
-    dataset = Dataset.from_list(rows)
-
-    def tokenize_batch(batch):
-        encoded = tokenizer(
-            batch["query"],
-            batch["passage"],
-            truncation=True,
-            max_length=max_length,
+    if gradient_checkpointing:
+        # enable_input_require_grads + GC SAU adapter; non-reentrant tránh
+        # DDP "marked ready twice" (TRL #835).
+        model.model.enable_input_require_grads()
+        model.model.gradient_checkpointing_enable(
+            gradient_checkpointing_kwargs={"use_reentrant": False}
         )
-        encoded["labels"] = [float(value) for value in batch["label"]]
-        return encoded
+    trainable = sum(p.numel() for p in model.model.parameters() if p.requires_grad)
+    total = sum(p.numel() for p in model.model.parameters())
+    logger.info("Params trainable %d/%d (%.2f%%)", trainable, total, 100.0 * trainable / max(1, total))
 
-    tokenization_started = time.perf_counter()
-    tokenized = dataset.map(tokenize_batch, batched=True, remove_columns=dataset.column_names)
-    logger.info("Tokenize %d pairs sau %.1fs", len(tokenized), time.perf_counter() - tokenization_started)
 
-    # group_by_length: ghép batch theo độ dài token hóa (LengthGroupedSampler) —
-    # dynamic padding chỉ pad tới passage dài nhất TRONG batch thay vì batch random
-    # (chunks 200-1,800 tokens, mean ~500-900 → bỏ 30-50% compute pad). Giữ shuffle
-    # qua megabatches 50×batch; samples/epoch không đổi, chỉ thứ tự ghép batch.
-    length_column = None
-    if group_by_length:
-        length_column = "pair_length"
-        tokenized = tokenized.map(
-            lambda batch: {
-                length_column: [
-                    len(ids) for ids in batch["input_ids"]
-                ]
-            },
-            batched=True,
-        )
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    bf16 = bool(torch.cuda.is_available() and torch.cuda.is_bf16_supported())
+    # ---- Loss ----
+    positives = sum(int(row["label"]) for row in train_rows)
+    negatives = len(train_rows) - positives
+    positive_weight = max(1.0, negatives / max(1, positives))
+    if loss == "bce":
+        loss_fn = BinaryCrossEntropyLoss(model, pos_weight=torch.tensor(positive_weight))
+    elif loss == "lambdaloss":
+        loss_fn = LambdaLoss(model)  # NDCGLoss2PPScheme mặc định — mạnh nhất trong paper gốc
+    else:
+        loss_fn = ListNetLoss(model)
+    logger.info("Loss=%s (pos_weight=%.2f nếu BCE)", loss, positive_weight)
+
+    # ---- Trainer: DDP/fp16/GC handled native ----
+    bf16 = cuda_supports_bf16()
     if save_steps:
-        save_args = {"save_strategy": "steps", "save_steps": int(save_steps)}
+        save_args: dict[str, Any] = {"save_strategy": "steps", "save_steps": int(save_steps)}
     else:
         save_args = {"save_strategy": "epoch"}
-    arguments = TrainingArguments(
+    eval_args: dict[str, Any] = {}
+    if eval_dataset is not None:
+        eval_args = {"eval_strategy": save_args["save_strategy"]}
+        if "save_steps" in save_args:
+            eval_args["eval_steps"] = save_args["save_steps"]
+    arguments = CrossEncoderTrainingArguments(
         output_dir=str(output_dir),
         num_train_epochs=epochs,
         per_device_train_batch_size=batch_size,
         gradient_accumulation_steps=gradient_accumulation_steps,
         max_steps=max_steps,
-        learning_rate=2e-4,
-        warmup_ratio=0.1,
-        weight_decay=0.01,
-        lr_scheduler_type="cosine",
+        learning_rate=learning_rate,
+        warmup_ratio=warmup_ratio,
+        weight_decay=weight_decay,
+        lr_scheduler_type=lr_scheduler_type,
         fp16=bool(torch.cuda.is_available() and not bf16),
         bf16=bf16,
-        logging_steps=10,
+        logging_steps=logging_steps,
+        ddp_find_unused_parameters=False,
         save_total_limit=save_total_limit,
         report_to="none",
-        remove_unused_columns=True,
-        seed=2026,
+        seed=seed,
+        remove_unused_columns=False,
         group_by_length=group_by_length,
-        length_column_name=length_column or "length",
         **save_args,
+        **eval_args,
     )
-    positives = sum(int(row["label"]) for row in rows)
-    negatives = len(rows) - positives
-    positive_weight = max(1.0, negatives / max(1, positives))
-
-    class BinaryRerankerTrainer(Trainer):
-        def compute_loss(
-            self, model, inputs, return_outputs=False, num_items_in_batch=None
-        ):
-            del num_items_in_batch
-            labels = inputs.pop("labels").float().reshape(-1)
-            outputs = model(**inputs)
-            logits = outputs.logits.float().reshape(-1)
-            loss = torch.nn.functional.binary_cross_entropy_with_logits(
-                logits,
-                labels,
-                pos_weight=torch.tensor(positive_weight, device=logits.device),
-            )
-            return (loss, outputs) if return_outputs else loss
-
-    trainer = BinaryRerankerTrainer(
+    trainer = CrossEncoderTrainer(
         model=model,
         args=arguments,
-        train_dataset=tokenized,
-        data_collator=DataCollatorWithPadding(tokenizer, pad_to_multiple_of=8),
-        # processing_class để LengthGroupedSampler biết model_input_name khi cột
-        # length đã bị remove_unused_columns strip trước khi tạo sampler.
-        processing_class=tokenizer,
+        train_dataset=train_ds,
+        eval_dataset=eval_dataset,
+        loss=loss_fn,
     )
+    started = time.perf_counter()
     train_result = trainer.train(resume_from_checkpoint=True if resume else None)
     logger.info(
-        "Transformer train runtime %.1fs (%s steps/s)",
-        train_result.metrics.get("train_runtime", 0.0),
-        train_result.metrics.get("train_steps_per_second", 0.0),
+        "Transformer train runtime %.1fs (%d optimizer steps)",
+        time.perf_counter() - started,
+        trainer.state.global_step,
     )
+
+    # ---- Save: ST/transformers tự ghi PEFT adapter (adapter_config.json +
+    # adapter_model.safetensors) — đúng layout mà TransformerReranker đọc ----
     if os.environ.get("LOCAL_RANK", "0") == "0":
-        trainer.save_model(str(output_dir))
-        tokenizer.save_pretrained(str(output_dir))
+        output_path = Path(output_dir)
+        output_path.mkdir(parents=True, exist_ok=True)
+        model.save_pretrained(str(output_path))
+        model.tokenizer.save_pretrained(str(output_path))
+        logger.info("Đã save adapter vào %s", output_path)
     else:
         logger.info("Rank phụ — bỏ qua save adapter (rank 0 đã ghi)")
     return {

@@ -24,8 +24,7 @@ retrieval:
     enabled: false
     weight: 0.0
 reranker:
-  type: feature
-  model_path: artifacts/feature_reranker.joblib
+  type: none
   candidate_k: 100
   chunk_k: 1
   chunk_n: 100

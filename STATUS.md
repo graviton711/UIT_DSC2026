@@ -4,10 +4,13 @@ Cập nhật: 2026-09-19 (Asia/Saigon).
 
 ## Git và phạm vi thay đổi
 
-- Working branch: `main` tại `aaf5834ee8572b4c9ab641a8115d2421ec6ad842`.
-- `minhphu` tại `cbf2fe5b82b429008f83a3b03944952892296e5e`.
+- Working branch/merge target: `minhphu` tại
+  `1c924b23d6eeaaaa59bef2ffda510ed191195d7f`.
+- Merge source `main` (`MERGE_HEAD`):
+  `c913fd26f57ca76ca573c403b893a9945d255ee8`.
 - Merge-base: `e05de644a343fa1c19c5ce2d2cd1f35d75b43932`.
-- Hai nhánh đã phân kỳ mạnh. Không cherry-pick/merge và không dịch chuyển HEAD.
+- Merge đang được giải quyết trong working tree; không tự tạo merge
+  commit, không push và không dịch chuyển nhánh `main`.
 - Thư mục `kaggle/` có dữ liệu untracked từ trước; phải giữ nguyên.
 - Mọi thay đổi của phiên này chỉ nằm ở working tree local, chưa commit.
 
@@ -25,14 +28,21 @@ push kernel đầu tiên. Kernel thành công sẽ collect output, push dataset 
 gian, chờ version mới `ready`, rồi tự gọi kernel kế tiếp. Không cần người dùng
 đợi và kích hoạt từng step.
 
-Chain hiện tại:
+Production chain sau merge giữ nguyên theo `main`:
 
-`index-lexical -> index-dense -> retrieve-candidates -> mine-pairs-v3 -> train-reranker -> eval-full -> train-ltr -> predict`
+`index-lexical -> index-dense -> retrieve-candidates -> mine-pairs-v5 -> train-reranker-v5 -> eval-v5 -> predict-private`
 
-Có thể thử một đoạn bằng:
+Chain challenger mới giữ index/retrieval/multi-positive mining của `main`,
+rồi chỉ thay phần reranker training:
+
+`mine-pairs-v6 -> train-lce-base -> mine-d1c -> train-lce-d1c -> eval-lce-d1c -> predict-lce-d1c`
+
+Checkpoint `out-reranker-lce-d1c` cho phép predict thẳng; LTR cũ của
+`minhphu` được giữ dưới dạng nhánh tùy chọn:
 
 ```powershell
-python scripts/kaggle_cli.py run-chain --from retrieve-candidates --to train-ltr
+python scripts/kaggle_cli.py run-chain --chain chain-lce-d1c
+python scripts/kaggle_cli.py run-chain --chain chain-lce-d1c-ltr
 ```
 
 Lưu ý: `run-chain` không tự upload input organizer. Bước chuẩn bị một lần vẫn là:
@@ -106,7 +116,8 @@ dataset cũ còn tồn tại, step sau có nguy cơ dùng artifact stale.
   Python đã không còn ở
   `C:\\Users\\USER\\AppData\\Local\\Programs\\Python\\Python312`.
 - Đã dùng Python bundled với `.venv/Lib/site-packages` qua `PYTHONPATH`.
-  Kiểm tra mới nhất sau hardening progress log: **160 passed, 10 skipped**.
+  Kiểm tra sau khi giải quyết merge và thêm chain LCE–D1-C:
+  **234 passed, 16 skipped**.
 - `ruff check src tests scripts`: pass.
 - `compileall -q src scripts tests`: pass.
 - `quick_validate.py` cho cả hai skill project-local: pass.
