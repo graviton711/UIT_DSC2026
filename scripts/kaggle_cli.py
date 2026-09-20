@@ -404,6 +404,58 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-index", "out-lexical", "out-reranker-v8"],
         None,
     ),
+    "train-reranker-v9": (
+        # v9 listwise LambdaNDCG: 1 biến duy nhất so với v7 là LOSS (BCE →
+        # lambda, pairs v6 + pos_per_doc=1 + pos/neg_hard null giữ nguyên,
+        # KHÔNG upsample — v8-B trượt gate nên tần suất không phải đáp án).
+        # Trả món nợ 19/09: LambdaNDCG xây xong nhưng chết vì bug data 0-pos,
+        # chưa bao giờ có số gate. Chọn lambda trước ListNet (quyết định 17/09).
+        # Memory: group ~17 docs × batch 1/GPU + accum 2 + GC bật lại (GC đang
+        # tắt toàn cục từ phase-1; listwise không có GC là OOM chắc chắn) +
+        # save/eval 400 (1525 steps/epoch → đủ mịn cho best-checkpoint).
+        # Gate: paired fix ≥10 & regress ≤3 + dev ≥ 0.9457 + multi ròng > 0.
+        "ir",
+        (
+            "train-transformer --config configs/production.yaml --loss lambdaloss "
+            "--epochs 1.0 --max-steps=-1 "
+            "--pairs artifacts/training_pairs_v6.jsonl "
+            "--output artifacts/models/reranker-v9 "
+            "--pos-per-doc 1 --batch-size 1 --gradient-accumulation 2 "
+            "--gradient-checkpointing --save-steps 400 "
+            "--override training.pos_per_question=null "
+            "--override training.neg_hard_per_question=null"
+        ),
+        10,
+        True,
+        ["data", "out-pairs-v6"],
+        "out-reranker-v9",
+    ),
+    "eval-v9": (
+        # Gate v9: chấm adapter v9 trên candidate window — như eval-v8.
+        "ir",
+        (
+            "eval-rerank --config configs/production.yaml --sweep-blend --parallel 2 "
+            "--out artifacts/eval_report_v9.json "
+            "--override reranker.model_path=artifacts/models/reranker-v9"
+        ),
+        4,
+        True,
+        ["data", "out-candidates", "out-reranker-v9"],
+        None,
+    ),
+    "predict-v9": (
+        # Submission v9 (chỉ submit khi eval-v9 pass gate).
+        "ir",
+        (
+            "predict --config configs/production.yaml --parallel 2 "
+            "--override reranker.model_path=artifacts/models/reranker-v9 "
+            "--zip-output submissions/ir/submission_v9.zip"
+        ),
+        8,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-v9"],
+        None,
+    ),
     "score-zeroshot": (
         # Zero-shot bge-reranker-v2-m3 score on candidates — GPU T4.
         # Dùng DataParallel khi 2×T4 (tăng ~1.7× throughput với 200/câu).
@@ -498,8 +550,9 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
 
 # Vong doi tung step: chain = run-chain chay (best end-to-end hien tai);
 # chain-v6 = track full-neg (KILL 19/09: pos-noise); chain-v7 = pos sach
-# (HOA 20/09: = v5 — multi qua pointwise khong du); chain-v8 = track hien tai
-# (upsample multi-gold RFS-style); qa = Task 2; diagnostic = chay tay.
+# (HOA 20/09 = v5); chain-v8 = upsample multi-gold (FAIL gate 20/09);
+# chain-v9 = track hien tai (listwise LambdaNDCG);
+# qa = Task 2; diagnostic = chay tay.
 # Track chet (lambda/st/vn/no-rerank) da xoa 19/09 — muon chay lai moi tu history.
 STEP_GROUPS: dict[str, str] = {
     "index-lexical": "chain",
@@ -523,6 +576,10 @@ STEP_GROUPS: dict[str, str] = {
     "train-reranker-v8": "chain-v8",
     "eval-v8": "chain-v8",
     "predict-v8": "chain-v8",
+    # v9: listwise LambdaNDCG — 1 biến loss so với v7 (trả nợ 19/09).
+    "train-reranker-v9": "chain-v9",
+    "eval-v9": "chain-v9",
+    "predict-v9": "chain-v9",
     "prepare-sft": "qa",
     "train-generator": "qa",
     "predict-qa": "qa",
@@ -602,6 +659,10 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
         "legalir-out-reranker-v8",
         [ROOT / "artifacts" / "models" / "reranker-v8"],
     ),
+    "out-reranker-v9": (
+        "legalir-out-reranker-v9",
+        [ROOT / "artifacts" / "models" / "reranker-v9"],
+    ),
     "out-qa-generator": ("legalir-out-qa-generator", [ROOT / "artifacts" / "models"]),
     "out-lexical": ("legalir-out-lexical", _lexical_caches()),
     "out-candidates": (
@@ -637,6 +698,7 @@ DATASET_TITLES: dict[str, str] = {
     "out-reranker-v6": "LegalIR reranker v6 (LoRA)",
     "out-reranker-v7": "LegalIR reranker v7 (LoRA)",
     "out-reranker-v8": "LegalIR reranker v8 (LoRA)",
+    "out-reranker-v9": "LegalIR reranker v9 (LoRA)",
     "out-qa-generator": "LegalIR QA generator (LoRA Qwen3-1.7B)",
     "out-lexical": "LegalIR lexical cache",
     "out-candidates": "LegalIR candidates top-40",
