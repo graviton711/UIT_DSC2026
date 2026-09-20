@@ -9,6 +9,7 @@ from legal.training.reranker import (
     _split_eval,
     _to_bce_rows,
     _to_listwise_rows,
+    _upsample_multi_gold,
     cuda_supports_bf16,
     train_transformer_reranker,
 )
@@ -227,6 +228,7 @@ def test_train_command_resolves_all_defaults(tmp_path):
         max_length=None, batch_size=None, gradient_accumulation=None,
         max_steps=None, max_train_samples=None, resume=None, save_steps=None,
         save_total_limit=None, no_best_checkpoint=None, pos_per_doc=None,
+        upsample_multi=None,
         gradient_checkpointing=None,
         pos_per_question=None, neg_hard_per_question=None,
         neg_random_per_question=None, learning_rate=None, eval_fraction=None,
@@ -345,4 +347,39 @@ def test_pos_per_doc_ket_hop_pos_per_question_cap_so_doc():
     ]
     kept = _cap_pairs_per_question(rows, 1, None, None, 1)
     assert [(r["document_id"], r["label"]) for r in kept] == [("d1", 1), ("d9", 0)]
+
+
+def test_upsample_multi_tat_mac_dinh():
+    assert TRAIN_DEFAULTS["upsample_multi"] is None
+    rows = [_docrow("q1", "d1", 1), _docrow("q1", "d2", 1)]
+    assert _upsample_multi_gold(rows, None) == rows
+    assert _upsample_multi_gold(rows, 1) == rows
+
+
+def test_upsample_multi_chi_lap_cau_multi_gold_doc():
+    multi = [
+        _docrow("qm", "d1", 1, 0.9),
+        _docrow("qm", "d2", 1, 0.7),
+        _docrow("qm", "d9", 0, 0.5),
+    ]
+    single = [_docrow("q1", "d1", 1, 0.9), _docrow("q1", "d9", 0, 0.5)]
+    out = _upsample_multi_gold(multi + single, 4)
+    # qm ×4 (cả pos lẫn neg — giữ tỉ lệ), q1 giữ nguyên
+    assert len(out) == 3 * 4 + 2
+    assert [r["question_id"] for r in out].count("qm") == 12
+    assert [r["question_id"] for r in out].count("q1") == 2
+
+
+def test_upsample_multi_nhieu_chunk_cung_doc_khong_tinh():
+    # 2 pos cùng doc d1 = single-gold (không phải multi) → không lặp
+    rows = [_docrow("q1", "d1", 1, 0.9), _docrow("q1", "d1", 1, 0.2)]
+    assert _upsample_multi_gold(rows, 4) == rows
+
+
+def test_upsample_multi_thieu_document_id_an_toan():
+    rows = [
+        {"question_id": "q1", "label": 1, "retrieval_score": 0.5},
+        {"question_id": "q1", "label": 1, "retrieval_score": 0.4},
+    ]
+    assert _upsample_multi_gold(rows, 4) == rows  # không doc → coi single
 

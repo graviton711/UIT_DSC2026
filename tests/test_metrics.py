@@ -1,6 +1,6 @@
 import pytest
 
-from legal.retrieval import evaluate_candidate_recall, evaluate_rankings
+from legal.retrieval import evaluate_candidate_recall, evaluate_rankings, rankings_top_ids
 from legal.utils.models import Question, RankedDocument
 
 
@@ -55,3 +55,14 @@ def test_candidate_recall_supports_cutoffs_above_five():
     assert metrics["recall_at_5"] == 0.0
     assert metrics["recall_at_80"] == 0.0
     assert metrics["recall_at_250"] == 1.0
+
+
+def test_rankings_top_ids_cat_theo_depth():
+    rankings = {
+        "q1": [RankedDocument("a", 3), RankedDocument("b", 2), RankedDocument("c", 1)],
+        "q2": ["x", "y"],
+    }
+    assert rankings_top_ids(rankings, 2) == {"q1": ["a", "b"], "q2": ["x", "y"]}
+    assert rankings_top_ids(rankings, 10) == {
+        "q1": ["a", "b", "c"], "q2": ["x", "y"],
+    }

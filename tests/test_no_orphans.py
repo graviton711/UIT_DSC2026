@@ -217,6 +217,7 @@ def test_chain_mounts_match_producers() -> None:
     assert module.STEPS["predict-private"][4] == ["data", "out-index", "out-lexical", "out-reranker-v5"]
     assert module.STEPS["train-reranker-v6"][4] == ["data", "out-pairs-v6"]
     assert module.STEPS["predict-v6"][4] == ["data", "out-index", "out-lexical", "out-reranker-v6"]
+    assert module.STEPS["measure-window"][4] == ["data", "out-index", "out-lexical"]
     assert "out-reranker" not in module.STEPS["predict-v6"][4]
     # Hai track không mount chéo adapter nhau (trộn là sai âm thầm).
     assert "out-reranker-v6" not in module.STEPS["predict-private"][4]

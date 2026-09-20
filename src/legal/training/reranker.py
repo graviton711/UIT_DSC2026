@@ -45,6 +45,7 @@ TRAIN_DEFAULTS: dict[str, Any] = {
     "neg_hard_per_question": None,
     "neg_random_per_question": None,
     "pos_per_doc": None,
+    "upsample_multi": None,
     "learning_rate": 2e-4,
     "eval_fraction": 0.05,
     "loss": "bce",
@@ -128,6 +129,40 @@ def _cap_pairs_per_question(
             kept.extend(hard[:neg_hard_per_question])
         kept.extend(random_neg if neg_random_per_question is None else random_neg[:neg_random_per_question])
     return kept
+
+
+def _upsample_multi_gold(rows: list[dict[str, Any]], factor: int | None) -> list[dict[str, Any]]:
+    """Lặp lại toàn bộ rows của câu multi-gold (RFS-style, 20/09).
+
+    Câu có >1 gold DOCUMENT khác nhau (multi-gold thật, không phải nhiều chunk
+    cùng doc) được lặp nguyên group (pos + neg — giữ tỉ lệ, chỉ tăng tần suất
+    như Repeat Factor Sampling của LVIS). Áp dụng SAU `_split_eval` nên chỉ
+    train phình, eval giữ nguyên (không leak, không bias chọn checkpoint).
+    `factor=None`/`1` = tắt. Row thiếu `document_id` → coi như single (an toàn).
+    """
+    if not factor or factor <= 1:
+        return rows
+    by_question: dict[str, list[dict[str, Any]]] = {}
+    order: list[str] = []
+    for row in rows:
+        qid = str(row["question_id"])
+        if qid not in by_question:
+            by_question[qid] = []
+            order.append(qid)
+        by_question[qid].append(row)
+    out: list[dict[str, Any]] = []
+    for qid in order:
+        group = by_question[qid]
+        gold_docs = {
+            str(row.get("document_id", ""))
+            for row in group
+            if int(row["label"])
+        }
+        gold_docs.discard("")
+        out.extend(group)
+        if len(gold_docs) > 1:
+            out.extend(group * (int(factor) - 1))
+    return out
 
 
 def _best_checkpoint_args(has_eval: bool, enabled: bool) -> dict[str, Any]:
@@ -264,6 +299,7 @@ def train_transformer_reranker(
     neg_hard_per_question: int | None = TRAIN_DEFAULTS["neg_hard_per_question"],
     neg_random_per_question: int | None = TRAIN_DEFAULTS["neg_random_per_question"],
     pos_per_doc: int | None = TRAIN_DEFAULTS["pos_per_doc"],
+    upsample_multi: int | None = TRAIN_DEFAULTS["upsample_multi"],
     learning_rate: float = TRAIN_DEFAULTS["learning_rate"],
     eval_fraction: float = TRAIN_DEFAULTS["eval_fraction"],
     loss: str = TRAIN_DEFAULTS["loss"],
@@ -306,6 +342,13 @@ def train_transformer_reranker(
         if not rows:
             raise ValueError("max_train_samples phải lớn hơn 0")
     train_rows, eval_rows = _split_eval(rows, eval_fraction, seed)
+    if upsample_multi is not None and upsample_multi > 1:
+        n_before = len(train_rows)
+        train_rows = _upsample_multi_gold(train_rows, upsample_multi)
+        logger.info(
+            "Upsample multi-gold ×%d: %d → %d train rows (eval giữ nguyên %d)",
+            upsample_multi, n_before, len(train_rows), len(eval_rows),
+        )
     _assert_no_leak(
         [row["question_id"] for row in train_rows],
         [row["question_id"] for row in eval_rows],

@@ -29,6 +29,7 @@ from legal.retrieval.evaluation import (
     evaluate_candidate_recall,
     evaluate_rankings,
     rankings_to_submission,
+    rankings_top_ids,
 )
 from legal.retrieval.evaluation import (
     validate_submission as ir_validate_submission,
@@ -222,8 +223,6 @@ def command_ir_mine(args) -> None:
             exclude_question_ids=exclude_ids,
             use_hybrid_candidates=use_hybrid,
             hybrid_candidate_k=getattr(args, "hybrid_candidate_k", None),
-            score_source=getattr(args, "mine_score_source", "sparse"),
-            perc_pos=float(getattr(args, "perc_pos", 0.95)),
             inference_window=bool(getattr(args, "inference_window", False)),
         )
     output = project_path(config, args.output or config.get("training", {}).get("pairs_path", "artifacts/training_pairs.jsonl"))
@@ -337,6 +336,10 @@ def command_ir_train_transformer(args) -> None:
             pos_per_doc=resolve(
                 args.pos_per_doc, "training.pos_per_doc",
                 TRAIN_DEFAULTS["pos_per_doc"],
+            ),
+            upsample_multi=resolve(
+                args.upsample_multi, "training.upsample_multi",
+                TRAIN_DEFAULTS["upsample_multi"],
             ),
             learning_rate=resolve(
                 args.learning_rate, "training.learning_rate", TRAIN_DEFAULTS["learning_rate"]
@@ -544,7 +547,13 @@ def command_ir_evaluate_candidates(args) -> None:
     config = load_config(args.config, args.override)
     logger = _setup_logging(config)
     documents = _load_documents(config)
-    questions = _load_ir_questions(config, "train_questions", True)
+    if args.questions:
+        with stage(logger, f"load {args.questions}"):
+            questions = load_questions(
+                project_path(config, args.questions), require_labels=True
+            )
+    else:
+        questions = _load_ir_questions(config, "train_questions", True)
     with stage(logger, "fit retrieval pipeline"):
         pipeline = RetrievalPipeline(config, documents)
     cutoffs = (
@@ -553,9 +562,16 @@ def command_ir_evaluate_candidates(args) -> None:
         else (5, 10, 20, 30, 40, 50, 60, 80, 100, 150, 250)
     )
     with stage(logger, "predict + evaluate candidate recall"):
-        metrics = evaluate_candidate_recall(
-            questions, pipeline.predict(questions), cutoffs=cutoffs
-        )
+        rankings = pipeline.predict(questions)
+        metrics = evaluate_candidate_recall(questions, rankings, cutoffs=cutoffs)
+    if args.ranks_out:
+        # Dump top-max(cutoffs) doc ids/câu — phân tích hạng sâu (window-depth)
+        # mà không cần lưu full scores (nhẹ, đọc local được).
+        payload = rankings_top_ids(rankings, max(cutoffs))
+        out = project_path(config, args.ranks_out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        logger.info("Đã ghi top-%d ranks %d câu vào %s", max(cutoffs), len(payload), out)
     _print(metrics)
 
 
@@ -863,6 +879,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--cutoffs",
         help="(IR) Các mốc K cách nhau bởi dấu phẩy, vd: 5,40,80,250",
     )
+    evaluate_candidates.add_argument(
+        "--questions",
+        help="(IR) File câu hỏi có nhãn (mặc định train_questions trong config)",
+    )
+    evaluate_candidates.add_argument(
+        "--ranks-out",
+        help="(Nội bộ) Ghi top-max(cutoffs) doc ids mỗi câu ra JSON (phân tích window-depth)",
+    )
     evaluate_candidates.set_defaults(func=command_ir_evaluate_candidates, task="ir")
 
     audit = subparsers.add_parser(
@@ -907,8 +931,10 @@ def build_parser() -> argparse.ArgumentParser:
     mine = subparsers.add_parser("mine-negatives", help="(IR) Tạo positive/hard-negative pairs")
     _add_common_args(mine)
     mine.add_argument("--output")
-    mine.add_argument("--negatives", type=int, default=12)
-    mine.add_argument("--random", type=int, default=2)
+    # Default = recipe chain dùng từ thời v5 (20/09: 12/2 cũ đã stale —
+    # bare-run phải ra số như chain-run).
+    mine.add_argument("--negatives", type=int, default=15)
+    mine.add_argument("--random", type=int, default=0)
     mine.add_argument(
         "--cap-pos",
         type=int,
@@ -966,18 +992,6 @@ def build_parser() -> argparse.ArgumentParser:
              "theo chunk_selection inference (cần --use-hybrid-candidates). "
              "Mine v5: thay sparse top-N (chỉ phủ ~6 doc) bằng đúng 200 chunk "
              "reranker gặp lúc inference.",
-    )
-    mine.add_argument(
-        "--mine-score-source",
-        choices=("sparse", "reranker"),
-        default="sparse",
-        help="Nguồn điểm cho positive selection + negative filtering (mặc định sparse)",
-    )
-    mine.add_argument(
-        "--perc-pos",
-        type=float,
-        default=0.95,
-        help="PercPos threshold: bỏ negatives có reranker_score > perc_pos × max_gold (mặc định 0.95)",
     )
     mine.set_defaults(func=command_ir_mine, task="ir")
 
@@ -1038,6 +1052,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--pos-per-doc",
         type=int,
         help="Dedup positive theo document, giữ N chunk đầu mỗi gold doc (best-first; pos_per_doc=1 = mọi gold doc đều có pos — fix multi-gold vô hình)",
+    )
+    transformer.add_argument(
+        "--upsample-multi",
+        type=int,
+        help="Lặp group câu multi-gold (>1 gold doc) N lần trong train (RFS-style; eval không đổi)",
     )
     transformer.add_argument(
         "--learning-rate",

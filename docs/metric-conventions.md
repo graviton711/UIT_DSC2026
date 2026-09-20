@@ -54,6 +54,9 @@ Ghi chú tên (xong 18/09): `retrieve_candidates.py` log `window_hit_rate@K`
   eval đã cho partial credit đúng. Training v4 multi-pos (giữ tất cả golds
   trong window, 18/09) — track lambda đã cắt 19/09 (chưa từng ra số);
   multi-pos thật sự chạy ở v6 (cap null cả 2 tầng).
+  Training v7 (20/09): best-chunk-mỗi-gold-doc (`pos_per_doc=1`, dev hòa v5
+  0.9407 — multi qua pointwise không convert). Training v8 (20/09): lặp
+  group câu multi-gold ×4 (`upsample_multi`, RFS-style, train-only).
 
 ## 5. Drift dev↔public (đo 18/09, bổ sung private 19/09)
 
@@ -67,6 +70,7 @@ Ghi chú tên (xong 18/09): `retrieve_candidates.py` log `window_hit_rate@K`
 
 - **Baseline = số reproduce được cao nhất, không phải số cao nhất từng đo.**
   0.9343 (02/09) là lịch sử (corpus drift, không tái tạo) — chỉ reference, cấm so.
-- Baseline hiện tại: **private 0.9311** (adapter v5 + RRF, 19/09).
+- Baseline hiện tại: **private 0.9311** (adapter v5 + RRF, 19/09; v6 private
+  0.9322 ≈ ngang, v7 hòa dev 0.9407 nhưng không submit — baseline giữ nguyên).
 - Bản cải tiến chỉ adopt khi hơn baseline trên cùng protocol (dev gate + số test):
   dev McNemar p < 0.05 và test không thua (trừ drift ±1 điểm đã biết).

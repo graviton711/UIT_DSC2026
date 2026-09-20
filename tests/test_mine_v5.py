@@ -19,6 +19,7 @@ from legal.training.pairs import (
     _inference_chunk_scores,
     _inference_window_candidates,
     _load_shared_qembs,
+    mine_training_pairs,
 )
 
 
@@ -66,6 +67,14 @@ def test_load_shared_qembs_fallback(tmp_path):
     assert _load_shared_qembs(tmp_path, qs, "m", 0) is None  # lệch ids/thứ tự
     _write_qembs(tmp_path / "qembs_train.npz", ["a", "b"], embed_dim=128)
     assert _load_shared_qembs(tmp_path, qs, "m", 0) is None  # lệch dim config
+
+
+def test_mine_bat_negatives_random_explicit():
+    # Default câm 12/2 đã stale (chain dùng 15/0) — thiếu là raise, không mine sai im lặng.
+    with pytest.raises(ValueError, match="explicit"):
+        mine_training_pairs({}, [], [])
+    with pytest.raises(ValueError, match="explicit"):
+        mine_training_pairs({}, [], [], negatives_per_query=15)
 
 
 def test_save_shared_qembs_roundtrip(tmp_path):

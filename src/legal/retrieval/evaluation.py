@@ -50,6 +50,22 @@ def evaluate_rankings(
     }
 
 
+def rankings_top_ids(
+    rankings: dict[str, list[RankedDocument] | list[str]],
+    depth: int,
+) -> dict[str, list[str]]:
+    """Top-N document_id mỗi câu — dump nhẹ để phân tích hạng (window-depth).
+
+    Dùng cho job đo first-stage sâu (recall@60/80/150 + hạng chính xác của
+    gold ngoài-window) mà không cần lưu full scores. `depth` thường =
+    max(cutoffs).
+    """
+    return {
+        question_id: [_ranked_id(row) for row in rows[:depth]]
+        for question_id, rows in rankings.items()
+    }
+
+
 def evaluate_candidate_recall(
     questions: list[Question],
     rankings: dict[str, list[RankedDocument] | list[str]],

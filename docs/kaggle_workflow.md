@@ -87,10 +87,17 @@ Mỗi lần `run <step>`:
 | `mine-pairs-v5` | CPU | data, out-index | *(inference-window)* Mirror đúng cửa sổ serve: top-40 doc RRF → mỗi doc top-`chunk_k` chunk theo chunk_selection inference → push `out-pairs-v5` (caps 1+5, file 6.0 pairs/câu). Fix 2 mismatch train/inference 17/09 |
 | `train-reranker-v5` | T4×2 | data, out-pairs-v5 | Train BCE trên pairs v5 → push `out-reranker-v5` (output riêng). Đã pass gate, adapter production hiện tại |
 | `eval-v5` | T4×2 | data, out-candidates, out-reranker-v5 | *(diagnostic)* Gate v5 → `eval_report_v5.json` (không push) |
-| `mine-pairs-v6` | CPU | data, out-index | *(full-neg)* Giữ hết pos + 15 neg/window (multi-pos, neg mang hạng RRF) → push `out-pairs-v6` (~115k pairs) |
-| `train-reranker-v6` | T4×2 | data, out-pairs-v6 | *(full)* Train BCE multi-pos full (~7.5k steps, ~4h) → push `out-reranker-v6`. Gate ≥ 0.9457 |
-| `eval-v6` | T4×2 | data, out-candidates, out-reranker-v6 | *(diagnostic)* Gate v6 → `eval_report_v6.json` (không push) |
-| `predict-v6` | T4×2 | data, out-index, out-lexical, out-reranker-v6 | Submission v6 → `submissions/ir/submission_v6.zip` (không đè v5) |
+| `mine-pairs-v6` | CPU | data, out-index | *(full-neg — KILL: pos-noise)* Giữ hết pos + 15 neg/window (multi-pos, neg mang hạng RRF) → push `out-pairs-v6` (130.837 pairs / 6.424 câu). Dev 0.9357 < v5, root cause 20/09 |
+| `train-reranker-v6` | T4×2 | data, out-pairs-v6 | *(full — KILL cùng track)* Train BCE multi-pos full (7771 steps, ~4h) → push `out-reranker-v6`. Trượt gate 0.9457 |
+| `eval-v6` | T4×2 | data, out-candidates, out-reranker-v6 | *(diagnostic)* Gate v6 trượt (0.9357) → `eval_report_v6.json` (không push) |
+| `predict-v6` | T4×2 | data, out-index, out-lexical, out-reranker-v6 | Submission v6 → `submissions/ir/submission_v6.zip` (private 0.9322 ≈ v5, không adopt) |
+| `train-reranker-v7` | T4×2 | data, out-pairs-v6 | *(pos sạch — HÒA v5)* 1 biến vs v6: `pos_per_doc=1` (best-chunk-mỗi-gold-doc), tái dùng pairs v6, BCE 6132 steps ~2.5h (phase-1) → push `out-reranker-v7`. Dev 0.9407 = v5, không submit |
+| `eval-v7` | T4×2 | data, out-candidates, out-reranker-v7 | *(diagnostic)* Gate v7 (≥ 0.9457) trượt → `eval_report_v7.json` (không push) |
+| `predict-v7` | T4×2 | data, out-index, out-lexical, out-reranker-v7 | *(không chạy submit — trùng v5)* → `submissions/ir/submission_v7.zip` |
+| `train-reranker-v8` | T4×2 | data, out-pairs-v6 | *(hiện tại — upsample multi-gold ×4, RFS-style)* v7 + 1 biến tần suất, BCE → push `out-reranker-v8`. Gate dev ≥ 0.943 + fix multi ròng > 0 |
+| `eval-v8` | T4×2 | data, out-candidates, out-reranker-v8 | *(diagnostic)* Gate v8 → `eval_report_v8.json` (không push) |
+| `predict-v8` | T4×2 | data, out-index, out-lexical, out-reranker-v8 | Submission v8 → `submissions/ir/submission_v8.zip` (chỉ submit khi pass gate) |
+| `measure-window` | CPU | data, out-index, out-lexical | *(diagnostic, 0 GPU)* Đo first-stage sâu dev-500: recall@40/60/80/150/250 + dump top-150 ids → `artifacts/window_ranks_dev.json` (không push, pull về đọc). Quyết track window: golds 41-80 → mở; 100+ → kill |
 | `dump` | T4×2 | data, out-index, out-reranker-v5, out-lexical | *(diagnostic)* Gate end-to-end + dump 6 scores×40/câu → `rankings_dev_full.json` (về qua pull-output, không push) |
 | `predict` | T4×2 | data, out-index, out-lexical, out-reranker-v5 | *(diagnostic)* Submission bằng adapter production (`submission.zip`) |
 | `predict-private` | T4×2 | data, out-index, out-lexical, out-reranker-v5 | *(chain chính)* Submission vòng private → `submissions/ir/submission_private.zip` |
@@ -100,7 +107,7 @@ nhất: công thức, tập câu, số nào so được với số nào) trướ
 - `retrieve-candidates`: window_hit_rate/window_recall @40/@5 doc-window hybrid + lát cắt dev, candidates/câu
 - `score-zeroshot`: Recall@40 reranked + confusion rate
 - `mine-pairs-v5/v6`: Mining recall (% câu có ≥1 positive mined) + window giữ gold
-- `train-reranker-v5/v6`: Training loss + eval_loss held-out
+- `train-reranker-v5/v6/v7/v8`: Training loss + eval_loss held-out (+ dòng Upsample khi bật)
 - `eval`: Recall@5 + đường cong `retrieval_blend` (0.00–0.50)
 - `dump`: Recall@5 dev
 
@@ -114,7 +121,7 @@ retrieve-candidates (hybrid RRF 40 docs × 5 chunk/doc → 200/câu, MaxP window
 
 `score-zeroshot` giữ làm **diagnostic tùy chọn** (`run score-zeroshot` riêng, không chặn chain chính) — đo confusion/re-rerank, không bắt buộc cho mine.
 
-Mine chunk-level: mỗi doc top-`chunk_k` chunk theo chunk_selection inference, pos = chunk thuộc gold doc (giữ hết khi cap null, 1 đầu khi cap 1), hard = chunk sai doc (dedup 2/doc, `neg_min_rank` bỏ hạng đầu tránh false negative), v6 neg mang hạng RRF doc để train giữ hardest-blocker.
+Mine chunk-level: mỗi doc top-`chunk_k` chunk theo chunk_selection inference, pos = chunk thuộc gold doc (giữ hết khi cap null, 1 đầu khi cap 1, best-mỗi-doc khi `pos_per_doc=1` từ v7), hard = chunk sai doc (dedup 2/doc, `neg_min_rank` bỏ hạng đầu tránh false negative), v6 neg mang hạng RRF doc để train giữ hardest-blocker. Train có thể lặp group multi-gold (`upsample_multi`, RFS-style từ v8, train-only).
 
 Mỗi step produce intermediate artifact riêng, fault domain tách rõ:
 - Retrieve sai → rrf/index problem (sai window 40 doc).
@@ -129,15 +136,15 @@ Mỗi step produce intermediate artifact riêng, fault domain tách rõ:
 | `legalir-out-index` | dense cache (FAISS npz) | kernel `index-dense` |
 | `legalir-out-candidates` | `candidates_top40.jsonl` (per câu: `docs` doc-level scores + `candidates` 40 doc × 5 chunk/doc → 200/câu, MaxP window) | kernel `retrieve-candidates` |
 | `legalir-out-qembs` | `qembs_train.npz` (ma trận query embeddings + ids + model + dim, 28MB) — mine tự bootstrap lần đầu (encode) rồi push kèm pairs; lần sau mount tái dùng, khỏi encode lại ~1000s CPU | kernel `mine-pairs-*` (push kèm) |
-| `legalir-out-qembs` | `qembs_train.npz` (ma trận query embeddings + ids + model, 28MB) — mine mount tái dùng, khỏi encode lại ~1000s CPU | kernel `retrieve-candidates` (push kèm) |
-| `legalir-out-qembs` | `qembs_train.npz` (ma trận query embeddings train + ids + model, 28MB) — mine tái dùng, khỏi encode lại ~1000s CPU | kernel `retrieve-candidates` (push kèm) |
 | `legalir-out-scores` | `reranker_scores.jsonl` (diagnostic 200/câu, DataParallel) — không chặn chain | `run score-zeroshot` riêng |
 | `legalir-out-pairs-v3` | `training_pairs_v3.jsonl` (1 pos +5 hard) | kernel `mine-pairs-v3` |
 | `legalir-out-pairs-v5` | `training_pairs_v5.jsonl` (inference-window, caps 1+5) | kernel `mine-pairs-v5` |
 | `legalir-out-pairs-v6` | `training_pairs_v6.jsonl` (full-neg multi-pos + hardest-hybrid) | kernel `mine-pairs-v6` |
 | `legalir-out-reranker` | `models/reranker-lora/` (LoRA adapter baseline cũ — rollback) | kernel `train-reranker` |
 | `legalir-out-reranker-v5` | `models/reranker-v5/` (LoRA adapter production) | kernel `train-reranker-v5` |
-| `legalir-out-reranker-v6` | `models/reranker-v6/` (LoRA adapter thí nghiệm) | kernel `train-reranker-v6` |
+| `legalir-out-reranker-v6` | `models/reranker-v6/` (LoRA adapter thí nghiệm — KILL, dev 0.9357) | kernel `train-reranker-v6` |
+| `legalir-out-reranker-v7` | `models/reranker-v7/` (LoRA adapter pos-sạch — HÒA v5 0.9407, không submit) | kernel `train-reranker-v7` |
+| `legalir-out-reranker-v8` | `models/reranker-v8/` (LoRA adapter upsample multi-gold — hiện tại) | kernel `train-reranker-v8` |
 
 ### Layout dataset adapter (bug 19/09)
 

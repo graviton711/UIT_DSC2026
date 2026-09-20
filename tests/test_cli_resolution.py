@@ -25,6 +25,14 @@ def test_train_transformer_no_flags_defaults(tmp_path: Path) -> None:
     assert args.max_steps is None
 
 
+def test_mine_negatives_defaults_match_chain_recipe() -> None:
+    """Default parser phải = recipe chain dùng (15/0) — default 12/2 cũ đã stale,
+    bare-run ra số khác chain-run (20/09)."""
+    args = _parse_ir(["mine-negatives", "--config", str(ROOT / "configs" / "production.yaml")])
+    assert args.negatives == 15
+    assert args.random == 0
+
+
 def test_train_transformer_config_optional() -> None:
     """--config giờ là optional (legacy benchmark steps không truyền vẫn chạy)."""
     args = _parse_ir(["train-transformer", "--pairs", "p", "--output", "o"])
@@ -48,6 +56,23 @@ def test_mine_output_tri_state() -> None:
     """--output absent → command resolve từ config training.pairs_path."""
     args = _parse_ir(["mine-negatives", "--config", "configs/production.yaml"])
     assert args.output is None
+
+
+def test_evaluate_candidates_questions_ranks_out_flags() -> None:
+    """Đo window-depth: --questions (dev có nhãn) + --ranks-out (dump top-N ids)."""
+    args = _parse_ir(["evaluate-candidates", "--config", "configs/production.yaml"])
+    assert args.cutoffs is None
+    assert args.questions is None
+    assert args.ranks_out is None
+    args = _parse_ir([
+        "evaluate-candidates", "--config", "configs/production.yaml",
+        "--questions", "data/legalir/dev_500.json",
+        "--ranks-out", "artifacts/window_ranks_dev.json",
+        "--cutoffs", "40,60,80",
+    ])
+    assert args.questions == "data/legalir/dev_500.json"
+    assert args.ranks_out == "artifacts/window_ranks_dev.json"
+    assert args.cutoffs == "40,60,80"
 
 
 def test_train_transformer_resolves_nested_config_keys(monkeypatch) -> None:

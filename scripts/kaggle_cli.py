@@ -357,6 +357,53 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-index", "out-lexical", "out-reranker-v7"],
         None,
     ),
+    "train-reranker-v8": (
+        # v8-B upsample multi-gold (RFS-style): 1 biến duy nhất so với v7 là
+        # tần suất — lặp group câu multi-gold ×4 trong train (BCE giữ nguyên,
+        # pos_per_doc=1 + pos/neg_hard null như v7, tái dùng pairs v6).
+        # 553/7000 câu multi (7.9%) từ 0.6% → ~2.4% signal. Gate dev ≥ 0.943
+        # (v5 + 0.3, qua noise) + fix multi-gold ròng > 0.
+        "ir",
+        (
+            "train-transformer --config configs/production.yaml --loss bce "
+            "--epochs 1.0 --max-steps=-1 "
+            "--pairs artifacts/training_pairs_v6.jsonl "
+            "--output artifacts/models/reranker-v8 "
+            "--pos-per-doc 1 --upsample-multi 4 "
+            "--override training.pos_per_question=null "
+            "--override training.neg_hard_per_question=null"
+        ),
+        10,
+        True,
+        ["data", "out-pairs-v6"],
+        "out-reranker-v8",
+    ),
+    "eval-v8": (
+        # Gate v8: chấm adapter v8 trên candidate window — như eval-v7.
+        "ir",
+        (
+            "eval-rerank --config configs/production.yaml --sweep-blend --parallel 2 "
+            "--out artifacts/eval_report_v8.json "
+            "--override reranker.model_path=artifacts/models/reranker-v8"
+        ),
+        4,
+        True,
+        ["data", "out-candidates", "out-reranker-v8"],
+        None,
+    ),
+    "predict-v8": (
+        # Submission v8 (chạy sau khi eval-v8 pass gate): như predict-v7.
+        "ir",
+        (
+            "predict --config configs/production.yaml --parallel 2 "
+            "--override reranker.model_path=artifacts/models/reranker-v8 "
+            "--zip-output submissions/ir/submission_v8.zip"
+        ),
+        8,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-v8"],
+        None,
+    ),
     "score-zeroshot": (
         # Zero-shot bge-reranker-v2-m3 score on candidates — GPU T4.
         # Dùng DataParallel khi 2×T4 (tăng ~1.7× throughput với 200/câu).
@@ -395,11 +442,30 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         [],
         None,
     ),
+    "measure-window": (
+        # Đo first-stage sâu cho dev-500 (window-depth, CPU — không tranh GPU
+        # với train đang chạy): recall@40/60/80/150/250 + dump top-150 doc ids
+        # để đọc hạng chính xác của gold ngoài-window (9 câu). Tắt reranker
+        # (đo first-stage thuần). Không push — pull output về đọc local.
+        # Quyết định track window: golds gom 41-80 → mở window; 100+ → kill.
+        "ir",
+        (
+            "evaluate-candidates --config configs/production.yaml "
+            "--questions data/legalir/dev_500.json "
+            "--cutoffs 40,60,80,150,250 --ranks-out artifacts/window_ranks_dev.json "
+            "--override reranker.type=none"
+        ),
+        3,
+        False,
+        ["data", "out-index", "out-lexical"],
+        None,
+    ),
 }
 
 # Vong doi tung step: chain = run-chain chay (best end-to-end hien tai);
-# chain-v6 = track full-neg (KILL 19/09: pos-noise); chain-v7 = track hien tai
-# (pos sach + multi-gold); qa = Task 2; diagnostic = chay tay.
+# chain-v6 = track full-neg (KILL 19/09: pos-noise); chain-v7 = pos sach
+# (HOA 20/09: = v5 — multi qua pointwise khong du); chain-v8 = track hien tai
+# (upsample multi-gold RFS-style); qa = Task 2; diagnostic = chay tay.
 # Track chet (lambda/st/vn/no-rerank) da xoa 19/09 — muon chay lai moi tu history.
 STEP_GROUPS: dict[str, str] = {
     "index-lexical": "chain",
@@ -419,6 +485,10 @@ STEP_GROUPS: dict[str, str] = {
     "train-reranker-v7": "chain-v7",
     "eval-v7": "chain-v7",
     "predict-v7": "chain-v7",
+    # v8-B: upsample multi-gold ×4 (RFS-style) — 1 biến tần suất so với v7.
+    "train-reranker-v8": "chain-v8",
+    "eval-v8": "chain-v8",
+    "predict-v8": "chain-v8",
     "prepare-sft": "qa",
     "train-generator": "qa",
     "predict-qa": "qa",
@@ -431,6 +501,7 @@ STEP_GROUPS: dict[str, str] = {
     "score-zeroshot": "diagnostic",
     "audit-ir-dev": "diagnostic",
     "migrate-datasets": "diagnostic",
+    "measure-window": "diagnostic",
 }
 
 CHAIN = [name for name, group in STEP_GROUPS.items() if group == "chain"]
@@ -491,6 +562,10 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
         "legalir-out-reranker-v7",
         [ROOT / "artifacts" / "models" / "reranker-v7"],
     ),
+    "out-reranker-v8": (
+        "legalir-out-reranker-v8",
+        [ROOT / "artifacts" / "models" / "reranker-v8"],
+    ),
     "out-qa-generator": ("legalir-out-qa-generator", [ROOT / "artifacts" / "models"]),
     "out-lexical": ("legalir-out-lexical", _lexical_caches()),
     "out-candidates": (
@@ -525,6 +600,7 @@ DATASET_TITLES: dict[str, str] = {
     "out-pairs-v6": "LegalIR pairs v6 (full-neg)",
     "out-reranker-v6": "LegalIR reranker v6 (LoRA)",
     "out-reranker-v7": "LegalIR reranker v7 (LoRA)",
+    "out-reranker-v8": "LegalIR reranker v8 (LoRA)",
     "out-qa-generator": "LegalIR QA generator (LoRA Qwen3-1.7B)",
     "out-lexical": "LegalIR lexical cache",
     "out-candidates": "LegalIR candidates top-40",
@@ -546,6 +622,7 @@ REQUIRED_OUTPUTS: dict[str, tuple[str, ...]] = {
     "retrieve-candidates": ("artifacts/candidates_top40.jsonl",),
     "score-zeroshot": ("artifacts/reranker_scores.jsonl",),
     "audit-ir-dev": ("artifacts/audit_ltr/report.json",),
+    "measure-window": ("artifacts/window_ranks_dev.json",),
 }
 
 
