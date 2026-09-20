@@ -45,8 +45,8 @@ def test_production_training_config_resolution() -> None:
     assert training["batch_size"] == 8
     assert training["gradient_accumulation"] == 1
     assert training["max_steps"] == 2351
-    assert training["save_steps"] == 400
-    assert training["gradient_checkpointing"] is True
+    assert training["save_steps"] == 800  # 20/09: 400 → 800 (phase 1 tăng tốc)
+    assert training["gradient_checkpointing"] is False  # 20/09: tắt GC
     assert training["pos_per_question"] == 1
     assert training["neg_hard_per_question"] == 5
     assert training["neg_random_per_question"] == 0

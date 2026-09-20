@@ -75,13 +75,13 @@ training:
   max_length: 2048
   batch_size: 8
   gradient_accumulation: 1
-  save_steps: 400
+  save_steps: 800             # eval+save mỗi 800 steps (20/09: 400 → 800 — eval 170s/lần ăn ~20% run v6; plateau rộng nên best-checkpoint vẫn bắt được)
   save_total_limit: 2
   warmup_ratio: 0.1
   weight_decay: 0.01
   lr_scheduler_type: cosine
   logging_steps: 10
-  gradient_checkpointing: true
+  gradient_checkpointing: false   # 20/09: tắt — recompute tốn ~25% mà batch 8 chỉ ~4GB/16GB VRAM; GC là phép tính y hệt nên trajectory không đổi
   pos_per_question: 1
   neg_hard_per_question: 5
   neg_random_per_question: 0

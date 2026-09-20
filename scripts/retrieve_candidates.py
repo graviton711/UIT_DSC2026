@@ -194,72 +194,6 @@ def _write_candidates_meta(out_path, config, logger, n_questions: int) -> None:
     logger.info("Đã ghi fingerprint %s", meta_path)
 
 
-def _save_qembs(path, question_ids, matrix, model_name, logger) -> None:
-    """Lưu ma trận query embeddings cho mine tái dùng (khỏi encode lại ~1000s CPU).
-
-    Mine khớp theo question_id + model, lệch là fallback encode như cũ.
-    """
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "wb") as handle:
-        np.savez_compressed(
-            handle,
-            ids=np.asarray(list(question_ids)),
-            embeddings=np.asarray(matrix, dtype=np.float32),
-            model=np.asarray(str(model_name)),
-        )
-    logger.info("Đã lưu query embeddings %s (%d queries)", path.name, len(question_ids))
-
-
-def _save_shard_qembs(args, questions, pipeline, query_batch, out_path, logger) -> None:
-    """Shard lưu qembs part của mình — parent gộp theo interleave."""
-    if pipeline.hybrid.dense is None:
-        return
-    qmat = pipeline.hybrid.dense._query_matrix([q.text for q in questions], query_batch)
-    part = Path(str(out_path)).with_name(f"qembs_part{args.shard_index}.npz")
-    _save_qembs(
-        part,
-        [q.question_id for q in questions],
-        qmat,
-        pipeline.hybrid.dense.config.get("model", ""),
-        logger,
-    )
-
-
-def _merge_qemb_parts(parts, out_path, logger) -> int:
-    """Gộp qembs part các shards theo đúng interleave round-robin của records
-    (shard s giữ questions[s::N]) → ma trận đúng thứ tự câu gốc."""
-    payloads = []
-    for part in parts:
-        if not Path(part).is_file():
-            logger.warning("Thiếu qembs part %s — bỏ merge qembs", part)
-            return 0
-        with np.load(part, allow_pickle=False) as data:
-            payloads.append((
-                [str(x) for x in data["ids"]],
-                np.asarray(data["embeddings"], dtype=np.float32),
-                str(data["model"]),
-            ))
-    if len({model for _, _, model in payloads}) != 1:
-        logger.warning("qembs parts khác model — bỏ merge")
-        return 0
-    ordered_ids: list[str] = []
-    rows = []
-    longest = max(len(ids) for ids, _, _ in payloads)
-    for r in range(longest):
-        for ids, mat, _ in payloads:
-            if r < len(ids):
-                ordered_ids.append(ids[r])
-                rows.append(mat[r])
-    _save_qembs(out_path, ordered_ids, np.stack(rows), payloads[0][2], logger)
-    for part in parts:
-        try:
-            Path(part).unlink(missing_ok=True)
-        except OSError as exc:
-            logger.warning("Không xóa được %s (%s)", part, exc)
-    return len(ordered_ids)
-
-
 def _merge_parts_to_file(parts, out_path) -> int:
     """Gộp part JSONL các shards, interleave round-robin về đúng thứ tự câu gốc
     (shard s giữ questions[s::N]). Stream từng dòng — KHÔNG giữ records trong
@@ -349,13 +283,6 @@ def _run_sharded_parent(args) -> None:
     _cleanup_parts(parts, logger)
     logger.info("Đã gộp %d shards → %d questions → %s", args.parallel, merged, out_path)
     _write_candidates_meta(out_path, config, logger, merged)
-    qemb_parts = [
-        Path(str(part)).with_name(
-            Path(str(part)).name.replace("candidates_part", "qembs_part").replace(".jsonl", ".npz")
-        )
-        for part in parts
-    ]
-    _merge_qemb_parts(qemb_parts, out_path.parent / "qembs_train.npz", logger)
     relevant_sets = {q.question_id: set(q.positive_document_ids) for q in questions}
     rankings_all = _read_rankings(out_path)
     doc_k = int(config.get("reranker", {}).get("candidate_k", 40))
@@ -483,7 +410,6 @@ def main() -> None:
             "Shard %d/%d đã ghi %s (%d câu)",
             args.shard_index + 1, args.shard_count, out_path, done,
         )
-        _save_shard_qembs(args, questions, pipeline, query_batch, out_path, logger)
         return
 
     cutoffs = (doc_k, 5)
@@ -494,20 +420,6 @@ def main() -> None:
     )
     logger.info("Đã ghi %d questions → %s", done, out_path)
     _write_candidates_meta(out_path, config, logger, done)
-    if pipeline.hybrid.dense is not None:
-        # Encode thêm 1 lượt để lưu qembs tái dùng cho mine (~vài phút GPU,
-        # rẻ hơn 1000s CPU encode lại; không đụng scores đã ghi).
-        logger.info("Encode query embeddings để lưu tái dùng...")
-        qmat = pipeline.hybrid.dense._query_matrix(
-            [q.text for q in questions], query_batch
-        )
-        _save_qembs(
-            out_path.parent / "qembs_train.npz",
-            [q.question_id for q in questions],
-            qmat,
-            pipeline.hybrid.dense.config.get("model", ""),
-            logger,
-        )
 
 
 if __name__ == "__main__":

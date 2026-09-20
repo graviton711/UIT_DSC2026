@@ -72,32 +72,3 @@ def test_thieu_sidecar_chi_warn(tmp_path, caplog):
     with caplog.at_level(logging.WARNING):
         ev._check_candidates_meta(out, CFG, logging.getLogger("t"))  # file cũ: qua
     assert "sidecar" in caplog.text
-
-
-def test_qembs_save_merge_dung_thu_tu_cau(tmp_path):
-    """Retrieve lưu qembs theo shard, parent gộp interleave đúng thứ tự gốc."""
-    import numpy as np
-
-    ret = _load_script("retrieve_candidates.py")
-    logger = logging.getLogger("t")
-    parts = []
-    for s in range(2):
-        ids = [f"q{i}" for i in range(s, 6, 2)]  # shard s giữ questions[s::2]
-        mat = np.full((len(ids), 4), float(s), dtype=np.float32)
-        part = tmp_path / f"qembs_part{s}.npz"
-        ret._save_qembs(part, ids, mat, "m", logger)
-        parts.append(part)
-    out = tmp_path / "qembs_train.npz"
-    assert ret._merge_qemb_parts(parts, out, logger) == 6
-    assert not parts[0].exists()  # part dọn sau merge
-    with np.load(out, allow_pickle=False) as data:
-        assert [str(x) for x in data["ids"]] == [f"q{i}" for i in range(6)]
-        assert data["embeddings"].shape == (6, 4)
-        assert float(data["embeddings"][1, 0]) == 1.0  # q1 thuộc shard 1
-
-
-def test_qembs_merge_thieu_part_thi_bo(tmp_path):
-    ret = _load_script("retrieve_candidates.py")
-    out = tmp_path / "qembs_train.npz"
-    assert ret._merge_qemb_parts([tmp_path / "nope.npz"], out, logging.getLogger("t")) == 0
-    assert not out.exists()

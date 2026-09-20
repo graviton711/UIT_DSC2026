@@ -293,6 +293,13 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-reranker-v6 → artifacts/models/")
         else:
             LOGGER.warning("Không mount được legalir-out-reranker-v6 — thiếu adapter v6")
+    if "out-reranker-v7" in MOUNTS:
+        source = find_input("legalir-out-reranker-v7")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-reranker-v7 → artifacts/models/")
+        else:
+            LOGGER.warning("Không mount được legalir-out-reranker-v7 — thiếu adapter v7")
     if "out-qa-generator" in MOUNTS:
         source = find_input("legalir-out-qa-generator")
         if source is not None:
@@ -517,6 +524,7 @@ ADAPTER_DATASETS: dict[str, str] = {
     "out-reranker": "reranker-lora",
     "out-reranker-v5": "reranker-v5",
     "out-reranker-v6": "reranker-v6",
+    "out-reranker-v7": "reranker-v7",
 }
 
 
@@ -567,6 +575,7 @@ def push_dataset(name: str) -> None:
         "out-reranker-v5": "legalir-out-reranker-v5",
         "out-pairs-v6": "legalir-out-pairs-v6",
         "out-reranker-v6": "legalir-out-reranker-v6",
+        "out-reranker-v7": "legalir-out-reranker-v7",
         "out-qa-generator": "legalir-out-qa-generator",
         "out-candidates": "legalir-out-candidates",
         "out-qembs": "legalir-out-qembs",
@@ -617,6 +626,9 @@ def push_dataset(name: str) -> None:
     elif name == "out-reranker-v6":
         # 1-track-1 theo chuẩn models/<adapter>/... (xem ADAPTER_DATASETS).
         title = "LegalIR reranker v6 (LoRA)"
+    elif name == "out-reranker-v7":
+        # 1-track-1 theo chuẩn models/<adapter>/... (xem ADAPTER_DATASETS).
+        title = "LegalIR reranker v7 (LoRA)"
     elif name == "out-qa-generator":
         # Keep the dataset layout `models/qa-lora/...`; mounting it into
         # PROJECT_DIR/artifacts restores `artifacts/models/qa-lora`.

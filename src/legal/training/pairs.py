@@ -75,11 +75,12 @@ def _hybrid_candidate_doc_ids(
     return set(_hybrid_candidate_doc_order(sparse_combined, dense_doc_scores, documents, top_k))
 
 
-def _load_shared_qembs(artifacts_dir, questions, model_name):
-    """Ma trận query embeddings do retrieve lưu (`qembs_train.npz`).
+def _load_shared_qembs(artifacts_dir, questions, model_name, embed_dim):
+    """Ma trận query embeddings do mine lần trước lưu (`qembs_train.npz`).
 
-    Khớp `question_id` đúng thứ tự + model — lệch là None (fallback encode
-    như cũ). All-or-nothing: không trộn nửa shared nửa encode (khó truy nguồn).
+    Khớp model + embed_dim + `question_id` đúng thứ tự thì dùng — lệch/thiếu
+    là None (fallback encode như cũ). All-or-nothing: không trộn nửa-nọ
+    nửa-kia (khó truy nguồn).
     """
     path = Path(artifacts_dir) / "qembs_train.npz"
     if not path.is_file():
@@ -89,15 +90,34 @@ def _load_shared_qembs(artifacts_dir, questions, model_name):
             ids = [str(x) for x in data["ids"]]
             emb = np.asarray(data["embeddings"], dtype=np.float32)
             model = str(data["model"])
+            dim = int(data["embed_dim"])
     except (OSError, KeyError, ValueError):
         return None
-    if model != model_name:
+    if model != model_name or dim != int(embed_dim):
         return None
     if ids != [q.question_id for q in questions]:
         return None
     if emb.ndim != 2 or emb.shape[0] != len(questions):
         return None
     return emb
+
+
+def _save_shared_qembs(artifacts_dir, questions, model_name, embed_dim, matrix, logger) -> None:
+    """Lưu qembs cho lần mine sau (28MB) — đi kèm dataset out-qembs."""
+    path = Path(artifacts_dir) / "qembs_train.npz"
+    try:
+        Path(artifacts_dir).mkdir(parents=True, exist_ok=True)
+        with open(path, "wb") as handle:
+            np.savez_compressed(
+                handle,
+                ids=np.asarray([q.question_id for q in questions]),
+                embeddings=np.asarray(matrix, dtype=np.float32),
+                model=np.asarray(str(model_name)),
+                embed_dim=np.asarray(int(embed_dim)),
+            )
+        logger.info("Đã lưu shared qembs %s (%d queries)", path.name, len(questions))
+    except OSError as exc:
+        logger.warning("Không lưu được shared qembs (%s) — lần sau encode lại", exc)
 
 
 def _doc_chunk_slices(chunk_doc_idx: np.ndarray) -> dict[int, np.ndarray]:
@@ -279,9 +299,11 @@ def mine_training_pairs(
         model_name = str(dense_cfg.get("model", "AITeamVN/Vietnamese_Embedding_v2"))
         qtexts = [q.text for q in questions]
         shared = _load_shared_qembs(
-            project_path(config, "artifacts"), questions, model_name
+            project_path(config, "artifacts"), questions, model_name,
+            int(dense_cfg.get("embed_dim", 0)),
         )
-        if shared is not None:
+        shared_hit = shared is not None
+        if shared_hit:
             hybrid_qembs = shared
             LOGGER.info(
                 "Query embeddings shared hit: qembs_train.npz (%d queries) — "
@@ -329,6 +351,13 @@ def mine_training_pairs(
             hybrid_qembs = hybrid_qembs[:, :embed_dim]
             norms = np.linalg.norm(hybrid_qembs, axis=1, keepdims=True)
             hybrid_qembs = hybrid_qembs / np.maximum(norms, 1e-12)
+        if not shared_hit:
+            # Lưu cho lần mine sau (đi kèm dataset out-qembs) — matrix đã trim,
+            # đúng thứ dùng tiếp nên load về xài ngay không xử lý thêm.
+            _save_shared_qembs(
+                project_path(config, "artifacts"), questions, model_name,
+                embed_dim, hybrid_qembs, LOGGER,
+            )
         # Doc embeddings đã cache-load bởi pipeline.dense.fit — renormalize
         # 1 lần để dot = cosine.
         hybrid_doc_emb = np.asarray(pipeline.dense.embeddings, dtype=np.float32)

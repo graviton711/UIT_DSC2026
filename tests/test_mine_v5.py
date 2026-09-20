@@ -38,13 +38,14 @@ def _fake_questions(ids):
     return [SimpleNamespace(question_id=i, text=f"câu {i}") for i in ids]
 
 
-def _write_qembs(path, ids, model="m"):
+def _write_qembs(path, ids, model="m", embed_dim=0):
     import numpy as np
 
     mat = np.arange(len(ids) * 4, dtype=np.float32).reshape(len(ids), 4)
     with open(path, "wb") as handle:
         np.savez_compressed(
-            handle, ids=np.asarray(ids), embeddings=mat, model=np.asarray(model)
+            handle, ids=np.asarray(ids), embeddings=mat,
+            model=np.asarray(model), embed_dim=np.asarray(int(embed_dim)),
         )
     return mat
 
@@ -52,17 +53,33 @@ def _write_qembs(path, ids, model="m"):
 def test_load_shared_qembs_hit(tmp_path):
     qs = _fake_questions(["a", "b"])
     mat = _write_qembs(tmp_path / "qembs_train.npz", ["a", "b"])
-    got = _load_shared_qembs(tmp_path, qs, "m")
+    got = _load_shared_qembs(tmp_path, qs, "m", 0)
     assert got is not None and (got == mat).all()
 
 
 def test_load_shared_qembs_fallback(tmp_path):
     qs = _fake_questions(["a", "b"])
-    assert _load_shared_qembs(tmp_path, qs, "m") is None  # thiếu file
+    assert _load_shared_qembs(tmp_path, qs, "m", 0) is None  # thiếu file
     _write_qembs(tmp_path / "qembs_train.npz", ["a", "b"], model="khac")
-    assert _load_shared_qembs(tmp_path, qs, "m") is None  # lệch model
+    assert _load_shared_qembs(tmp_path, qs, "m", 0) is None  # lệch model
     _write_qembs(tmp_path / "qembs_train.npz", ["a", "c"])
-    assert _load_shared_qembs(tmp_path, qs, "m") is None  # lệch ids/thứ tự
+    assert _load_shared_qembs(tmp_path, qs, "m", 0) is None  # lệch ids/thứ tự
+    _write_qembs(tmp_path / "qembs_train.npz", ["a", "b"], embed_dim=128)
+    assert _load_shared_qembs(tmp_path, qs, "m", 0) is None  # lệch dim config
+
+
+def test_save_shared_qembs_roundtrip(tmp_path):
+    import logging
+
+    import numpy as np
+
+    from legal.training.pairs import _save_shared_qembs
+
+    qs = _fake_questions(["a", "b"])
+    mat = np.ones((2, 4), dtype=np.float32)
+    _save_shared_qembs(tmp_path, qs, "m", 0, mat, logging.getLogger("t"))
+    got = _load_shared_qembs(tmp_path, qs, "m", 0)
+    assert got is not None and (got == mat).all()
 
 
 def test_doc_slices_khop_nonzero_scan():    # Precompute 1 lần thay 40 scan/câu — picks phải bit-identical.

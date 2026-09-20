@@ -66,6 +66,7 @@ Dev 500 câu tách khỏi train (seed 2026). Tương quan dev→public giữ t�
 | **RRF fusion (reranker×dense) rerank-only** | **2026-09-18** | **0.9258** | **0.1994** |
 | Retrieval-only (no reranker, RRF first-stage) | 2026-09-18 | 0.9030 | 0.1940 |
 | **v5 (inference-window + dense chunks, RRF) — private** | **2026-09-19** | **0.9311** | **0.1993** |
+| v6 (full-neg multi-pos + hardest-hybrid, RRF) — private | 2026-09-19 | 0.9322 | 0.2001 |
 
 > Dev 0.9337 → public 0.9258 (−0.79). Gain public +0.61 vs champion 0.9197. Precision 0.1994 (ngang LTR-v3). Retrieval-only (no reranker) public 0.9030 — LoRA cũ kéo xuống −0.2 dev (0.9147→0.9127) nhưng vẫn cần: public +2.28 so retrieval-only.
 
@@ -103,6 +104,7 @@ Dev 500 câu tách khỏi train (seed 2026). Tương quan dev→public giữ t�
 | **RRF fusion rerank × dense (thay linear blend)** | dev 0.9127 → **0.9337** | **PASS — +2.10**. Kernel eval 18/09 (`fusion=rrf, k=60`, candidate window có sẵn). Khớp offline sweep 0.9353 (Δ−0.16, biên corpus). RRF dùng HẠNG — bất biến thang đo reranker bẹt đỉnh; dense đồng ý gold 74% miss nay bỏ phiếu đúng. **Public 0.9258 (+0.61 vs 0.9197)** — dev→public thu nhỏ (+2.1→+0.6) vì public ít near-tie hơn dev |
 | **Retrieval-only (reranker type=none)** | dev 0.9147 | **PASS — LoRA cũ kéo xuống −0.2 dev nhưng public +2.28 so với no-reranker**. Dev layer-1 thuần RRF: 0.9147; public 0.9030 (drift −1.17). LoRA champion cũ kéo dev xuống (0.9147→0.9127) nhưng public vẫn cần nó (+2.28). Kết luận: giữ champion, train v5 trên pairs đúng serve |
 | **Train v5 (inference-window, dense chunks)** | dev **0.9407** | **PASS gate (+0.7 vs 0.9337)**. Kernel eval 19/09 (RRF k=60, adapter reranker-v5): miss-Q 37, fix 18 / regression 4 / still 33 so với champion. In-window missing golds 21 = buried 16 + competitive 5 (toàn near-tie, median gap 0.0042). Buried 27→16: chunk đúng + window đúng đóng 11 ca Bucket C. Tái tính độc lập từ partials khớp 0.9407 tuyệt đối. |
+| **Train v6 (full-neg multi-pos + hardest-hybrid)** | dev **0.9357** | **FAIL — KILL 19/09, root cause 20/09**. Cùng hyperparams/epochs 1.0, 1 biến duy nhất = data (130.837 pairs / 6.424 câu). Train khỏe (loss 1.09→0.35, đủ data 7771×16) nhưng eval-loss phẳng từ step ~3600 (0.47) — overfit nửa sau, thêm epochs vô ích. Dev −0.5 vs v5, private 0.9322 ≈ v5 (+noise). **Nguyên nhân chính (forensics local, n=1500): `cap_pos=null` giữ hết ~5.2 gold-chunk/câu làm positive, trong đó ~4.2 chunk phụ (query-recall 0.71) KHỚP QUERY KÉM HƠN cả top non-gold chunk trong window (0.75, bị gán negative) — model bị dạy upscore boilerplate + downscore chunk khớp hơn → boundary corruption. v5 `cap_pos=1` chỉ giữ best gold-chunk (0.81) nên tránh được. Neg v5/v6 cùng pool (sample uniform 5 vs 15) nên không phải thủ phạm chính; pos_weight auto nên dilution cũng không.** |
 
 ### 1c. Drift dev↔public (đo 18/09 — lịch sử submissions)
 
@@ -116,6 +118,7 @@ Dev 500 câu tách khỏi train (seed 2026). Tương quan dev→public giữ t�
 | retrieval-only (no reranker) | 0.9147 | 0.9030 | **−1.17** |
 | RRF fusion (champion + fusion) | 0.9337 | 0.9258 | **−0.79** |
 | v5 (adapter mới + fusion) | 0.9407 | 0.9311 (private 2080) | **−0.96** |
+| v6 (full-neg + hardest-hybrid) | 0.9357 | 0.9322 (private 2080) | **−0.35** |
 
 Public ≈ dev + 1 điểm hầu như mọi lần (2 lần gần nhất là −1.17/−0.79 vì public khó hơn ở near-tie). Không phải bug — khi so sánh 2 số phải đọc cùng tập.
 | **BCE-v4 multi-pos (train ST)** | — | KILL 19/09 cùng track lambda (train 0-pos, chưa từng ra số gate) |
@@ -232,7 +235,7 @@ Chốt `chunk_n = 100`: retained 96.4%, 11 positive chunks/câu cân bằng vớ
 
 ## 9. Roadmap (2026-09-19 — cập nhật sau offline insight hunt)
 
-Tái lập reproduce: stack hiện tại deterministic từ data hiện tại (mine lại SHA khớp). Champion 0.9343 thành lịch sử (corpus drift 17–26/08, pairs champion không tái tạo được — xem timeline 14/09). Baseline reproduce được (adopt 19/09): **private 0.9311** (adapter v5 + RRF fusion, dev 0.9407). Cách top-1 (0.96) +2.89.
+Tái lập reproduce: stack hiện tại deterministic từ data hiện tại (mine lại SHA khớp). Champion 0.9343 thành lịch sử (corpus drift 17–26/08, pairs champion không tái tạo được — xem timeline 14/09). Baseline reproduce được (adopt 19/09): **private 0.9311** (adapter v5 + RRF fusion, dev 0.9407). v6 full-neg private 0.9322 không vượt (+noise) — KILL, baseline giữ nguyên. Cách top-1 (0.96) +2.89.
 
 **Lever thực còn lại (thứ tự ưu tiên — cập nhật sau offline insight hunt 17/09):**
 
@@ -246,7 +249,7 @@ Tái lập reproduce: stack hiện tại deterministic từ data hiện tại (m
 | 6 | **BM25 backbone** | Rẻ | 9 outside — chunk 350-3500 chars | — |
 | 7 | **Multi-pos listwise (LambdaNDCG trên pairs v4)** | ~2h | Multi-gold 2.13 điểm (14/30 câu mất gold phụ) | §7a: multi-gold là ổ bệnh lớn thứ 2 |
 
-**Đã loại (kèm bằng chứng):** chunk_selection=dense + LTR-v2, rank-features LTR, hard-negative v4/v5, **full 2 epochs (13/09, overfit)**, **dense-consensus positives (13/09, micro -0.34)**, **AITeamVN/Vietnamese_Reranker zero-shot (13/09, 0.8153 < bge 0.8453)**, **LLM pointwise probe (13/09, rescue MISS 4/24, scorer bão hòa 1.00 → dòng LLM đóng sổ toàn tập)**, **stage-aware hybrid micro-LoRA (14/09, +0.16 dưới gate)**, **LTR tune 60 trials (14/09, OOF best 0.9387 → public 0.9307: selection bias best-of-60 ≈ +0.8, chỉ adopt lại khi best vượt median + margin trên phân phối data mới)**, FP16+FlashAttention-2, dynamic top-k, query expansion, LLM judge zero-shot, swap-reranker zero-shot, candidate_k 40→80, model ≥ 4B, **family/type diversity selection (17/09, −2.00…−15.33)**, **sibling boost multi-gold (17/09, ±0)**, **near-tie reorder theo year/title/lexical/reference (17/09, ±0 hoặc −)**.
+**Đã loại (kèm bằng chứng):** chunk_selection=dense + LTR-v2, rank-features LTR, hard-negative v4/v5, **v6 full-neg multi-pos + hardest-hybrid (19/09, dev 0.9357 < v5, private ≈ ngang — mật độ neg không phải đòn bẩy)**, **full 2 epochs (13/09, overfit)**, **dense-consensus positives (13/09, micro -0.34)**, **AITeamVN/Vietnamese_Reranker zero-shot (13/09, 0.8153 < bge 0.8453)**, **LLM pointwise probe (13/09, rescue MISS 4/24, scorer bão hòa 1.00 → dòng LLM đóng sổ toàn tập)**, **stage-aware hybrid micro-LoRA (14/09, +0.16 dưới gate)**, **LTR tune 60 trials (14/09, OOF best 0.9387 → public 0.9307: selection bias best-of-60 ≈ +0.8, chỉ adopt lại khi best vượt median + margin trên phân phối data mới)**, FP16+FlashAttention-2, dynamic top-k, query expansion, LLM judge zero-shot, swap-reranker zero-shot, candidate_k 40→80, model ≥ 4B, **family/type diversity selection (17/09, −2.00…−15.33)**, **sibling boost multi-gold (17/09, ±0)**, **near-tie reorder theo year/title/lexical/reference (17/09, ±0 hoặc −)**.
 
 **Park (thiếu bằng chứng on-task):** Qwen3-Reranker-0.6B fine-tune — MTEB hơn BGE nhưng 0 số đo VN-legal, DRiLL top-teams 100% BGE, code chưa hỗ trợ (cần scoring head causal-LM + path inference). Pyvi word-seg — gain không tái lập.
 

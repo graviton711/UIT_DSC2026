@@ -74,7 +74,7 @@ def test_train_transformer_resolves_nested_config_keys(monkeypatch) -> None:
     assert captured["max_length"] == 2048
     assert captured["batch_size"] == 8
     assert captured["max_steps"] == 2351
-    assert captured["gradient_checkpointing"] is True
+    assert captured["gradient_checkpointing"] is False  # 20/09: tắt GC (phase 1 tăng tốc)
     assert captured["seed"] == 2026  # fix 14/09: seed từ config, không default câm
 
 

@@ -39,10 +39,12 @@ TRAIN_DEFAULTS: dict[str, Any] = {
     "resume": False,
     "save_steps": None,
     "save_total_limit": 2,
+    "best_checkpoint": True,
     "gradient_checkpointing": False,
     "pos_per_question": None,
     "neg_hard_per_question": None,
     "neg_random_per_question": None,
+    "pos_per_doc": None,
     "learning_rate": 2e-4,
     "eval_fraction": 0.05,
     "loss": "bce",
@@ -64,6 +66,7 @@ def _cap_pairs_per_question(
     pos_per_question: int | None,
     neg_hard_per_question: int | None,
     neg_random_per_question: int | None,
+    pos_per_doc: int | None = None,
 ) -> list[dict[str, Any]]:
     """Giữ tối đa P positive + H hard negative + R random negative mỗi câu.
 
@@ -75,20 +78,46 @@ def _cap_pairs_per_question(
     - ``0``     = bỏ hết nhóm đó
     - ``N > 0`` = giữ N đầu
 
+    `pos_per_doc` (mới 20/09): dedup positive theo document — giữ N chunk đầu
+    của MỖI gold doc (file mine xếp best-first nên chunk đầu = best chunk của
+    doc). `pos_per_doc=1` = best-chunk-per-gold-doc: mọi gold doc đều được học
+    làm pos (v5/v6 `cap_pos=1` chỉ giữ đúng 1 chunk của doc hạng nhất → gold
+    thứ 2+ của câu multi-gold vô hình với training). Áp dụng TRƯỚC
+    `pos_per_question` (cap số doc). `None` = giữ hành vi cũ từng row.
+
     BUG 19/09: bản cũ hiểu ``None`` = "bỏ hết" → tổ hợp `pos_per_question=None`
     + `neg_hard_per_question=5` (step lambda/BCE-v4) làm **rơi toàn bộ
     positive**: train set 0 pos/30.359 neg → pos_weight 30359 → BCE học đoán 0
     (loss 0.0002) / LambdaNDCG tay trả hằng số 0 → backward "does not require
     grad" trên kernel (crash tốn 2 ngày, không phải lỗi custom Trainer).
     """
-    if pos_per_question is None and neg_hard_per_question is None and neg_random_per_question is None:
+    if (
+        pos_per_question is None
+        and neg_hard_per_question is None
+        and neg_random_per_question is None
+        and pos_per_doc is None
+    ):
         return rows
     by_question: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         by_question.setdefault(row["question_id"], []).append(row)
     kept: list[dict[str, Any]] = []
-    for group in by_question.values():
+    for index, group in enumerate(by_question.values()):
         positives = [row for row in group if int(row["label"])]
+        if pos_per_doc is not None:
+            # Dedup theo doc, giữ N chunk đầu mỗi doc (file mine best-first).
+            # Row thiếu document_id (test cũ) → mỗi row một nhóm (không dedup).
+            per_doc: dict[str, list[dict[str, Any]]] = {}
+            for position, row in enumerate(positives):
+                key = row.get("document_id")
+                if key is None:
+                    key = f"\0row{index}#{position}"
+                per_doc.setdefault(str(key), []).append(row)
+            positives = [
+                row
+                for members in per_doc.values()
+                for row in members[:pos_per_doc]
+            ]
         hard = [row for row in group if not int(row["label"]) and row.get("retrieval_score", 0.0) > 0]
         random_neg = [row for row in group if not int(row["label"]) and row.get("retrieval_score", 0.0) == 0]
         kept.extend(positives if pos_per_question is None else positives[:pos_per_question])
@@ -99,6 +128,24 @@ def _cap_pairs_per_question(
             kept.extend(hard[:neg_hard_per_question])
         kept.extend(random_neg if neg_random_per_question is None else random_neg[:neg_random_per_question])
     return kept
+
+
+def _best_checkpoint_args(has_eval: bool, enabled: bool) -> dict[str, Any]:
+    """Args chọn checkpoint tốt nhất theo eval-loss (fix 20/09).
+
+    Bài học v6: eval-loss phẳng từ giữa epoch mà train tiếp → overfit nhẹ,
+    weights cuối tệ hơn best; `save_total_limit=2` lại xóa hết checkpoint giữa
+    nên không cứu được. Bật `load_best_model_at_end` thì HF giữ lại checkpoint
+    best (miễn xóa) mà không tốn thêm disk. Không có eval split → tắt (HF crash
+    nếu bật mà thiếu eval_strategy).
+    """
+    if not (has_eval and enabled):
+        return {"load_best_model_at_end": False}
+    return {
+        "load_best_model_at_end": True,
+        "metric_for_best_model": "eval_loss",
+        "greater_is_better": False,
+    }
 
 
 def _assert_no_leak(train_qids, eval_qids, forbidden: set[str] | None) -> None:
@@ -211,10 +258,12 @@ def train_transformer_reranker(
     resume: bool = TRAIN_DEFAULTS["resume"],
     save_steps: int | None = TRAIN_DEFAULTS["save_steps"],
     save_total_limit: int = TRAIN_DEFAULTS["save_total_limit"],
+    best_checkpoint: bool = TRAIN_DEFAULTS["best_checkpoint"],
     gradient_checkpointing: bool = TRAIN_DEFAULTS["gradient_checkpointing"],
     pos_per_question: int | None = TRAIN_DEFAULTS["pos_per_question"],
     neg_hard_per_question: int | None = TRAIN_DEFAULTS["neg_hard_per_question"],
     neg_random_per_question: int | None = TRAIN_DEFAULTS["neg_random_per_question"],
+    pos_per_doc: int | None = TRAIN_DEFAULTS["pos_per_doc"],
     learning_rate: float = TRAIN_DEFAULTS["learning_rate"],
     eval_fraction: float = TRAIN_DEFAULTS["eval_fraction"],
     loss: str = TRAIN_DEFAULTS["loss"],
@@ -248,7 +297,10 @@ def train_transformer_reranker(
         raise RuntimeError("Cài extra ML bằng: uv sync --extra ml") from exc
 
     rows = _load_pairs(pairs_path)
-    rows = _cap_pairs_per_question(rows, pos_per_question, neg_hard_per_question, neg_random_per_question)
+    rows = _cap_pairs_per_question(
+        rows, pos_per_question, neg_hard_per_question, neg_random_per_question,
+        pos_per_doc,
+    )
     if max_train_samples is not None and not use_listwise:
         rows = rows[:max_train_samples]
         if not rows:
@@ -349,6 +401,11 @@ def train_transformer_reranker(
         eval_args = {"eval_strategy": save_args["save_strategy"]}
         if "save_steps" in save_args:
             eval_args["eval_steps"] = save_args["save_steps"]
+    best_args = _best_checkpoint_args(eval_dataset is not None, best_checkpoint)
+    logger.info(
+        "Best-checkpoint=%s (metric=eval_loss, càng thấp càng tốt)",
+        best_args["load_best_model_at_end"],
+    )
     arguments = CrossEncoderTrainingArguments(
         output_dir=str(output_dir),
         num_train_epochs=epochs,
@@ -369,6 +426,7 @@ def train_transformer_reranker(
         remove_unused_columns=False,
         **save_args,
         **eval_args,
+        **best_args,
     )
     trainer = CrossEncoderTrainer(
         model=model,

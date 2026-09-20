@@ -314,6 +314,10 @@ def command_ir_train_transformer(args) -> None:
                 args.save_total_limit, "training.save_total_limit",
                 TRAIN_DEFAULTS["save_total_limit"],
             ),
+            best_checkpoint=False if args.no_best_checkpoint else resolve(
+                None, "training.best_checkpoint",
+                TRAIN_DEFAULTS["best_checkpoint"],
+            ),
             gradient_checkpointing=resolve_flag(
                 args.gradient_checkpointing, "training.gradient_checkpointing",
                 TRAIN_DEFAULTS["gradient_checkpointing"],
@@ -329,6 +333,10 @@ def command_ir_train_transformer(args) -> None:
             neg_random_per_question=resolve(
                 args.neg_random_per_question, "training.neg_random_per_question",
                 TRAIN_DEFAULTS["neg_random_per_question"],
+            ),
+            pos_per_doc=resolve(
+                args.pos_per_doc, "training.pos_per_doc",
+                TRAIN_DEFAULTS["pos_per_doc"],
             ),
             learning_rate=resolve(
                 args.learning_rate, "training.learning_rate", TRAIN_DEFAULTS["learning_rate"]
@@ -1000,6 +1008,12 @@ def build_parser() -> argparse.ArgumentParser:
     transformer.add_argument("--save-steps", type=int)
     transformer.add_argument("--save-total-limit", type=int)
     transformer.add_argument(
+        "--no-best-checkpoint",
+        action="store_true",
+        default=None,
+        help="Tắt giữ checkpoint tốt nhất theo eval-loss (mặc định bật từ 20/09)",
+    )
+    transformer.add_argument(
         "--gradient-checkpointing",
         action="store_true",
         default=None,
@@ -1019,6 +1033,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--neg-random-per-question",
         type=int,
         help="Giữ tối đa N random negative đầu tiên mỗi câu (retrieval_score == 0; coverage 100%%)",
+    )
+    transformer.add_argument(
+        "--pos-per-doc",
+        type=int,
+        help="Dedup positive theo document, giữ N chunk đầu mỗi gold doc (best-first; pos_per_doc=1 = mọi gold doc đều có pos — fix multi-gold vô hình)",
     )
     transformer.add_argument(
         "--learning-rate",

@@ -4,6 +4,7 @@ from legal.training.reranker import (
     LISTWISE_LOSSES,
     TRAIN_DEFAULTS,
     _assert_no_leak,
+    _best_checkpoint_args,
     _cap_pairs_per_question,
     _split_eval,
     _to_bce_rows,
@@ -225,7 +226,8 @@ def test_train_command_resolves_all_defaults(tmp_path):
         output=str(tmp_path / "out"), seed=None, base_model=None, epochs=None,
         max_length=None, batch_size=None, gradient_accumulation=None,
         max_steps=None, max_train_samples=None, resume=None, save_steps=None,
-        save_total_limit=None, gradient_checkpointing=None,
+        save_total_limit=None, no_best_checkpoint=None, pos_per_doc=None,
+        gradient_checkpointing=None,
         pos_per_question=None, neg_hard_per_question=None,
         neg_random_per_question=None, learning_rate=None, eval_fraction=None,
         loss=None, warmup_ratio=None, weight_decay=None, lr_scheduler_type=None,
@@ -280,4 +282,67 @@ def test_split_eval_deterministic_and_disjoint():
     # Fraction 0 → giữ nguyên
     all_train, no_eval = _split_eval(rows, 0.0, 2026)
     assert not no_eval and len(all_train) == 100
+
+
+def test_best_checkpoint_bat_mac_dinh():
+    assert TRAIN_DEFAULTS["best_checkpoint"] is True
+
+
+def test_best_checkpoint_args_co_eval():
+    args = _best_checkpoint_args(has_eval=True, enabled=True)
+    assert args == {
+        "load_best_model_at_end": True,
+        "metric_for_best_model": "eval_loss",
+        "greater_is_better": False,
+    }
+
+
+def test_best_checkpoint_args_tat_khi_opt_out():
+    args = _best_checkpoint_args(has_eval=True, enabled=False)
+    assert args == {"load_best_model_at_end": False}
+
+
+def test_best_checkpoint_args_tat_khi_khong_eval():
+    # Không eval split mà bật load_best là HF crash — phải tắt kể cả enabled.
+    args = _best_checkpoint_args(has_eval=False, enabled=True)
+    assert args == {"load_best_model_at_end": False}
+
+
+def _docrow(qid, doc, label, score=0.5):
+    return {
+        "question_id": qid, "document_id": doc, "label": label,
+        "retrieval_score": score,
+    }
+
+
+def test_pos_per_doc_mac_dinh_none_giu_hanh_vi_cu():
+    assert TRAIN_DEFAULTS["pos_per_doc"] is None
+    rows = [_docrow("q1", "d1", 1), _docrow("q1", "d1", 1), _docrow("q1", "d2", 0, 0.4)]
+    kept = _cap_pairs_per_question(rows, None, None, None, None)
+    assert kept == rows  # early-return, không đụng gì
+
+
+def test_pos_per_doc_1_giu_best_chunk_moi_gold_doc():
+    # Câu multi-gold: doc d2 (gold thứ 2) trước đây vô hình (cap_pos=1 cắt).
+    rows = [
+        _docrow("q1", "d1", 1, 0.9),
+        _docrow("q1", "d1", 1, 0.2),  # chunk phụ cùng doc → cắt
+        _docrow("q1", "d2", 1, 0.7),  # best chunk gold thứ 2 → GIỮ
+        _docrow("q1", "d2", 1, 0.1),  # chunk phụ → cắt
+        _docrow("q1", "d9", 0, 0.5),
+    ]
+    kept = _cap_pairs_per_question(rows, None, None, None, 1)
+    assert [(r["document_id"], r["label"]) for r in kept] == [
+        ("d1", 1), ("d2", 1), ("d9", 0),
+    ]
+
+
+def test_pos_per_doc_ket_hop_pos_per_question_cap_so_doc():
+    rows = [
+        _docrow("q1", "d1", 1, 0.9),
+        _docrow("q1", "d2", 1, 0.7),
+        _docrow("q1", "d9", 0, 0.5),
+    ]
+    kept = _cap_pairs_per_question(rows, 1, None, None, 1)
+    assert [(r["document_id"], r["label"]) for r in kept] == [("d1", 1), ("d9", 0)]
 

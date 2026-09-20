@@ -219,7 +219,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         4,
         False,
         ["data", "out-index", "out-qembs"],
-        "out-pairs-v5",
+        ["out-pairs-v5", "out-qembs"],
     ),
     "train-reranker-v5": (
         # Train trên pairs v5 (inference-window mining) — adapter riêng.
@@ -265,7 +265,7 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         4,
         False,
         ["data", "out-index", "out-qembs"],
-        "out-pairs-v6",
+        ["out-pairs-v6", "out-qembs"],
     ),
     "train-reranker-v6": (
         # Train full multi-pos + full 15 neg (~120k pairs, ~7.5k steps, ~4h):
@@ -311,6 +311,52 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-index", "out-lexical", "out-reranker-v6"],
         None,
     ),
+    "train-reranker-v7": (
+        # v7 = 1 biến duy nhất so với v6: pos sạch (best-chunk-per-gold-doc),
+        # neg giữ nguyên 15. Tái dùng pairs v6 (không mine lại): train caps
+        # pos_per_doc=1 + pos/neg_hard null. Multi-gold (553/7000 câu train,
+        # 30/500 dev) lần đầu được học gold thứ 2+. Gate dev ≥ 0.9457.
+        "ir",
+        (
+            "train-transformer --config configs/production.yaml --loss bce "
+            "--epochs 1.0 --max-steps=-1 "
+            "--pairs artifacts/training_pairs_v6.jsonl "
+            "--output artifacts/models/reranker-v7 "
+            "--pos-per-doc 1 "
+            "--override training.pos_per_question=null "
+            "--override training.neg_hard_per_question=null"
+        ),
+        10,
+        True,
+        ["data", "out-pairs-v6"],
+        "out-reranker-v7",
+    ),
+    "eval-v7": (
+        # Gate v7: chấm adapter v7 trên candidate window — như eval-v6.
+        "ir",
+        (
+            "eval-rerank --config configs/production.yaml --sweep-blend --parallel 2 "
+            "--out artifacts/eval_report_v7.json "
+            "--override reranker.model_path=artifacts/models/reranker-v7"
+        ),
+        4,
+        True,
+        ["data", "out-candidates", "out-reranker-v7"],
+        None,
+    ),
+    "predict-v7": (
+        # Submission v7 (chạy sau khi eval-v7 pass gate): như predict-v6.
+        "ir",
+        (
+            "predict --config configs/production.yaml --parallel 2 "
+            "--override reranker.model_path=artifacts/models/reranker-v7 "
+            "--zip-output submissions/ir/submission_v7.zip"
+        ),
+        8,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-v7"],
+        None,
+    ),
     "score-zeroshot": (
         # Zero-shot bge-reranker-v2-m3 score on candidates — GPU T4.
         # Dùng DataParallel khi 2×T4 (tăng ~1.7× throughput với 200/câu).
@@ -352,7 +398,8 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
 }
 
 # Vong doi tung step: chain = run-chain chay (best end-to-end hien tai);
-# chain-v6 = track thi nghiem duy nhat; qa = Task 2; diagnostic = chay tay.
+# chain-v6 = track full-neg (KILL 19/09: pos-noise); chain-v7 = track hien tai
+# (pos sach + multi-gold); qa = Task 2; diagnostic = chay tay.
 # Track chet (lambda/st/vn/no-rerank) da xoa 19/09 — muon chay lai moi tu history.
 STEP_GROUPS: dict[str, str] = {
     "index-lexical": "chain",
@@ -368,6 +415,10 @@ STEP_GROUPS: dict[str, str] = {
     "train-reranker-v6": "chain-v6",
     "eval-v6": "chain-v6",
     "predict-v6": "chain-v6",
+    # v7: tái dùng pairs v6 (không mine) — train pos-sạch + multi-gold.
+    "train-reranker-v7": "chain-v7",
+    "eval-v7": "chain-v7",
+    "predict-v7": "chain-v7",
     "prepare-sft": "qa",
     "train-generator": "qa",
     "predict-qa": "qa",
@@ -436,6 +487,10 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
         "legalir-out-reranker-v6",
         [ROOT / "artifacts" / "models" / "reranker-v6"],
     ),
+    "out-reranker-v7": (
+        "legalir-out-reranker-v7",
+        [ROOT / "artifacts" / "models" / "reranker-v7"],
+    ),
     "out-qa-generator": ("legalir-out-qa-generator", [ROOT / "artifacts" / "models"]),
     "out-lexical": ("legalir-out-lexical", _lexical_caches()),
     "out-candidates": (
@@ -469,6 +524,7 @@ DATASET_TITLES: dict[str, str] = {
     "out-reranker-v5": "LegalIR reranker v5 (LoRA)",
     "out-pairs-v6": "LegalIR pairs v6 (full-neg)",
     "out-reranker-v6": "LegalIR reranker v6 (LoRA)",
+    "out-reranker-v7": "LegalIR reranker v7 (LoRA)",
     "out-qa-generator": "LegalIR QA generator (LoRA Qwen3-1.7B)",
     "out-lexical": "LegalIR lexical cache",
     "out-candidates": "LegalIR candidates top-40",
@@ -811,9 +867,11 @@ def _check_mounts(mounts: list[str], allow_missing: set[str] | None = None) -> s
                     continue
                 if "403" in error or "Forbidden" in error:
                     die(
-                        f"Dataset {slug} bị từ chối truy cập (403) — account hiện tại "
-                        f"không phải owner. Kiểm tra KAGGLE_USERNAME/KAGGLE_API_TOKEN "
-                        f"trong .env rồi chạy lại."
+                        f"Dataset {slug} bị từ chối truy cập (403) — hoặc account "
+                        f"hiện tại không phải owner (kiểm tra KAGGLE_USERNAME / "
+                        f"KAGGLE_API_TOKEN trong .env), hoặc dataset CHƯA TỪNG "
+                        f"được push (API báo 403 thay vì 404 cho dataset mới) — "
+                        f"trường hợp sau: chạy step producer của nó trước."
                     )
                 die(
                     f"Dataset {slug} chưa tồn tại"
@@ -842,7 +900,12 @@ def _push_step(
             )
     # Không ngoại lệ mount-missing (tách 16/09 gỡ _BOOTSTRAP_STEPS): producer
     # đầu (dump) không mount gì nó push; thiếu mount là thiếu input thật.
-    missing = _check_mounts(mounts or [], set())
+    # Ngoại lệ duy nhất: cache tối ưu (hiện chỉ out-qembs) — chưa có thì step
+    # tự tạo (mine encode + push), không chặn (bug 19/09: dataset mới bị API
+    # báo 403 thay vì 404, die nhầm là sai credentials).
+    # Danh sách cache tối ưu được phép vắng mặt (không phải correctness).
+    optional_mounts = {"out-qembs"}
+    missing = _check_mounts(mounts or [], optional_mounts & set(mounts or []))
     active_mounts = [m for m in (mounts or []) if m not in missing]
     push_kernel(module, args, use_gpu, active_mounts, push_datasets, chain_steps, chain_index)
     return module, args, use_gpu
