@@ -37,6 +37,13 @@ try:
     _hf_logging.disable_progress_bar()
 except ImportError:
     pass  # Trên kernel chưa cài transformers ở bootstrap: env var lo phần còn lại
+# Job chạy qua SUBPROCESS (`/usr/bin/python3 scripts/...`) nên lệnh in-process
+# trên không tới được — chỉ ENV VAR mới lan sang tiến trình con (vụ e1 20/09:
+# embed_ft_probe.py load model trực tiếp, không import legal.rerank nên spam).
+# TQDM_DISABLE=1 (tqdm>=4.66) tắt MỌI thanh tqdm kể cả modeling_utils;
+# HF_HUB_DISABLE_PROGRESS_BARS tắt thanh download model.
+os.environ.setdefault("TQDM_DISABLE", "1")
+os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 
 # ==== GENERATED CONFIG — kaggle_cli.py replace các placeholder (json.dumps) ====
 B64_ZIP = __B64_ZIP__  # type: ignore  # noqa: F821
@@ -377,6 +384,7 @@ def run_job() -> int:
     is_score_zeroshot = bool(ARGS) and ARGS[0] == "score-zeroshot"
     is_mine_pairs = bool(ARGS) and ARGS[0] == "mine-pairs"
     is_eval_rerank = bool(ARGS) and ARGS[0] == "eval-rerank"
+    is_embed_ft = bool(ARGS) and ARGS[0] == "embed-ft-probe"
     is_training = bool(ARGS) and ARGS[0] == "train-transformer"
     if is_migrate:
         # Migration datasets giữa accounts — script độc lập đọc env
@@ -409,6 +417,14 @@ def run_job() -> int:
         command = [
             sys.executable,
             str(PROJECT_DIR / "scripts" / "mine_pairs.py"),
+            *ARGS[1:],
+        ]
+    elif is_embed_ft:
+        # e1 (20/09): probe fine-tune bi-encoder in-domain (trần truy hồi) —
+        # GPU script độc lập, đọc chunks cache + pairs v5, ghi e1_report.json.
+        command = [
+            sys.executable,
+            str(PROJECT_DIR / "scripts" / "embed_ft_probe.py"),
             *ARGS[1:],
         ]
     elif is_training:

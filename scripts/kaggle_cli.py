@@ -1,4 +1,4 @@
-"""Controller local cho Kaggle kernels — mô hình HACKAITHON.
+﻿"""Controller local cho Kaggle kernels — mô hình HACKAITHON.
 
 Chạy lệnh trên Kaggle VM T4 bằng `kaggle kernels push` (kernel_type=script):
 - Source đóng zip → gzip → base64 nhúng vào `kaggle/kernel/kaggle_run.py`
@@ -460,6 +460,40 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-index", "out-lexical"],
         None,
     ),
+    "measure-window-bm25": (
+        # Variant lever 6 (20/09): đo first-stage với word channel = BM25
+        # (chuẩn hoá độ dài dl/avgdl) thay TF-IDF — nhắm vào 7 gold ngoài 250
+        # có cue đầy đủ nhưng bị doc dài lấn át. Cùng window/serve, chỉ đổi
+        # retrieval.word_scoring. Kết quả so với baseline measure-window 20/09:
+        # 0.9723/0.9740/0.9780/0.9847/0.9857. GO nếu recall@40 ≥ 0.9763.
+        "ir",
+        (
+            "evaluate-candidates --config configs/production.yaml "
+            "--questions data/legalir/dev_500.json "
+            "--cutoffs 40,60,80,150,250 --ranks-out artifacts/window_ranks_dev_bm25.json "
+            "--override reranker.type=none --override retrieval.word_scoring=bm25"
+        ),
+        3,
+        False,
+        ["data", "out-index", "out-lexical"],
+        None,
+    ),
+    "embed-ft-probe": (
+        # e1 (20/09): đo xem fine-tune bi-encoder in-domain có nâng TRẦN truy hồi
+        # (window_recall@40/@5 dev, metric BTC-correct) không — trần hiện tại
+        # 0.9723 là của embedder off-the-shelf, chưa bao giờ train. Protocol
+        # capped 3 chunk/doc: so zero-shot vs fine-tuned trên cùng tập chunk.
+        # GO (làm e1-full: re-encode + re-mine + retrain) nếu lift@40 ≥ +1.0.
+        "ir",
+        (
+            "embed-ft-probe --chunks-per-doc 3 --steps 600 --max-pairs 6000 "
+            "--lr 2e-5"
+        ),
+        2,
+        True,
+        ["data", "out-index", "out-pairs-v5"],
+        None,
+    ),
 }
 
 # Vong doi tung step: chain = run-chain chay (best end-to-end hien tai);
@@ -502,6 +536,8 @@ STEP_GROUPS: dict[str, str] = {
     "audit-ir-dev": "diagnostic",
     "migrate-datasets": "diagnostic",
     "measure-window": "diagnostic",
+    "measure-window-bm25": "diagnostic",
+    "embed-ft-probe": "diagnostic",
 }
 
 CHAIN = [name for name, group in STEP_GROUPS.items() if group == "chain"]
@@ -623,6 +659,8 @@ REQUIRED_OUTPUTS: dict[str, tuple[str, ...]] = {
     "score-zeroshot": ("artifacts/reranker_scores.jsonl",),
     "audit-ir-dev": ("artifacts/audit_ltr/report.json",),
     "measure-window": ("artifacts/window_ranks_dev.json",),
+    "measure-window-bm25": ("artifacts/window_ranks_dev_bm25.json",),
+    "embed-ft-probe": ("artifacts/e1_report.json",),
 }
 
 

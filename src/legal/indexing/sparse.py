@@ -30,6 +30,73 @@ def _chunk_texts(chunks: list[Any]) -> list[str]:
     return [f"{chunk.title}\n{chunk.content}".strip() for chunk in chunks]
 
 
+def _fit_bm25_word(
+    texts: list[str],
+    tokenizer: Any,
+    ngram_range: tuple[int, int],
+    max_features: int,
+    k1: float = 1.2,
+    b: float = 0.75,
+) -> tuple[Any, Any, Any, float]:
+    """Fit kênh word dạng BM25 thay TF-IDF (variant lever 6 — 20/09).
+
+    Khác TF-IDF: chuẩn hoá độ dài theo dl/avgdl (b) + saturation tf (k1).
+    Nhắm đúng lỗi "doc dài lấn át" (measure-window 20/09: 7 gold ngoài 250 có
+    cue đầy đủ nhưng bị doc ngắn đá xuống do tfidf cosine thiếu length-norm).
+    Không dùng L2-norm (BM25 tự chuẩn hoá); vocab = CountVectorizer cùng
+    tokenizer/ngram/max_features với kênh word TF-IDF để không tách vocabulary.
+    Trả (count_vectorizer, ma trận BM25 (chunk × feature), doc_len, avgdl).
+    Score query = BM25_matrix @ one-hot(query terms), query terms lấy qua
+    `vectorizer.transform` để ăn cả bigram.
+    """
+    from sklearn.feature_extraction.text import CountVectorizer
+
+    if not k1 > 0:
+        raise ValueError(f"bm25.k1 phải > 0, nhận {k1!r}")
+    if not 0.0 <= b <= 1.0:
+        raise ValueError(f"bm25.b phải trong [0, 1], nhận {b!r}")
+    vectorizer = CountVectorizer(
+        tokenizer=tokenizer,
+        token_pattern=None,
+        lowercase=False,
+        ngram_range=ngram_range,
+        max_features=max_features,
+        min_df=1,
+        dtype=np.float32,
+    )
+    counts = vectorizer.fit_transform(texts).tocsc()  # (n_chunk, n_feat)
+    n_chunk, _ = counts.shape
+    doc_len = np.asarray(counts.sum(axis=1)).reshape(-1).astype(np.float32)
+    avgdl = float(doc_len.mean()) if doc_len.size else 1.0
+    avgdl = max(avgdl, 1e-6)
+    df = np.asarray((counts > 0).sum(axis=0)).reshape(-1).astype(np.float32)
+    idf = np.log1p((n_chunk - df + 0.5) / (df + 0.5)).astype(np.float32)
+    # CSC: mỗi nnz thuộc row counts.indices[i] — không dùng repeat(diff(indptr))
+    # (đó là nnz-per-column, gán nhầm dl giữa các chunk).
+    row_dl = doc_len[counts.indices].astype(np.float32)
+    denom = counts.data + k1 * (1.0 - b + b * (row_dl / avgdl))
+    weighted = counts.copy()
+    weighted.data = (counts.data * (k1 + 1.0) / np.maximum(denom, 1e-6)).astype(np.float32)
+    # nhân idf theo cột (không np.diag — 250k feature sẽ bùng bộ nhớ)
+    weighted = weighted.tocsr().multiply(idf[np.newaxis, :]).tocsc()
+    return vectorizer, weighted, doc_len, avgdl
+
+
+def _score_bm25_query(bm25_matrix: Any, vectorizer: Any, query: str) -> np.ndarray:
+    """Điểm BM25 của từng chunk cho query: tổng cột feature của các term có mặt.
+
+    Dùng `vectorizer.transform([query])` để tách term đúng như lúc fit
+    (tokenizer + ngram [1,2]) — lookup thủ công bằng `tokenize` bỏ sót bigram.
+    Mỗi term tính 1 lần (dedup, qtf=1 — chuẩn cho query ngắn).
+    """
+    q = vectorizer.transform([query])
+    if q.nnz == 0:
+        return np.zeros(bm25_matrix.shape[0], dtype=np.float32)
+    term_ids = np.asarray(sorted(set(q.indices)), dtype=np.int64)
+    return np.asarray(bm25_matrix[:, term_ids].sum(axis=1)).reshape(-1).astype(np.float32)
+
+
+
 def _build_reference_index(document_refs: list[dict[str, set[str]]]) -> dict[str, dict[str, list[int]]]:
     """Inverted index reference → doc indices, giúp score_all chỉ lookup thay vì
     quét regex trên toàn văn bản 8532 lần mỗi query (bottleneck 137s/câu)."""
@@ -125,6 +192,16 @@ class LexicalRetriever:
         self.cache_dir = Path(cache_dir) if cache_dir else None
         self.documents: list[Document] = []
         self.chunks: list[Any] = []
+        # word_scoring: tfidf (champion, mặc định — bit-identical khi flag-off)
+        # | bm25 (lever 6, 20/09 — chuẩn hoá độ dài dl/avgdl + saturation tf).
+        self.word_scoring = str(config.get("word_scoring", "tfidf")).lower()
+        if self.word_scoring not in ("tfidf", "bm25"):
+            raise ValueError(
+                f"retrieval.word_scoring phải là 'tfidf' hoặc 'bm25', nhận {self.word_scoring!r}"
+            )
+        bm25_cfg = config.get("bm25", {}) or {}
+        self.bm25_k1 = float(bm25_cfg.get("k1", 1.2))
+        self.bm25_b = float(bm25_cfg.get("b", 0.75))
         self.word_vectorizer = TfidfVectorizer(
             tokenizer=tokenize,
             token_pattern=None,
@@ -146,6 +223,10 @@ class LexicalRetriever:
         )
         self.word_matrix = None
         self.char_matrix = None
+        # BM25 variant (word_scoring=bm25): count vectorizer + ma trận đã nhân idf.
+        self.bm25_vectorizer = None
+        self.bm25_matrix = None
+        self.bm25_avgdl: float | None = None
         self.chunk_document_indices: np.ndarray | None = None
         self.document_indices: dict[str, int] = {}
         self.reference_index: dict[str, dict[str, list[int]]] = {}
@@ -162,7 +243,22 @@ class LexicalRetriever:
         self.chunk_document_indices = np.asarray(
             [doc_index[chunk.doc_id] for chunk in chunks], dtype=np.int32
         )
-        cache_path = self.cache_dir / f"lexical_{chunks_fingerprint(chunks, 'lexical-v2')}.joblib"
+        # Fingerprint phải chứa mode + tham số BM25 — nếu không cache cũ (tfidf
+        # hoặc bm25 khác k1/b) đè im lặng số mới (cùng class bug fingerprint
+        # 19/09: đổi chunk_selection mà dùng chunk_text cũ).
+        word_ngram = tuple(self.config.get("word_ngram_range", [1, 2]))
+        max_word = int(self.config.get("max_word_features", 250_000))
+        if self.word_scoring == "bm25":
+            lexical_extra = (
+                f"lexical-v3-{self.word_scoring}"
+                f"-k1_{self.bm25_k1}-b_{self.bm25_b}"
+                f"-ngram_{word_ngram[0]}-{word_ngram[1]}-max_{max_word}"
+            )
+        else:
+            lexical_extra = f"lexical-v2-{self.word_scoring}"
+        cache_path = self.cache_dir / (
+            f"lexical_{chunks_fingerprint(chunks, lexical_extra)}.joblib"
+        )
         if cache_path.exists():
             logger.info("Cache lexical hit: %s", cache_path.name)
             cached = joblib.load(cache_path)
@@ -170,13 +266,32 @@ class LexicalRetriever:
             self.char_vectorizer = cached["char_vectorizer"]
             self.word_matrix = cached["word_matrix"]
             self.char_matrix = cached["char_matrix"]
+            self.bm25_vectorizer = cached.get("bm25_vectorizer")
+            self.bm25_matrix = cached.get("bm25_matrix")
+            self.bm25_avgdl = cached.get("bm25_avgdl")
+            if self.word_scoring == "bm25":
+                if self.bm25_matrix is None:
+                    raise RuntimeError(
+                        "Cache lexical thiếu bm25_matrix cho mode bm25 "
+                        f"({cache_path.name}) — xoá cache và fit lại"
+                    )
+                cached_k1 = cached.get("bm25_k1", self.bm25_k1)
+                cached_b = cached.get("bm25_b", self.bm25_b)
+                if abs(float(cached_k1) - self.bm25_k1) > 1e-9 or abs(
+                    float(cached_b) - self.bm25_b
+                ) > 1e-9:
+                    raise RuntimeError(
+                        f"Cache BM25 k1/b ({cached_k1}/{cached_b}) khác config "
+                        f"({self.bm25_k1}/{self.bm25_b}) — xoá cache và fit lại"
+                    )
             self.reference_index = cached["reference_index"]
             self.metadata_index = cached["metadata_index"]
             self.metadata_active = cached["metadata_active"]
             logger.info(
-                "Đã nạp lexical index từ cache (word %s, char %s)",
+                "Đã nạp lexical index từ cache (word %s, char %s, mode %s)",
                 self.word_matrix.shape,
                 self.char_matrix.shape,
+                self.word_scoring,
             )
             return self
         logger.info("Cache lexical miss — fit TF-IDF trên %d chunks", len(chunks))
@@ -185,6 +300,18 @@ class LexicalRetriever:
             self.word_matrix = self.word_vectorizer.fit_transform(texts).tocsc()
         word_features = len(self.word_vectorizer.get_feature_names_out())
         logger.info("Word matrix %s, %d features", self.word_matrix.shape, word_features)
+        if self.word_scoring == "bm25":
+            with stage(logger, f"fit word BM25 ({len(chunks)} chunks)"):
+                self.bm25_vectorizer, self.bm25_matrix, _, avgdl = _fit_bm25_word(
+                    texts,
+                    tokenize,
+                    tuple(self.config.get("word_ngram_range", [1, 2])),
+                    int(self.config.get("max_word_features", 250_000)),
+                    self.bm25_k1,
+                    self.bm25_b,
+                )
+                self.bm25_avgdl = float(avgdl)
+            logger.info("BM25 word matrix %s (avgdl %.1f)", self.bm25_matrix.shape, self.bm25_avgdl)
         with stage(logger, f"fit char TF-IDF ({len(chunks)} chunks)"):
             self.char_matrix = self.char_vectorizer.fit_transform(texts).tocsc()
         char_features = len(self.char_vectorizer.get_feature_names_out())
@@ -222,6 +349,11 @@ class LexicalRetriever:
                         "char_vectorizer": self.char_vectorizer,
                         "word_matrix": self.word_matrix,
                         "char_matrix": self.char_matrix,
+                        "bm25_vectorizer": self.bm25_vectorizer,
+                        "bm25_matrix": self.bm25_matrix,
+                        "bm25_avgdl": self.bm25_avgdl,
+                        "bm25_k1": self.bm25_k1,
+                        "bm25_b": self.bm25_b,
                         "reference_index": self.reference_index,
                         "metadata_index": self.metadata_index,
                         "metadata_active": self.metadata_active,
@@ -238,9 +370,14 @@ class LexicalRetriever:
         return document_scores
 
     def _word_char_chunk_scores(self, query: str) -> tuple[np.ndarray, np.ndarray]:
-        word_query = self.word_vectorizer.transform([query]).T.tocsc()
+        if self.word_scoring == "bm25":
+            if self.bm25_matrix is None:
+                raise RuntimeError("word_scoring=bm25 nhưng chưa fit bm25_matrix")
+            chunk_word = _score_bm25_query(self.bm25_matrix, self.bm25_vectorizer, query)
+        else:
+            word_query = self.word_vectorizer.transform([query]).T.tocsc()
+            chunk_word = np.asarray((self.word_matrix @ word_query).toarray()).reshape(-1)
         char_query = self.char_vectorizer.transform([normalize_text(query)]).T.tocsc()
-        chunk_word = np.asarray((self.word_matrix @ word_query).toarray()).reshape(-1)
         chunk_char = np.asarray((self.char_matrix @ char_query).toarray()).reshape(-1)
         return chunk_word, chunk_char
 
@@ -277,6 +414,14 @@ class LexicalRetriever:
         if self.word_matrix is None or self.char_matrix is None:
             raise RuntimeError("LexicalRetriever chưa được fit")
         chunk_word, chunk_char = self._word_char_chunk_scores(query)
+        if self.word_scoring == "bm25":
+            # BM25 raw (0–50) nuốt char TF-IDF (0–1) nếu cộng trực tiếp.
+            # Chuẩn hoá từng kênh về [0,1] rồi blend theo word/char_weight —
+            # cùng tỉ lệ với doc-level trong ranking.py. TF-IDF giữ cộng raw
+            # để bit-identical champion khi flag-off.
+            word_w = float(self.config.get("word_weight", 0.55))
+            char_w = float(self.config.get("char_weight", 0.35))
+            return word_w * _minmax(chunk_word) + char_w * _minmax(chunk_char)
         return chunk_word + chunk_char
 
     def best_chunk_indices(

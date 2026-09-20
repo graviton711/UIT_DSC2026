@@ -18,11 +18,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import os as _os
 import sys
 import time
 from pathlib import Path
 
 import numpy as np
+
+# Chặn tqdm "Loading weights" khi load model trực tiếp (script chạy subprocess
+# trên kernel — xem kaggle_runtime bootstrap TQDM_DISABLE; đây là phòng thủ local).
+_os.environ.setdefault("TRANSFORMERS_TQDM_DISABLE", "1")
+_os.environ.setdefault("TQDM_DISABLE", "1")
+_os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))

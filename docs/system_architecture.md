@@ -1,6 +1,6 @@
 # Kiến trúc hệ thống
 
-Ngày cập nhật: 2026-09-05.
+Ngày cập nhật: 2026-09-20.
 
 ## 1. Tổng quan
 
@@ -107,7 +107,7 @@ legal.utils  <-  legal.chunking  <-  legal.indexing  <-  legal.retrieval
 
 | File | Trách nhiệm |
 |---|---|
-| `sparse.py` | `LexicalRetriever` — word+char TF-IDF trên chunk, max-pooling về doc; inverted index reference + metadata; cache joblib theo fingerprint |
+| `sparse.py` | `LexicalRetriever` — word+char TF-IDF trên chunk, max-pooling về doc; inverted index reference + metadata; cache joblib theo fingerprint; variant `retrieval.word_scoring=bm25` (kênh word BM25, đo 20/09: FAIL — benchmark §1b-ter) |
 | `dense.py` | `DenseRetriever` (SentenceTransformer+FAISS), `resolve_dense_config`; cache npz theo fingerprint |
 
 Chung fingerprint từ `chunking.load_chunks` → artifact build trên Kaggle copy về local đều tái dùng.
@@ -138,7 +138,7 @@ Chung fingerprint từ `chunking.load_chunks` → artifact build trên Kaggle co
 | `instruction.yaml` | Prompt SFT (câu hỏi đơn) |
 | `rewrite_query.yaml` | Prompt rewrite query (dùng khi cần nâng retrieval) |
 | `llm_fixer.yaml` | Prompt LLM fixer — sibling resolver sau-LTR (MCQ chữ cái + RESPONSE FORMAT `FINAL_ANSWER`; MCQ fixer đã KILL — giữ làm negative result) |
-| `llm_score_pointwise.yaml` | Prompt pointwise score probe — LLM chấm điểm [0,1] từng (query, doc) độc lập, JSON `"score"` (bước 0 lever LLM v2, gate §9 benchmark) |
+| `llm_score_pointwise.yaml` | Prompt pointwise score probe — LLM chấm điểm [0,1] từng (query, doc) độc lập, JSON `"score"`. **Đóng sổ 13/09** (probe rescue MISS 4/24, scorer bão hoà 1.00 — dòng LLM hết lever); giữ làm negative result |
 
 ### `legal.training` — train reranker + SFT
 

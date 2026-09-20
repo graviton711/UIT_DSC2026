@@ -33,6 +33,41 @@
 Kết luận: trần first-stage = **hybrid @40 0.9723**. Candidate_k 40→80 chỉ +0.5.
 Dự địa @5→@40 = **6.86 điểm nằm ở tầng chấm** (reranker đang gặt; LTR gỡ 16/09 — số ~2.0 cũ không còn áp dụng).
 
+### 1b-bis. Window-depth đo lại 20/09 (step `measure-window`, dev 500, RRF first-stage, reranker tắt)
+
+| cutoff | @40 | @60 | @80 | @150 | @250 |
+|---|---|---|---|---|---|
+| window_recall | **0.9723** | 0.9740 | 0.9780 | 0.9847 | **0.9857** |
+| Δ so @40 | — | +0.17 | +0.40 | +1.27 | +1.33 |
+| gold rơi vào dải | — | ~1 | ~2 | ~3.3 | ~0.5 |
+
+Phân bố ~13.8 đơn vị gold đang miss window: **2 ở 41–80 / 3.3 ở 81–150 / 0.5 ở 151–250 / ~7 NGOÀI 250 (≈1.6 điểm thô — trừ 3 đơn vị bất khả thi ⇒ prize addressable ≈1.0, xem mổ bên dưới)**.
+
+**Mổ 10 gold ngoài 250 (20/09, sau khi pull `window_ranks_dev.json`)**: rank chính xác = 4 ở 41–80 / 5 ở 81–150 / 1 ở 151–250 / **10 ngoài 250**. Trong 10 đơn vị ngoài 250:
+- **3 đơn vị BẤT KHẢ THI**: gold doc có `passage` RỖNG trong corpus (`context_288457` Dự thảo Luật BHYT, `context_263763` QCVN 01:2019/BCT, `context_131890` TCVN 8400-24:2014) — không pipeline nào retrieve được. Toàn corpus: **20/8532 doc passage rỗng (0.23%)**; 3 doc trong số đó là gold dev ⇒ **0.6 điểm dev bất khả thi** (trần thật của dev ≤ 0.994).
+- 4 đơn vị có title JSON rỗng (13.2% corpus) nhưng **không phải lỗi index**: `chunking.py:86` đã fallback `title_from_link(link)` ⇒ chunk vẫn mang tên dạng slug (TCVN/QCVN/công văn). Title JSON rỗng chỉ ảnh hưởng doc-level metadata.
+- 7 đơn vị còn lại có nội dung + cue từ vựng trong body nhưng TF-IDF xếp >250 (doc dài/generic: NQ 1211/2016 dài 44k, Luật sửa đổi BLTTHS 2021, luật cư trú…) → lỗi **xếp hạng lexical**, không phải lỗi biểu diễn.
+- 2 ca nghi nhãn sai: `37626` (gold = Luật Cư trú 68/2020 cho câu hỏi mẫu chứng chỉ nghiệp vụ khai hải quan), `60858` (2 gold = TT khung năng lực ngoại ngữ + TT chuẩn kỹ năng CNTT cho câu về Chi cục trưởng Chi cục Thuế).
+
+⇒ **Prize addressable ngoài 250 thật = ~7 đơn vị ≈ 1.0 điểm**. Hướng đề xuất khi đó là BM25/lexical chuẩn hoá độ dài — **đã đo 20/09 và FAIL (§1b-ter)**: BM25 không kéo được đơn vị nào vào window 40, 8/10 vẫn ngoài 250 ⇒ phần prize này chỉ còn sửa được bằng biểu diễn/prior khác (doc-level), không phải bằng chuẩn hoá độ dài.
+
+### 1b-ter. Word channel BM25 (lever 6) — đo 20/09, **FAIL**
+
+Step `measure-window-bm25` (cùng protocol §1b-bis: dev 500, RRF first-stage, reranker tắt; **chỉ** đổi `retrieval.word_scoring=bm25`, k1=1.2/b=0.75, vocab+ngram dùng chung với TF-IDF):
+
+| | @40 | @60 | @80 | @150 | @250 |
+|---|---|---|---|---|---|
+| TF-IDF (baseline) | **0.9723** | 0.9740 | 0.9780 | 0.9847 | 0.9857 |
+| BM25 (thay kênh word) | 0.9713 | 0.9780 | 0.9790 | 0.9827 | 0.9867 |
+| RRF(TF-IDF, BM25) — BM25 làm **kênh phụ** | 0.9723 | 0.9760 | 0.9790 | 0.9827 | 0.9857 |
+
+Diff theo câu (BM25 vs TF-IDF): @40 **fix 0 / regress 1**; @250 fix 2 / regress 1. 2 đơn vị gold ngoài 250 được kéo vào nhưng ở **rank 207 và 245** (sâu hơn window 40 rất nhiều); **8/10** gold ngoài 250 vẫn ngoài 250 (gồm 3 doc `passage` rỗng bất khả thi + 2 ca nghi nhãn sai).
+
+Gate pre-register trong `kaggle_cli.py` (`GO nếu recall@40 ≥ 0.9763`) → **không đạt**. Kết luận: giả thuyết "doc dài lấn át doc ngắn ở kênh lexical" (§1b-bis, ưu tiên #1 ngày 20/09) **không phải nguyên nhân** — length-norm + saturation không dịch được trần @40, và BM25 làm kênh phụ cũng bằng 0 gain. Lever 6 đóng ở **cả hai dạng** (thay thế + bổ sung). Verdict này thay thế dòng "lever #1 = BM25" trong §9.
+
+Kết luận (rule pre-register "rải 100+ → kill"): **window widening KILL** — mở 40→80 tốn 2× rerank chỉ ăn trần +0.4, mở 150 tốn ~4× + phải re-mine/retrain. Prize còn lại lớn nhất (**~1.4 điểm**) nằm ngoài 250 ⇒ chỉ sửa được bằng **biểu diễn truy hồi** (embedder legal / BM25 / query expansion), không phải bằng window hay tầng chấm. Trần cứng hiện tại: **không thứ tự tầng chấm nào vượt được 0.9723** (⇒ 0.96 chỉ có thể đến từ first-stage). *(20/09 tối: nhánh BM25 trong danh sách này đã đo FAIL — §1b-ter; prize >250 thực ≈1.0 điểm sau khi trừ 3 đơn vị bất khả thi.)*
+
+
 ## 2. Dev protocol + tương quan dev↔public
 
 Dev 500 câu tách khỏi train (seed 2026). Tương quan dev→public giữ tốt:
@@ -76,6 +111,7 @@ Dev 500 câu tách khỏi train (seed 2026). Tương quan dev→public giữ t�
 - Re-audit MaxP+RRF chunk_k=3 (2026-08-26): 55 miss = **45 rank_6_20 (82%)** / 9 outside
 - Bản đồ miss honest (OOF booster v3 cross, 02/09): **34/500 = 9 outside / 22 rank_6_20 / 3 rank_21_40**
 - Gold miss có rerank score TB **0.428** vs blocker top-5 **0.623** → bệnh là năng lực phân biệt tầng chấm
+- **Corpus defect (20/09)**: 20/8532 doc có `passage` rỗng (0.23%); **3 doc là gold dev** (`288457` Dự thảo Luật BHYT, `263763` QCVN 01:2019/BCT, `131890` TCVN 8400-24:2014) ⇒ **0.6 điểm dev bất khả thi** — trần thật của dev ≤ **0.994** (chưa trừ nhãn tranh chấp). Cần check luôn corpus QA xem có gold trúng doc rỗng không.
 
 **Taxonomy blockers (30 mẫu review tay):**
 - **A ~27%** label noise BTC (blocker thực sự trả lời được câu hỏi nhưng không gold)
@@ -106,6 +142,7 @@ Dev 500 câu tách khỏi train (seed 2026). Tương quan dev→public giữ t�
 | **Train v5 (inference-window, dense chunks)** | dev **0.9407** | **PASS gate (+0.7 vs 0.9337)**. Kernel eval 19/09 (RRF k=60, adapter reranker-v5): miss-Q 37, fix 18 / regression 4 / still 33 so với champion. In-window missing golds 21 = buried 16 + competitive 5 (toàn near-tie, median gap 0.0042). Buried 27→16: chunk đúng + window đúng đóng 11 ca Bucket C. Tái tính độc lập từ partials khớp 0.9407 tuyệt đối. |
 | **Train v6 (full-neg multi-pos + hardest-hybrid)** | dev **0.9357** | **FAIL — KILL 19/09, root cause 20/09**. Cùng hyperparams/epochs 1.0, 1 biến duy nhất = data (130.837 pairs / 6.424 câu). Train khỏe (loss 1.09→0.35, đủ data 7771×16) nhưng eval-loss phẳng từ step ~3600 (0.47) — overfit nửa sau, thêm epochs vô ích. Dev −0.5 vs v5, private 0.9322 ≈ v5 (+noise). **Nguyên nhân chính (forensics local, n=1500): `cap_pos=null` giữ hết ~5.2 gold-chunk/câu làm positive, trong đó ~4.2 chunk phụ (query-recall 0.71) KHỚP QUERY KÉM HƠN cả top non-gold chunk trong window (0.75, bị gán negative) — model bị dạy upscore boilerplate + downscore chunk khớp hơn → boundary corruption. v5 `cap_pos=1` chỉ giữ best gold-chunk (0.81) nên tránh được. Neg v5/v6 cùng pool (sample uniform 5 vs 15) nên không phải thủ phạm chính; pos_weight auto nên dilution cũng không.** |
 | **Train v7 (per-doc-best pos + multi-gold, BCE)** | dev **0.9407 (= v5 tuyệt đối)** | **HÒA — không submit, chờ v8**. 1 biến duy nhất so với v6: pos từ all-chunks → best-chunk-mỗi-gold-doc (`pos_per_doc=1`, tái dùng pairs v6, 6132 steps ~2.5h nhờ phase-1, best-checkpoint @5600/0.673). Về đúng 0.9407 ⇒ chẩn đoán pos-noise v6 ĐÚNG. Nhưng multi-gold không convert: diff fix/regress v5→v7 trên dev-500 (partials local, RRF recompute khớp kernel) = fix 4 / regress 5, 491 câu đứng im (2 adapter sinh đôi); multi-only 30 câu 0.6778 → 0.6444 (lùi ròng ~1đ). Cơ chế: ~600 pos gold-2 trong 98k rows (0.6%) — signal loãng, gặp 1 lần/epoch, model không học được gì + nhiễu reshuffle. Kết luận: pointwise chạm trần ~0.941 trên 3 recipe data (v5/v6/v7) — muốn qua phải đổi loss (listwise) hoặc tăng liều signal (upsample ×4, RFS-style). |
+| **Train v8-B (upsample multi-gold ×4, RFS-style)** | dev **0.9397** | **FAIL gate 0.943 — thua v7 (0.9407) 0.1**. Kernel eval 20/09 (RRF k=60, adapter reranker-v8, 2×T4 shard, 8.3s/câu): recall 0.9397 / precision 0.1964. Diff v7→v8 (partials local, RRF recompute khớp kernel): **fix 4** (`96878` miss→hit — ca RRF-drop karaoke PCCC; + 3 câu multi-gold 0.5→1.0) / **regress 3** (`31850`, `107590`, `32348`: 1.0→0.0, mất trắng khỏi top-5). Multi-gold 30 câu: 0.6444 → **0.6944 (+5.0)** — cơ chế upsample vào ĐÚNG đích, nhưng 21/22 miss của v7 vẫn miss (không ca nào thuộc window/sibling/buried) và score-shift làm rớt 3 gold đơn → ròng −0.1. `predict-v8` cancel (không submit) → baseline private **0.9311 giữ nguyên**. Cảnh báo protocol: sidecar `candidates_top40.meta.json` thiếu → fingerprint check bị bỏ qua (cùng file window 19/09 cho cả v7/v8 nên so sánh nội bộ vẫn công bằng). |
 
 ### 1c. Drift dev↔public (đo 18/09 — lịch sử submissions)
 
@@ -121,10 +158,11 @@ Dev 500 câu tách khỏi train (seed 2026). Tương quan dev→public giữ t�
 | v5 (adapter mới + fusion) | 0.9407 | 0.9311 (private 2080) | **−0.96** |
 | v6 (full-neg + hardest-hybrid) | 0.9357 | 0.9322 (private 2080) | **−0.35** |
 
-Public ≈ dev + 1 điểm hầu như mọi lần (2 lần gần nhất là −1.17/−0.79 vì public khó hơn ở near-tie). Không phải bug — khi so sánh 2 số phải đọc cùng tập.
-| **BCE-v4 multi-pos (train ST)** | — | KILL 19/09 cùng track lambda (train 0-pos, chưa từng ra số gate) |
+Public ≈ dev + 1 điểm hầu như mọi lần (2 lần gần nhất là −1.17/−0.79 vì public khó hơn ở near-tie). Không phải bug — khi so sánh 2 số phải đọc cùng tập. v7/v8 không submit (không có số test).
 
-## 7. Offline insight hunt — 17/09 (0 GPU, dump dev 500)
+* **BCE-v4 multi-pos (train ST)**: KILL 19/09 cùng track lambda (train 0-pos, chưa từng ra số gate).
+
+## 7. Offline insight hunt — 17/09 (0 GPU, dump dev 500) + headroom 20/09
 
 ### 7a. Miss decomposition (final score, dev 500)
 
@@ -221,6 +259,103 @@ Loại toàn tập — diversity chỉ có hại.
 
 Overall +0.20, multi-gold slice ±0 → không đáng implement.
 
+### 7j. Headroom tầng chấm — đo 20/09 (0 GPU, artifact eval v7/v8)
+
+Script scratch: `artifacts/temp/headroom_analysis.py`, `chunk_answer_check.py`, `precheck_v9.py`, `fusion_sweep.py`.
+
+**Miss bucket (v8, dev 500, từ `v8/eval_scores_part*.json`) — miss 36 câu / 30.17 đơn vị gold:**
+
+| Bucket | gold | điểm dev |
+|---|---|---|
+| trong window 40 nhưng ngoài top-5 | 21 | 4.2 |
+| rank 41–150 | 9 | 1.8 |
+| rank 151–250 | 1 | 0.2 |
+| ngoài 250 | 10 | 2.0 |
+
+single-gold 470 câu = 0.9553 · multi-gold 30 câu = 0.6944 (mất 9.17 đơn vị = 1.83 điểm).
+
+**Trần của mọi rule fusion tĩnh:** oracle theo câu trên 2 kênh sẵn có (rerank × combined) = **0.9573** (v8) ⇒ không tổ hợp tĩnh nào trên window 40 chạm được 0.96, kể cả oracle.
+
+**Trần của "sửa near-tie"** (oracle: trong cụm gap rerank < ε cho gold lên đầu rồi mới RRF):
+
+| ε | v7 (base 0.9407) | v8 (base 0.9397) |
+|---|---|---|
+| 0.002–0.01 | 0.9437 (+0.30) | 0.9437 (+0.40) |
+| 0.02–0.05 | 0.9477 (+0.70) | 0.9477 (+0.80) |
+| 0.10 | 0.9487 (+0.80) | 0.9487 (+0.90) |
+
+Rule tĩnh thực thi được (guard `rerank≥τ`, `rrf+α·rerank`) chỉ +0.2…+0.4 và α/τ tối ưu **lệch giữa v7 và v8** ⇒ dưới mức nhiễu dev; trần oracle +0.9 cũng không đủ mục tiêu.
+
+**RRF-drop:** 5 câu dev rerank xếp gold trong top-5 nhưng RRF đẩy ra ngoài (`29338`, `102220`, `42686`, `38698`, `28660`) ≈ 1.0 điểm mất thuần do fusion.
+
+**Chunk-selection KHÔNG phải bottleneck** (880 gold-doc trong window v8; chunking thật `split_legal_text` 3500/250 so với 5 chunk dense đã chọn):
+
+| Đo | Số |
+|---|---|
+| gold-doc có chunk tốt nhất KHÔNG nằm trong 5 đã chọn | 401/880 |
+| ...nhưng 5 chunk đã chọn yếu hơn <50% overlap của best | **1/880** |
+| 13 ca miss in-window: `selected_max_ov` vs `best_ov` | bằng nhau 10/13 (0.80–1.00); lệch 2 ca (0.64 vs 0.86; 0.67 vs 0.78) |
+
+Doc luật đồng nhất từ vựng (median 10–50 chunk có overlap ≥ nửa best) ⇒ "chunk tốt nhất" gần như luôn nằm trong 5 chunk bất kỳ; tuning `chunk_k`/`chunk_selection` hết đất. *(Audit cũ `chunk_selection_audit.py` cho `covered_in_selected=False` là artifact của việc so 2 kiểu chunking khác nhau — fixed 3500 vs `split_legal_text` — không dùng số đó.)*
+
+**Chẩn đoán (thay §7g bằng số mới):** gold và blocker có overlap query ngang nhau nhưng reranker chấm gold **0.02–0.19** trong khi blocker **0.2–0.99** (`148022`: gold 0.007/0.022 vs blocker 0.176; `167426`: gold 0.0825 vs blocker 0.9955/0.9711). ⇒ Trần của mọi thứ xây trên cặp (query, chunk) — kể cả 568M — đã chạm; tín hiệu phân biệt nằm ở **cấp văn bản** (vintage: BLHS 2015 vs Luật sửa đổi BLTTHS 2021; family: Luật Giáo dục 2019/2005; hierarchy: nghị định hướng dẫn luật; số hiệu/năm/loại). Đây là lever **#1** mới của §9.
+
+### 7k. v9 doc-level LTR — kiểm chứng local XONG 20/09: **FAIL gate, KILL**
+
+Spec §9 queued `ltr-v9`. Thực thi 0 GPU (script `artifacts/temp/v9_{features,row,build,train,grid,sanity,report,final}.py`):
+
+- **Data**: 7000 câu × 40 doc (window v5/v8) → 40 feature/cặp: rank+score 5 kênh, margin so với top-1, doc-side (`parse_link_metadata`: doc_type/doc_number/year/category/title), cross-candidate vs top-1 (title jaccard, same number/type/year, year diff, cờ sua-doi/huong-dan/thay-the, crowd theo type/family), query-side. Label từ `answer`. **Train 6500** (`train_rest.json` = train−dev đúng) → 5-fold GroupKFold chọn params theo **OOF recall@5 (BTC-correct)**; dev 500 held-out chỉ đọc số cuối.
+- **Params**: nhiễu quanh 0.9356 tốt nhất (n=200, leaves=31, lr=0.05, min_child=20).
+- **Kết quả dev (metric BTC-correct, đã validate tái lập baseline 0.9407/0.9397):**
+
+| Setup | v7 dev | v8 dev |
+|---|---|---|
+| baseline rerank×combined | 0.9407 | 0.9397 |
+| LTR-only | 0.9237–0.9263 | — |
+| channels-only + rerank (RRF w=1:1) | 0.9377 (−0.3) | 0.9403 (+0.06) |
+| full + rerank (RRF w=1:1, protocol tự nhiên) | **0.9423 (+0.16)** | **0.9423 (+0.26)** |
+| full + rerank (w=0.5, tune trên dev) | 0.9383 (−0.24) | 0.9493 (+0.96, fix 6/reg 0) |
+| full + rerank (w=0.5, honest half-split) | 0.9373 | **0.9523** |
+
+- **Đọc**: (1) ablation chứng minh gain đến từ feature doc-level (`channels-only` ≈ 0/âm), nhưng cơ chế chỉ cứu **3–5/37 miss-Q** (không phải 21). (2) α-optimal **lệch giữa 2 adapter** (v7 tốt nhất w=1.0, v8 w=0.5 — cùng pattern thread fusion 20/09) ⇒ số max 0.9523 không deploy được lên adapter production (v5≈v7); deploy được chỉ có w=1:1 = **+0.16**. (3) Gate pre-register **dev ≥ 0.9550: KHÔNG ĐẠT** (protocol tự nhiên 0.9423; protocol tune-nhiều-nhất honest 0.9523). ⇒ **KILL v9, không tiêu slot GPU, không submit.**
+- **Bài học protocol**: lần chạy đầu báo 0.9610 là **sai mẫu số** (label y chỉ đánh dấu gold trong window ⇒ recall dùng mẫu số in-window, thổi phồng). Đã sửa toàn bộ sang mẫu số = mọi gold (§1 cảnh báo: metric nội bộ phải tuân `metric-conventions.md`; tái lập baseline trước khi đọc bất kỳ con số LTR nào).
+
+### 7l. Vì sao train "ké" — audit supervision trên pairs thật (20/09, 0 GPU)
+
+Script: `artifacts/temp/pairs_audit6.py`. Proxy = `overlap(query, chunk) = |query_tokens ∩ chunk_tokens| / |query_tokens|` (cùng proxy đã dùng trong forensics v6; không phải điểm reranker). File local: `training_pairs_v{3,4,5,6}.jsonl`.
+
+| Pairs file (dùng bởi) | pairs / câu | pos/câu (med) | neg/câu | pos là header/boilerplate | **NEG > POS tệ nhất** | **NEG > POS tốt nhất** | med overlap best_pos / worst_pos / best_neg |
+|---|---|---|---|---|---|---|---|
+| v3 (champion cũ) | 38.550 / 6.425 | 1 | 5 | 15.5% | 28.3% | 28.3% | 0.81 / 0.81 / 0.75 |
+| v4 (lambda/BCE-v4) | 38.870 / 6.424 | 1 (max 4) | 5 | 15.7% | 45.5% | 42.7% | 0.75 / 0.74 / 0.75 |
+| **v5 (adapter production)** | 38.550 / 6.425 | 1 | 5 | 15.5% | — | 28.3% | 0.81 / 0.81 / 0.75 |
+| **v6 (→ train v6, v7, v8)** | **130.837 / 6.424** | **5 (max 20)** | 15 | 15.7% | **94.3%** | 25.6% | 0.85 / **0.55** / 0.81 |
+
+**Đọc:**
+1. **v6 pairs chứa mâu thuẫn nhãn ở 94.3% câu**: một "positive" (chunk của gold doc, thường là boilerplate giữa doc) có overlap **0.55** trong khi "negative" tốt nhất của chính câu đó là **0.81** ⇒ BCE `pos_weight` bị buộc vừa upscore chunk không khớp vừa downscore chunk khớp hơn → boundary corruption. Đây là số lượng hoá cho chẩn đoán 20/09 ("~4.2/5.2 pos yếu hơn top neg"), và giải thích vì sao **v7 (`pos_per_doc=1`) trả về đúng 0.9407 của v5** — chỉ cần lọc supervision là hết lệch, không cần thêm data/epochs.
+2. **15.5–15.7% positive là chunk header/boilerplate ở mọi version** ("CỘNG HÒA XÃ HỘI… QUỐC HỘI… Số: …") ⇒ luôn có một phần gradient bị tiêu vào việc dạy "trang bìa = liên quan" — nguồn nhiễu cố định của mọi recipe.
+3. **Distribution train ≠ inference**: train (v5) có positive mạnh hơn negative tốt nhất ở 72% câu (0.81 vs 0.75), trong khi inference **153/153** ca miss đều là blocker > gold (§7b). Model được dạy trên bài dễ hơn bài phải làm; còn đúng chỗ khó thì gold và blocker đồng nghĩa từ vựng (§7g: 0.90 vs 0.889).
+4. Hệ quả cho kế hoạch: đổi **recipe data** đã hết đất (v5↔v7 identical; v8 upsample chỉ đổi trade multi-gold +5.0 ↔ rớt 3 gold đơn = ròng −0.1). Chỉ còn một trục chưa thử là **loss** (listwise/rank-based, group = window) — trần đo được từ oracle near-tie ≈ +0.8 dev, vẫn dưới mốc 0.96 cần cho private 0.95.
+
+### 7m. k-NN label propagation từ 7000 câu train — probe + KILL (20/09 tối)
+
+Ý tưởng "từ đầu": dùng 7000 câu train **có nhãn** làm bộ nhớ — vote gold theo hàng xóm của câu query (k-NN trên query embedding, AITeamVN, max_len 1024, normalize). Là cơ chế **duy nhất** có thể chạm cả gold ngoài window. Script: `artifacts/temp/knn_{probe,fuse,run,refine,honest}.py`; embedding cache `artifacts/temp/knn_qembs*.npz`.
+
+**Probe (dev 500, memory = train_rest 6500):**
+- Câu gần-trùng hiếm: median max-sim **0.629**; chỉ 2.8% dev q có hàng xóm ≥0.90 ⇒ dataset không phải duplicate-leakage.
+- Nhưng **gold doc trùng nhiều**: vote union (k=1/5/10/50) chứa gold của **33/51.6/59.6/68.6%** dev q; và phủ **14/26/36/48%** trong số 42 đơn vị gold đang bị miss ⇒ trần lý thuyết **+2.8…+4.0 dev** nếu vote dùng hoàn hảo.
+
+**Thử nghiệm fusion (0 GPU, honest half-split):**
+
+| Biến thể | full-dev | Kết luận |
+|---|---|---|
+| popularity prior toàn train (5 doc) | 0.055 | prior tầm thường không giải thích gì |
+| Vote làm ranker (RRF pipeline×vote, k≤25, w≤2) | 0.870–0.922 | **HẠI nặng** — vote đẩy doc sai lên, đè hit |
+| Vote reorder **chỉ trong window** (3-stream) | 0.9273 (best) | **HẠI** — mọi (k, w) đều < 0.9407 |
+| **Slot-5 injection** (vote support ≥2–3, sim³, k=10–50) | 0.9383–0.9433 | **Honest mean = 0.9407 = baseline** — fix 4/regress 1, nửa A +0.7 / nửa B −0.4 ⇒ nhiễu, KILL |
+
+**Kết luận**: thông tin *có tồn tại* trong nhãn hàng xóm (coverage 36–48% miss) nhưng **độ phân giải không đủ** — vote không tách được gold thật khỏi doc phổ biến cùng chủ đề ở mức câu. Dòng "label propagation" đóng sổ; 0 GPU, không tốn gì. Cùng với §7j/§7k/§7l, toàn bộ lever rẻ của tầng chấm đã được đo và đóng.
+
 ## 8. Sweep N chunk candidate
 
 | N | Retained% | med_pos | med_neg_rank |
@@ -234,27 +369,49 @@ Overall +0.20, multi-gold slice ±0 → không đáng implement.
 
 Chốt `chunk_n = 100`: retained 96.4%, 11 positive chunks/câu cân bằng với 14 negatives.
 
-## 9. Roadmap (2026-09-19 — cập nhật sau offline insight hunt)
+## 9. Roadmap (2026-09-20 — cập nhật sau `measure-window`, BM25 và headroom 0 GPU)
 
-Tái lập reproduce: stack hiện tại deterministic từ data hiện tại (mine lại SHA khớp). Champion 0.9343 thành lịch sử (corpus drift 17–26/08, pairs champion không tái tạo được — xem timeline 14/09). Baseline reproduce được (adopt 19/09): **private 0.9311** (adapter v5 + RRF fusion, dev 0.9407). v6 full-neg private 0.9322 không vượt (+noise) — KILL, baseline giữ nguyên. Cách top-1 (0.96) +2.89.
+Tái lập reproduce: stack hiện tại deterministic từ data hiện tại (mine lại SHA khớp). Champion 0.9343 thành lịch sử (corpus drift 17–26/08, pairs champion không tái tạo được — xem timeline 14/09). Baseline reproduce được (adopt 19/09): **private 0.9311** (adapter v5 + RRF fusion, dev 0.9407). v6 private 0.9322 không vượt — KILL; v7 hòa v5 (0.9407), v8-B 0.9397 — đều không submit; baseline giữ nguyên. Đích private **0.95 ⇒ dev ≈ 0.96** (drift −0.96) = **+1.9 dev** so với v5/v8.
 
-**Lever thực còn lại (thứ tự ưu tiên — cập nhật sau offline insight hunt 17/09):**
+**Lever thực còn lại (thứ tự ưu tiên, cập nhật 20/09 tối):** v9 (doc-level LTR) **KILL — gate 0.9550 không đạt, max deploy được 0.9423 (+0.16)** (§7k). Mọi lever rẻ đã đóng bằng số (fusion tĩnh trần 0.9573 · near-tie tối đa +0.9 · chunk-selection không phải bottleneck · BM25 0 · α/w lệch giữa adapter). Hướng còn lại đều **đắt + trần ≤ +0.8 đã đo**: listwise (trần oracle near-tie), embedder legal (reset cả chain), iterative self-mining (mine lại từ blocker thật — cùng bài toán như v9 nhưng tốn GPU).
 
-| # | Lever | Chi phí | Target | Bằng chứng mới 17/09 |
+| # | Lever | Chi phí | Target | Bằng chứng (17–20/09) |
 |---|---|---|---|---|
 | 1 | **mine v5 + train v5 (inference-window, dense chunks) — XONG 19/09, ADOPT** | ~2h GPU | dev 0.9407 (+0.7), private 0.9311 — baseline mới | eval-v5 pass gate; miss-Q 37 (fix 18/regress 4), buried 27→16 |
 | 2 | **RRF fusion rerank × dense** (thay linear blend) | 0 GPU, ~30' code | 27 miss rank_6_20 — **+2.26 offline (0.9353)** | §7e: dense đưa gold vào top-5 38.9% miss, final/rerank 0% |
 | 3 | **Metadata vào input reranker — header exact-match KILLED 19/09** | 0 GPU audit | audit 21 miss v5: strict-sep 0/21, mềm 1-1-19 (có ca header đẩy sai: query 2023, gold 2008, blocker 2023) | blocker cùng vintage/loại với gold nên exact-match không tách được; chỉ còn biến thể fuzzy chưa bằng chứng |
-| 4 | **iterative self-mining** (mine lại từ blocker thật của adapter mới — tên working cũ, KHÔNG phải chain-v7) | ~10h | 22 miss rank_6_20 | §7c: mine hiện tại chưa từng sinh near-tie (0 neg > pos) |
-| 5 | **Embedder legal-specific** (CATI-AI-vietnamese-legal-v3) | re-index ~30' + retrain | 9 outside — trần first-stage 0.9723 | — |
-| 6 | **BM25 backbone** | Rẻ | 9 outside — chunk 350-3500 chars | — |
-| 7 | **v8-B upsample multi-gold ×4 (RFS-style) → v8-A listwise LambdaNDCG, cùng pairs v6** | ~2.5h + ~3.5h | Multi-gold 1.93đ còn lại dưới v7 + near-tie/buried (BCE chạm trần 0.941 trên 3 recipe) | v7 hòa v5 tuyệt đối (fix 4/regress 5): pos sạch đã đúng nhưng 0.6% signal multi không đủ liều. B test dilution (1 biến sampling), A đổi loss đúng bản chất ranking. Chuẩn mực: RFS (LVIS 2019) + RankT5 (2023); 2026: scaling-law (pointwise hết hơi sớm) + ListNet-109M thắng LLM 4B |
+| 4 | **iterative self-mining** (mine lại từ blocker thật của adapter mới) — backup của #8 | ~10h | 22 miss rank_6_20 | §7c: mine hiện tại chưa từng sinh near-tie (0 neg > pos) |
+| 5 | **Embedder legal-specific** (CATI-AI-vietnamese-legal-v3) | re-index ~30' + retrain | phần semantic của prize ngoài-window (sau mổ 20/09 chỉ còn ~1.0 điểm addressable, 7 đơn vị) | **Hạ ưu tiên 20/09**: 7 đơn vị ngoài 250 CÓ nội dung + cue từ vựng nhưng bị TF-IDF xếp dưới (doc dài/generic) ⇒ lỗi xếp hạng lexical, không phải biểu diễn. Embedder chỉ còn cho ca semantic thật |
+| 6 | **BM25 backbone / lexical chuẩn hoá độ dài** — **ĐO XONG 20/09: FAIL** (§1b-ter) | Rẻ (không re-index GPU) | ~~~1.0 điểm addressable~~ → **0** | `measure-window-bm25`: @40 0.9713 (TF-IDF 0.9723), fix 0/regress 1; BM25 làm **kênh phụ** RRF cũng bằng 0 (0.9723). 8/10 gold ngoài 250 vẫn ngoài (2 vào ở rank 207/245). Giả thuyết "doc dài lấn át" bị bác ⇒ **đóng lever** |
+| 7 | **Listwise LambdaNDCG (cùng pairs v6)** — v8-B upsample ×4 XONG 20/09, FAIL | ~3.5h GPU | Multi-gold + near-tie/buried | **v8-B (20/09): dev 0.9397 < gate 0.943 — KILL**. Cơ chế đúng đích (fix 4: 1 miss + 3 câu multi 0.5→1.0) nhưng regress 3 (1.0→0.0) và 21/22 miss v7 không đổi. **Trần thực hạ 20/09 (§7j): oracle near-tie chỉ +0.8…+0.9** ⇒ listwise xuống #2, chỉ chạy sau khi #8 hết đất |
+| 8 | **Doc-level LTR cross-candidate trên window 40 (v9)** — **KILL 20/09, gate dev ≥ 0.9550 không đạt** (§7k) | 0 GPU train (feature + LightGBM local) | +1.9 dev (đích dev 0.96 / private 0.95) | **Protocol tự nhiên** (train 6500 → dev, RRF 1:1): **0.9423 (+0.16 vs v7)** — đóng. Tune α nhiều nhất trên dev: honest 0.9523 (v8) nhưng α-optimal lệch giữa v7/v8 (cùng pattern thread fusion 20/09) ⇒ không deploy lên production v5. Ablation: gain từ feature doc-level, cơ chế chỉ cứu 3–5/37 miss-Q. |
 
-**Đã loại (kèm bằng chứng):** chunk_selection=dense + LTR-v2, rank-features LTR, hard-negative v4/v5, **v6 full-neg multi-pos + hardest-hybrid (19/09, dev 0.9357 < v5, private ≈ ngang — mật độ neg không phải đòn bẩy)**, **full 2 epochs (13/09, overfit)**, **dense-consensus positives (13/09, micro -0.34)**, **AITeamVN/Vietnamese_Reranker zero-shot (13/09, 0.8153 < bge 0.8453)**, **LLM pointwise probe (13/09, rescue MISS 4/24, scorer bão hòa 1.00 → dòng LLM đóng sổ toàn tập)**, **stage-aware hybrid micro-LoRA (14/09, +0.16 dưới gate)**, **LTR tune 60 trials (14/09, OOF best 0.9387 → public 0.9307: selection bias best-of-60 ≈ +0.8, chỉ adopt lại khi best vượt median + margin trên phân phối data mới)**, FP16+FlashAttention-2, dynamic top-k, query expansion, LLM judge zero-shot, swap-reranker zero-shot, candidate_k 40→80, model ≥ 4B, **family/type diversity selection (17/09, −2.00…−15.33)**, **sibling boost multi-gold (17/09, ±0)**, **near-tie reorder theo year/title/lexical/reference (17/09, ±0 hoặc −)**.
+**Đã loại (kèm bằng chứng):** chunk_selection=dense + LTR-v2, rank-features LTR, hard-negative v4/v5, **v6 full-neg multi-pos + hardest-hybrid (19/09, dev 0.9357 < v5, private ≈ ngang — mật độ neg không phải đòn bẩy)**, **full 2 epochs (13/09, overfit)**, **dense-consensus positives (13/09, micro -0.34)**, **AITeamVN/Vietnamese_Reranker zero-shot (13/09, 0.8153 < bge 0.8453)**, **LLM pointwise probe (13/09, rescue MISS 4/24, scorer bão hòa 1.00 → dòng LLM đóng sổ toàn tập)**, **stage-aware hybrid micro-LoRA (14/09, +0.16 dưới gate)**, **LTR tune 60 trials (14/09, OOF best 0.9387 → public 0.9307: selection bias best-of-60 ≈ +0.8, chỉ adopt lại khi best vượt median + margin trên phân phối data mới)**, FP16+FlashAttention-2, dynamic top-k, query expansion, LLM judge zero-shot, swap-reranker zero-shot, **candidate_k 40→80 (và window widening nói chung — đo depth 20/09: @80 chỉ +0.4 trần với 2× rerank, @150 +1.27 với ~4× + re-mine; ~7 đơn vị gold nằm ngoài 250 ⇒ widening không chạm tới)**, model ≥ 4B, **family/type diversity selection (17/09, −2.00…−15.33)**, **sibling boost multi-gold (17/09, ±0)**, **near-tie reorder theo year/title/lexical/reference (17/09, ±0 hoặc −)**, **BM25 word channel cả 2 dạng — thay thế và kênh phụ (20/09, §1b-ter: @40 0.9713/0.9723 vs 0.9723)**, **tuning `chunk_k`/`chunk_selection` (20/09, §7j: chỉ 1/880 gold-doc mà 5 chunk đã chọn yếu <50% overlap của best — doc luật đồng nhất từ vựng)**, **guard `rerank≥τ` / `rrf+α·rerank` tĩnh (20/09: +0.2…+0.4 nhưng α/τ tối ưu lệch giữa v7 và v8 = nhiễu; trần oracle near-tie +0.9 vẫn dưới đích)**.
 
 **Park (thiếu bằng chứng on-task):** Qwen3-Reranker-0.6B fine-tune — MTEB hơn BGE nhưng 0 số đo VN-legal, DRiLL top-teams 100% BGE, code chưa hỗ trợ (cần scoring head causal-LM + path inference). Pyvi word-seg — gain không tái lập.
 
 **Queued (viết spec trước, chạy khi slot trống):**
+- `v10` — **spec 20/09 tối, ưu tiên #1 sau khi v9 KILL**: sửa đúng 2 bệnh đã lượng hoá (§7l) — *loss pointwise* + *thiếu negative đúng loại blocker*. **Không mở window, không tăng cost rerank.**
+  - **Đổi granularity supervision: chunk → doc (đòn bẩy chính).** Metric BTC chấm ở mức **doc** với partial credit; training hiện chấm ở mức **chunk** với nhãn *suy diễn* từ doc ⇒ sinh ra 94.3% nhóm mâu thuẫn (§7l). Bản sửa: **nhãn là nhãn doc thật (chính xác 100%, không nhiễu)**, group = 40 doc của window, điểm 1 doc = **max/LogSumExp qua các chunk của doc đó** (MaxP trở thành *pooling học được*, gradient chỉ chảy vào chunk tốt nhất) ⇒ hết bệnh nhãn mà không cần heuristic lọc boilerplate.
+  - **Loss**: listwise `lambdaloss` (NDCGLoss2PPScheme) hoặc `listnet`, `eval_at=[5]` — khớp trực tiếp Recall@5; pointwise BCE hiện tại không có khái niệm "trong 40 doc phải xếp gold trên blocker".
+  - **Negative (0 GPU, lấy từ window có sẵn)**: (a) **doc xếp TRÊN gold theo RRF** — biết chắc là blocker thật (§7c: mine cũ 0 neg > pos, inference 153/153 blocker > gold ⇒ đây là mảnh còn thiếu), cap 5/câu; (b) ~3 doc **cùng family/version** với gold (cùng `base_number` / cùng `doc_type` + title jaccard ≥ 0.6) — lớp blocker ~23% taxonomy §4.
+  - **Train**: 1 epoch, hyperparam giữ như v5 (chỉ đổi data-granularity + loss ⇒ quy được nhân quả). Cost ~4h GPU (ngang v6, KHÔNG 2×).
+  - **Gate adopt**: dev (RRF k=60, window 40) ≥ **0.9457** (+0.5 vs v5). Fail → KILL, dừng dòng "sửa tầng chấm".
+  - ~~v11 = window 80~~ — **KILL bằng lý luận kinh tế 20/09 (user)**: 2× cost rerank chỉ mua +0.57 trần và 0 cải thiện chất lượng xếp hạng ⇒ brute-force, không phải lever. Chỉ xét lại nếu có adapter mới vượt trần cũ rõ rệt.
+  - **Kỳ vọng có trần**: oracle near-tie +0.8…+0.9 ⇒ dev tối đa ~0.949–0.950 cho mọi biến thể loss/calibration trên window hiện tại; **0.95 private cần dev ≈ 0.96 > trần fusion tĩnh 0.9573** ⇒ chỉ khả thi nếu đổi hẳn tầng truy hồi (embedder fine-tune, reset chain). Mục tiêu thực tế: **private 0.94 ⇒ dev 0.945–0.950**.
+- `ltr-v9` — **KILL 20/09** (spec + kiểm chứng local XONG): doc-level LTR cross-candidate trên window 40. 5-fold OOF chọn params (OOF tốt nhất 0.9356, n=200/leaves=31/lr=0.05), train full 6500 (`train_rest`), eval dev 500 held-out. Protocol tự nhiên (RRF 1:1 với rerank): **0.9423 vs v7 0.9407 (+0.16) / vs v8 0.9397 (+0.26)** — KHÔNG ĐẠT gate 0.9550. Tune α nhiều nhất trên dev: honest 0.9523 (v8) nhưng α-optimal lệch giữa v7/v8 ⇒ không deploy được lên production. Bằng chứng: benchmark §7k; script `artifacts/temp/v9_*.py`.
+- `e1` — **spec 20/09 tối, ưu tiên #1 (track TẦNG TRUY HỒI, khác chuỗi reranker v5→v10)**: fine-tune **bi-encoder in-domain** để nâng **trần**, không phải xếp hạng lại trong window.
+  - **Căn cứ**: trần tầng chấm 0.9723 = trần của window do **embedder off-the-shelf** tạo (dense-only 0.9682 ≈ hybrid 0.9713 ⇒ lexical gần như không đóng góp trần). Embedder **chưa bao giờ được train**; team 0.94–0.95 gần như chắc chắn thắng ở đây.
+  - **Probe (`embed-ft-probe`, T4×2, ~20–30')**: encode **capped 3 chunk/doc** (25.350 chunk) + 500 dev query → `window_recall@40/@5` **zero-shot**; rồi fine-tune (`CachedMNRL`, LoRA r=16 trên QKV, 6.000 câu `train_rest` từ pairs v5, 600 steps, lr 2e-5) → đo lại **cùng protocol** ⇒ `lift@40`/`lift@5`. Output `artifacts/e1_report.json`.
+  - **Gate**: `lift@40 ≥ +1.0` ⇒ GO e1-full (fine-tune full 6.5k câu → **re-encode toàn corpus 267k chunk** → window mới → re-mine pairs → retrain reranker ≈ 1 ngày GPU). `+0.5…+1.0` ⇒ vẫn GO nhưng ghép thêm lever trần khác (dưới). `< +0.5` ⇒ KILL **e1**, chuyển lever trần kế tiếp trong hàng đợi — **không có nhánh "chốt baseline"**.
+  - **Ràng buộc**: embedder 568M giữ nguyên kiến trúc (chỉ thêm weights train) ⇒ tổng tham số vẫn ~1.14B < 4B.
+  - **Bẫy đã biết**: dev ⊂ train.json ⇒ fine-tune **chỉ trên `train_rest`** (loại dev) như script đã làm; LoRA `add_adapter` fail → fallback full fine-tune (T4 16GB đủ).
+
+- **Hàng đợi lever TRẦN (đo bằng `window_recall@40` dev — metric gate của mọi thay đổi truy hồi; baseline 0.9723):** không có nhánh "chốt baseline", chỉ có thứ tự theo cost/gain.
+  1. `p1` — **pooling doc-level** (0 encode, 0 GPU): MaxP hiện tại vs TopK-mean (k=3) vs LogSumExp-softmax trên chính chunk embeddings sẵn có. Chạy được ngay trên `out-index` bằng 1 step `measure-window` biến thể (thêm `--override retrieval.dense.pooling=...`). Gate: ≥ +0.3 ⇒ adopt (miễn phí).
+  2. `r1` — **multi-embedder fusion**: dense AITeamVN + dense `BAAI/bge-m3` (hoặc e5-large) RRF ở mức doc. Encode corpus bằng model thứ 2 trên T4 (~2h), fuse với dense hiện tại, đo `window_recall@40`. Căn cứ: lexical gần như không đóng góp trần (0.9682 vs 0.9713) ⇒ trần hiện do **một** embedder gánh; 2 embedder bổ trợ nhau là cách rẻ nhất để nâng trần mà không train. Gate: ≥ +0.5 ⇒ adopt + re-mine/retrain. (Chỉ xét sau khi có kết quả e1 để tránh encode dư.)
+  3. `q1` — **query expansion bằng LLM nhỏ** (Qwen3-1.7B, hợp luật <4B): sinh 3–5 biến thể query/entity pháp lý cho 500 dev q, retrieve từng biến thể, RRF union → `window_recall@40`. Nhắm đúng 70% query không có năm/số hiệu (§7g). Gate: ≥ +0.5 ⇒ adopt cho serve (chi phí inference 1.7B × N biến thể/câu).
+  4. `c1` — **retune chunking cho truy hồi** (3500/250 hiện tại chưa từng sweep): thử 1200–2000 char/chunk (doc dài bị pha loãng) — cần re-encode + re-chain, đắt nhất nên để cuối.
 - `train-reranker-full-hybrid` — ô quyết định còn thiếu (full+hybrid-train+hybrid-eval): cùng config `train-reranker` nhưng cần dựng lại nhánh mine hybrid (step `mine-pairs-v3-hybrid` + dataset `out-pairs-hybrid` đã gỡ 16/09 khi dọn chain), output dir + dataset riêng (`reranker-lora-full-hybrid`), max-steps = 1 epoch hybrid pairs, ~2.1h GPU. Eval cùng-config `dump`, gate ≥ 0.9243 (+0.5 vs 0.9197). Pass → thay champion chain; fail → kill hybrid toàn tập. Backing: Gao-2021 LCE (train retriever yếu hơn inference → drop nặng) + HYRR (hybrid-train thắng trên mọi retriever).
 - `train-ltr-tune` — **CHẠY XONG 14/09, KILL public**: best OOF-honest 0.9387 (lambdarank R400 lr 0.03 leaves 31 l2 1.0; xendcg thua A/B) → public 0.9307 (−0.36). Adopt gate cũ (+0.3 vs incumbent) thiếu sót selection bias — policy mới: chỉ adopt khi best vượt **median + margin**. Code + ensemble folds giữ lại, dùng lại khi có phân phối dump mới.
 

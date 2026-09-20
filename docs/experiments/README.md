@@ -6,6 +6,6 @@ hiểu bối cảnh ra quyết định.
 
 | File | Nội dung |
 |---|---|
-| [timeline.md](timeline.md) | Timeline 08/08 → 02/09: mỗi experiment + result + lesson |
+| [timeline.md](timeline.md) | Timeline 08/08 → 20/09: mỗi experiment + result + lesson |
 | [llm-experiment.md](llm-experiment.md) | LLM fixer (MCQ), pointwise probe, gate logic |
 | [migration.md](migration.md) | Account migration event (2026-08-26) |

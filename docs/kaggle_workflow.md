@@ -31,25 +31,34 @@ python scripts/kaggle_cli.py run predict-private   # private 2080 câu → submi
 python scripts/kaggle_cli.py run dump              # gate end-to-end + dump 6 scores/câu cho margin/confuser (file về qua pull-output, không push)
 python scripts/kaggle_cli.py run eval              # chấm adapter production trên candidates có sẵn + quét blend
 python scripts/kaggle_cli.py run score-zeroshot    # đo confusion/re-rerank trên window 200/câu
+python scripts/kaggle_cli.py run measure-window    # first-stage window-depth dev-500 (@40…@250, 0 GPU) — 20/09: widening KILL
+python scripts/kaggle_cli.py run measure-window-bm25   # biến thể retrieval.word_scoring=bm25 — 20/09: FAIL (gate @40 ≥ 0.9763)
 
 # Cách 2: chain tự động (fire-and-forget)
 python scripts/kaggle_cli.py run-chain
 python scripts/kaggle_cli.py run-chain --from retrieve-candidates --to predict-private
 ```
 
-## Track v6 (thí nghiệm duy nhất đang chạy)
+## Trạng thái track (20/09)
 
-Full-neg + hardest-hybrid (mine giữ hết pos + 15 neg, train multi-pos full ~4h):
+Không có train track nào đang chạy. Chain chính = adapter production `reranker-v5` + RRF fusion; baseline private **0.9311**.
 
-```bash
-python scripts/kaggle_cli.py run-chain --chain chain-v6
-```
+| Track | Trạng thái |
+|---|---|
+| v5 | **ADOPT** (dev 0.9407 → private 0.9311) — adapter production |
+| v6 full-neg multi-pos | KILL 19/09 (dev 0.9357, private 0.9322 ≈ ngang; root cause pos-noise) |
+| v7 pos-sạch (`pos_per_doc=1`) | HÒA v5 tuyệt đối (0.9407) — không submit |
+| v8-B upsample multi-gold ×4 | FAIL gate (0.9397) — `predict-v8` cancel |
+| Lever #6 BM25 (first-stage, không phải track) | FAIL 20/09 — đóng lever (benchmark §1b-ter) |
+| **v9 doc-level LTR cross-candidate** | **KILL 20/09** (kiểm chứng local XONG, gate 0.9550 không đạt — max deploy +0.16; benchmark §7k) |
 
-Gate: `eval-v6` dev recall ≥ **0.9457** (+0.5 vs v5 0.9407). Pass → merge thành chain chính (như v5 đã merge 19/09), fail → kill.
+Step `measure-window-bm25` đã chạy xong (artifact `window_ranks_dev_bm25.json` về local); nếu máy còn báo state cũ thì `clear-state`.
 
 ## Track đã chết (giữ trong git history, moi lại khi cần)
 
 - `chain-lambda`/`chain-st` (mine-v4/train-lambda/eval-lambda/predict-lambda/train-bce-v4/eval-bce-v4): train crash / 0-pos, chưa từng ra số gate — cắt 19/09.
+- `chain-v6` (mine-pairs-v6/train-reranker-v6/eval-v6/predict-v6): KILL 19/09 (dev 0.9357 < v5, private 0.9322 ≈ ngang; root cause pos-noise 20/09). Steps giữ lại để reproduce, không nằm trong chain chính.
+- v7/v8 không có chain group riêng: chạy bằng `run mine-pairs-v6`/`train-reranker-v7`/`train-reranker-v8` + `eval-v7`/`eval-v8` (HÒA v5 / FAIL gate) — xem bảng "Trạng thái track".
 - `eval-vn`/`predict-vn`: kill 13/09 (VN zero-shot 0.8153 < bge 0.8453).
 - `eval-no-rerank`/`predict-no-rerank`: số drift đã đóng sổ vào benchmark.
 - Muốn chạy lại: `git log -S '<tên step>' -- scripts/kaggle_cli.py` lấy code cũ.
@@ -97,7 +106,9 @@ Mỗi lần `run <step>`:
 | `train-reranker-v8` | T4×2 | data, out-pairs-v6 | *(hiện tại — upsample multi-gold ×4, RFS-style)* v7 + 1 biến tần suất, BCE → push `out-reranker-v8`. Gate dev ≥ 0.943 + fix multi ròng > 0 |
 | `eval-v8` | T4×2 | data, out-candidates, out-reranker-v8 | *(diagnostic)* Gate v8 → `eval_report_v8.json` (không push) |
 | `predict-v8` | T4×2 | data, out-index, out-lexical, out-reranker-v8 | Submission v8 → `submissions/ir/submission_v8.zip` (chỉ submit khi pass gate) |
-| `measure-window` | CPU | data, out-index, out-lexical | *(diagnostic, 0 GPU)* Đo first-stage sâu dev-500: recall@40/60/80/150/250 + dump top-150 ids → `artifacts/window_ranks_dev.json` (không push, pull về đọc). Quyết track window: golds 41-80 → mở; 100+ → kill |
+| `measure-window` | CPU | data, out-index, out-lexical | *(diagnostic, 0 GPU)* Đo first-stage sâu dev-500: recall@40/60/80/150/250 + dump top-250 ids → `artifacts/window_ranks_dev.json` (không push, pull về đọc). Quyết track window: golds 41-80 → mở; 100+ → kill. **Kết quả 20/09: window widening KILL** |
+| `measure-window-bm25` | CPU | data, out-index, out-lexical | *(diagnostic, 0 GPU)* Cùng lệnh `measure-window` + `--override retrieval.word_scoring=bm25` → `artifacts/window_ranks_dev_bm25.json`. **Chạy xong 20/09: @40 0.9713 vs TF-IDF 0.9723 < gate 0.9763 → FAIL** (benchmark §1b-ter) |
+| `embed-ft-probe` | T4×2 | data, out-index, out-pairs-v5 | *(diagnostic, e1 track truy hồi)* Fine-tune bi-encoder in-domain (LoRA + CachedMNRL, 6.000 câu `train_rest`) rồi đo `window_recall@40/@5` zero-shot vs fine-tuned trên cùng tập chunk capped 3/doc → `artifacts/e1_report.json` (không push). **Gate: lift@40 ≥ +1.0 → GO e1-full** (re-encode + re-mine + retrain); < +0.5 → KILL |
 | `dump` | T4×2 | data, out-index, out-reranker-v5, out-lexical | *(diagnostic)* Gate end-to-end + dump 6 scores×40/câu → `rankings_dev_full.json` (về qua pull-output, không push) |
 | `predict` | T4×2 | data, out-index, out-lexical, out-reranker-v5 | *(diagnostic)* Submission bằng adapter production (`submission.zip`) |
 | `predict-private` | T4×2 | data, out-index, out-lexical, out-reranker-v5 | *(chain chính)* Submission vòng private → `submissions/ir/submission_private.zip` |

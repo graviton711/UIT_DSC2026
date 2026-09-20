@@ -24,6 +24,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "word_weight": 0.55,
         "char_weight": 0.35,
         "reference_weight": 0.10,
+        "word_scoring": "tfidf",
+        "bm25": {"k1": 1.2, "b": 0.75},
         "word_ngram_range": [1, 2],
         "char_ngram_range": [3, 5],
         "max_word_features": 250_000,

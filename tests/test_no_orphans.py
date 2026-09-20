@@ -243,3 +243,15 @@ def test_chain_mounts_match_producers() -> None:
                     f"step {name} mount {mount} chưa step nào push trước đó"
                 )
         pushed.update(pushes)
+
+
+def test_kernel_bootstrap_silences_tqdm_everywhere() -> None:
+    """Bootstrap phải export TQDM_DISABLE + HF_HUB_DISABLE_PROGRESS_BARS.
+
+    Job chạy qua SUBPROCESS nên lệnh in-process (disable_progress_bar) không
+    tới được script con (vụ spam e1 20/09: embed_ft_probe.py load model trực
+    tiếp). Chỉ ENV VAR mới lan sang tiến trình con — thiếu là spam log lại.
+    """
+    runtime_text = (SCRIPTS / "kaggle_runtime.py").read_text(encoding="utf-8")
+    assert 'os.environ.setdefault("TQDM_DISABLE", "1")' in runtime_text
+    assert 'os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")' in runtime_text

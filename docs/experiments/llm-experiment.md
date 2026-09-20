@@ -44,7 +44,7 @@ từng (query, doc) độc lập. Theo đội vô địch VLSP DRiLL 2025.
 - Candidates shuffle seed-fixed (chống attention-decay)
 - Think 1024, sampling model card (0.6/0.95/20/presence 1.5)
 
-**Result:** Chưa có — đang chạy.
+**Result (13/09): FAIL → dòng LLM đóng sổ toàn tập.** Rescue MISS **4/24** vs CONTROL **16/20**; scorer bão hoà **1.00** (chỉ đồng ý ở chỗ model đã thắng) ⇒ theo gate §Gate logic: **KILL**. Bằng chứng: timeline 13/09 + benchmark §5/§9.
 
 ## Gate logic (pre-registered, locked trong `tests/test_llm_score_probe.py`)
 
@@ -59,4 +59,4 @@ từng (query, doc) độc lập. Theo đội vô địch VLSP DRiLL 2025.
 **Nếu ALIVE:** fusion — pointwise score top-20 + collective top-10 → 2 features mới
 vào LTR-v3 → retrain OOF, gate so vs 0.9518.
 
-**Nếu KILL:** chuyển `2-3 epochs train` (3 near-tie) + first-stage bench (9 outside).
+**Nếu KILL:** chuyển `2-3 epochs train` (3 near-tie) + first-stage bench (9 outside). *(Đã làm 19–20/09: 2-epoch KILL vì overfit, window widening KILL, BM25 FAIL — xem benchmark §1b-ter/§7j/§9.)*

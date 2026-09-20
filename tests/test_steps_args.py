@@ -27,6 +27,7 @@ PSEUDO_COMMANDS = {
     "score-zeroshot",
     "mine-pairs",
     "eval-rerank",
+    "embed-ft-probe",
 }
 
 
