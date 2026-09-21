@@ -58,6 +58,11 @@ SLUGS: list[tuple[str, str]] = [
     ("legalir-out-reranker-v8", "LegalIR reranker v8 (LoRA)"),
     ("legalir-out-reranker-v9", "LegalIR reranker v9 (LoRA)"),
     ("legalir-out-reranker-v10", "LegalIR reranker v10 (LoRA)"),
+    ("legalir-out-embed-e1", "LegalIR embedder e1 (merged)"),
+    ("legalir-out-index-e1", "LegalIR out-index e1 (dense)"),
+    ("legalir-out-pairs-e1", "LegalIR pairs e1 (new window)"),
+    ("legalir-out-reranker-e1", "LegalIR reranker e1 (LoRA)"),
+    ("legalir-out-candidates-e1", "LegalIR candidates e1 top-40"),
     ("legalir-out-qembs", "LegalIR query embeddings (train)"),
     ("legalir-out-scores", "LegalIR reranker zero-shot scores"),
 ]
@@ -89,6 +94,11 @@ MARKER: dict[str, str] = {
     "legalir-out-reranker-v8": "reranker-v8/adapter",
     "legalir-out-reranker-v9": "reranker-v9/adapter",
     "legalir-out-reranker-v10": "reranker-v10/adapter",
+    "legalir-out-embed-e1": "model.safetensors",
+    "legalir-out-index-e1": "dense_cache/dense_",
+    "legalir-out-pairs-e1": "training_pairs_e1.jsonl",
+    "legalir-out-reranker-e1": "reranker-e1/adapter",
+    "legalir-out-candidates-e1": "candidates_top40_e1.jsonl",
     "legalir-out-qembs": "qembs_train.npz",
     "legalir-out-scores": "reranker_scores.jsonl",
 }

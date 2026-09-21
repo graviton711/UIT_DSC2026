@@ -43,6 +43,11 @@ def test_slugs_cover_live_datasets() -> None:
         "legalir-out-reranker-v8",
         "legalir-out-reranker-v9",
         "legalir-out-reranker-v10",
+        "legalir-out-embed-e1",
+        "legalir-out-index-e1",
+        "legalir-out-pairs-e1",
+        "legalir-out-reranker-e1",
+        "legalir-out-candidates-e1",
         "legalir-out-qembs",
         "legalir-out-scores",
     }

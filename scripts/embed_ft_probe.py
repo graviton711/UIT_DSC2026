@@ -27,13 +27,20 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser()
     p.add_argument("--chunks-per-doc", type=int, default=3)
     p.add_argument("--steps", type=int, default=600)
-    p.add_argument("--max-pairs", type=int, default=6000)
+    p.add_argument("--epochs", type=float, default=None,
+                   help="e1-full: số epochs (đặt thì bỏ qua --steps, max_steps=-1)")
+    p.add_argument("--max-pairs", type=int, default=6000,
+                   help="0 = lấy hết train_rest (e1-full)")
     p.add_argument("--lr", type=float, default=2e-5)
     p.add_argument("--batch", type=int, default=4)
     p.add_argument("--accum", type=int, default=2)
     p.add_argument("--model", default="AITeamVN/Vietnamese_Embedding_v2")
     p.add_argument("--out", default="artifacts/e1_report.json")
     p.add_argument("--emb-out", default="artifacts/e1_embeddings.npz")
+    p.add_argument("--save-model", default=None,
+                   help="e1-full: merge LoRA vào base + save model plain về dir "
+                   "này (index-dense load như model thường, không cần code mới). "
+                   "None = probe mode, không lưu.")
     return p.parse_args()
 
 
@@ -120,34 +127,87 @@ def main() -> None:
             seen.add(qid)
             anchors.append(str(row["query"]))
             positives.append(str(row["passage"]))
-            if len(anchors) >= args.max_pairs:
+            if args.max_pairs and len(anchors) >= args.max_pairs:
                 break
     print(f"train pairs: {len(anchors)}", flush=True)
 
+    has_adapter = False
     try:
         from peft import LoraConfig
-        model.add_adapter("e1", peft_config=LoraConfig(
+        peft_config = LoraConfig(
             r=16, lora_alpha=32, lora_dropout=0.05,
             target_modules=["query", "key", "value"],
-            task_type="FEATURE_EXTRACTION"))
+            task_type="FEATURE_EXTRACTION")
+        model.add_adapter("e1", peft_config=peft_config)
         model.set_adapter("e1")
+        has_adapter = True
         print("LoRA adapter bật", flush=True)
-    except Exception as exc:  # noqa: BLE001 — T4 16GB đủ full fine-tune
+        if args.save_model:
+            # Fail-fast phút 5 (không phải giờ 5): merge handle phải tồn tại
+            # TRƯỚC khi đốt giờ train — underlying là peft PeftModel.
+            hf = model[0].auto_model
+            if not hasattr(hf, "merge_and_unload"):
+                raise RuntimeError(
+                    f"underlying {type(hf).__name__} không có merge_and_unload — "
+                    "không save được model merged, dừng sớm")
+            print("merge handle OK (save-verify sau train)", flush=True)
+    except Exception as exc:  # raise lại SystemExit bên dưới nếu cần save
         print(f"add_adapter fail ({exc}) → full fine-tune", flush=True)
+        if args.save_model and not has_adapter:
+            raise SystemExit(
+                "LỖI: --save-model cần LoRA (merge được) — add_adapter fail nên "
+                "không có gì để merge, dừng thay vì lưu model nửa vời") from exc
 
     model.train()
     ds = Dataset.from_dict({"anchor": anchors, "positive": positives})
     loss = CachedMultipleNegativesRankingLoss(model, mini_batch_size=args.batch)
     bf16 = torch.cuda.get_device_capability(0)[0] >= 8
-    train_args = SentenceTransformerTrainingArguments(
-        output_dir="artifacts/e1_ckpt", max_steps=args.steps,
-        per_device_train_batch_size=args.batch, gradient_accumulation_steps=args.accum,
-        learning_rate=args.lr, warmup_ratio=0.1, bf16=bf16, fp16=not bf16,
-        logging_steps=50, report_to=[], save_strategy="no", seed=2026)
+    if args.epochs:
+        train_args = SentenceTransformerTrainingArguments(
+            output_dir="artifacts/e1_ckpt", num_train_epochs=args.epochs,
+            per_device_train_batch_size=args.batch, gradient_accumulation_steps=args.accum,
+            learning_rate=args.lr, warmup_ratio=0.1, bf16=bf16, fp16=not bf16,
+            logging_steps=50, report_to=[], save_strategy="no", seed=2026)
+    else:
+        train_args = SentenceTransformerTrainingArguments(
+            output_dir="artifacts/e1_ckpt", max_steps=args.steps,
+            per_device_train_batch_size=args.batch, gradient_accumulation_steps=args.accum,
+            learning_rate=args.lr, warmup_ratio=0.1, bf16=bf16, fp16=not bf16,
+            logging_steps=50, report_to=[], save_strategy="no", seed=2026)
     trainer = SentenceTransformerTrainer(model=model, args=train_args, train_dataset=ds, loss=loss)
     trainer.train()
     model.eval()
     print(f"[{time.time()-t0:.0f}s] fine-tune xong", flush=True)
+
+    if args.save_model:
+        # Merge LoRA vào base → model plain (index-dense load như model
+        # thường qua --override retrieval.dense.model, KHÔNG cần code mới).
+        # Verify reload: encode mẫu trước/sau, lệch > 1e-3 là die.
+        from sentence_transformers import SentenceTransformer as _ST
+        probe_texts = (anchors[:10] + positives[:10])[:20]
+        before = np.asarray(model.encode(
+            probe_texts, batch_size=8, normalize_embeddings=True,
+            show_progress_bar=False, convert_to_numpy=True), dtype=np.float32)
+        model[0].auto_model = model[0].auto_model.merge_and_unload()
+        out_dir = Path(args.save_model)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        model.save_pretrained(str(out_dir))
+        (out_dir / "adapter_info.json").write_text(json.dumps({
+            "base_model": args.model, "merged": True, "epochs": args.epochs,
+            "steps": args.steps, "lr": args.lr,
+        }, indent=2), encoding="utf-8")
+        reloaded = _ST(str(out_dir), device="cpu", trust_remote_code=True)
+        after = np.asarray(reloaded.encode(
+            probe_texts, batch_size=8, normalize_embeddings=True,
+            show_progress_bar=False, convert_to_numpy=True), dtype=np.float32)
+        drift = float(np.abs(before - after).max())
+        print(f"merge-save-verify: drift={drift:.2e} (ngưỡng 1e-3)", flush=True)
+        if drift > 1e-3:
+            raise SystemExit(f"LỖI: model merged lệch {drift:.2e} — không push rác")
+        del reloaded, trainer
+        import gc
+        gc.collect()
+        print(f"model merged → {out_dir}", flush=True)
 
     ft_c = encode(model, chunks, 768, 16)
     ft_q = encode(model, q_texts, 256, 32)

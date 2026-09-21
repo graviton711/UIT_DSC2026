@@ -509,6 +509,109 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-index", "out-lexical", "out-reranker-v10"],
         None,
     ),
+    "embed-train-full": (
+        # e1-full pha 1: cùng recipe probe (CachedMNRL + LoRA r16 QKV, lr 2e-5,
+        # chỉ train_rest) scale full 6.5k pairs (--max-pairs 0), 2 epochs,
+        # SAVE model merged (verify reload drift ≤1e-3, die nếu lệch) → push
+        # out-embed-e1. Vẫn chạy đo lift probe (report) — xác nhận trước khi
+        # đốt các pha sau. ~1-3h GPU.
+        "ir",
+        (
+            "embed-ft-probe --max-pairs 0 --epochs 2.0 --lr 2e-5 "
+            "--save-model artifacts/models/embed-e1"
+        ),
+        10,
+        True,
+        ["data", "out-index", "out-pairs-v5"],
+        "out-embed-e1",
+    ),
+    "index-dense-e1": (
+        # e1-full pha 2: re-encode 267k chunk bằng model merged, batch 64
+        # đường production (KHÔNG đường encode batch-16 của probe — bài học
+        # 21/09). Model load như thường qua override (merged plain, khỏi code
+        # mới). Đo throughput 10' trước khi commit ngày GPU.
+        "ir",
+        (
+            "index-dense --config configs/production.yaml "
+            "--override retrieval.dense.model=artifacts/models/embed-e1"
+        ),
+        6,
+        True,
+        ["data", "out-lexical", "out-embed-e1"],
+        "out-index-e1",
+    ),
+    "mine-pairs-e1": (
+        # e1-full pha 3: mine inference-window (recipe v6: hybrid 15/0, caps
+        # null) trên index MỚI → push out-pairs-e1. BẮT BUỘC override model
+        # sang embed-e1 cho cả candidate lẫn qembs-encode (model base cũ đầu
+        # độc mine). KHÔNG mount out-qembs cũ; encode fresh, không push đè
+        # cache chung (push list chỉ out-pairs-e1).
+        "ir",
+        (
+            "mine-negatives --config configs/production.yaml "
+            "--use-hybrid-candidates --inference-window "
+            "--negatives 15 --random 0 "
+            "--neg-min-rank 1 "
+            "--out artifacts/training_pairs_e1.jsonl "
+            "--override training.cap_pos=null --override training.cap_hard=null "
+            "--override retrieval.dense.model=artifacts/models/embed-e1"
+        ),
+        4,
+        False,
+        ["data", "out-index-e1", "out-embed-e1"],
+        ["out-pairs-e1"],
+    ),
+    "train-reranker-e1": (
+        # e1-full pha 4: retrain recipe v9 đã chứng minh (lambdaloss chunk +
+        # pos_per_doc=1, batch 1 + accum 2 + GC + save 400) trên pairs MỚI —
+        # KHÔNG v10a (đã KILL). Gate như v9.
+        "ir",
+        (
+            "train-transformer --config configs/production.yaml --loss lambdaloss "
+            "--epochs 1.0 --max-steps=-1 "
+            "--pairs artifacts/training_pairs_e1.jsonl "
+            "--output artifacts/models/reranker-e1 "
+            "--pos-per-doc 1 --batch-size 1 --gradient-accumulation 2 "
+            "--gradient-checkpointing --save-steps 400 "
+            "--override training.pos_per_question=null "
+            "--override training.neg_hard_per_question=null"
+        ),
+        10,
+        True,
+        ["data", "out-pairs-e1"],
+        "out-reranker-e1",
+    ),
+    "retrieve-candidates-e1": (
+        # e1-full pha 5: build window MỚI (query encode bằng embed-e1 —
+        # override model, mount adapter — + lexical cũ, RRF k=60) → push
+        # out-candidates-e1 (+sidecar fingerprint tự động, vá lỗ provenance
+        # eval-v10). Không push out-qembs (qembs encoder mới, local only).
+        "ir",
+        (
+            "retrieve-candidates --config configs/production.yaml --parallel 2 "
+            "--out artifacts/candidates_top40_e1.jsonl "
+            "--override retrieval.dense.model=artifacts/models/embed-e1"
+        ),
+        4,
+        True,
+        ["data", "out-index-e1", "out-lexical", "out-embed-e1"],
+        ["out-candidates-e1"],
+    ),
+    "eval-e1": (
+        # e1-full pha 6 (diagnostic): gate end-to-end dev ≥ 0.9457 trên window
+        # mới → eval_report_e1.json (không push). Fail → KILL e1.
+        "ir",
+        (
+            "eval-rerank --config configs/production.yaml --sweep-blend --parallel 2 "
+            "--out artifacts/eval_report_e1.json "
+            "--candidates artifacts/candidates_top40_e1.jsonl "
+            "--override reranker.model_path=artifacts/models/reranker-e1"
+        ),
+        4,
+        True,
+        ["data", "out-candidates-e1", "out-reranker-e1"],
+        None,
+    ),
     "score-zeroshot": (
         # Zero-shot bge-reranker-v2-m3 score on candidates — GPU T4.
         # Dùng DataParallel khi 2×T4 (tăng ~1.7× throughput với 200/câu).
@@ -638,6 +741,14 @@ STEP_GROUPS: dict[str, str] = {
     "train-reranker-v10": "chain-v10",
     "eval-v10": "chain-v10",
     "predict-v10": "chain-v10",
+    # e1-full: embedder fine-tune full-cycle (train → re-encode → mine →
+    # retrain → retrieve → eval trên window mới).
+    "embed-train-full": "chain-e1",
+    "index-dense-e1": "chain-e1",
+    "mine-pairs-e1": "chain-e1",
+    "train-reranker-e1": "chain-e1",
+    "retrieve-candidates-e1": "chain-e1",
+    "eval-e1": "chain-e1",
     "prepare-sft": "qa",
     "train-generator": "qa",
     "predict-qa": "qa",
@@ -725,6 +836,30 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
         "legalir-out-reranker-v10",
         [ROOT / "artifacts" / "models" / "reranker-v10"],
     ),
+    # e1-full: embedder + index/pairs/reranker/candidates trên window mới.
+    "out-embed-e1": (
+        "legalir-out-embed-e1",
+        [ROOT / "artifacts" / "models" / "embed-e1"],
+    ),
+    "out-index-e1": (
+        "legalir-out-index-e1",
+        [ROOT / "artifacts" / "dense_cache"],
+    ),
+    "out-pairs-e1": (
+        "legalir-out-pairs-e1",
+        [ROOT / "artifacts" / "training_pairs_e1.jsonl"],
+    ),
+    "out-reranker-e1": (
+        "legalir-out-reranker-e1",
+        [ROOT / "artifacts" / "models" / "reranker-e1"],
+    ),
+    "out-candidates-e1": (
+        "legalir-out-candidates-e1",
+        [
+            ROOT / "artifacts" / "candidates_top40_e1.jsonl",
+            ROOT / "artifacts" / "candidates_top40_e1.meta.json",
+        ],
+    ),
     "out-qa-generator": ("legalir-out-qa-generator", [ROOT / "artifacts" / "models"]),
     "out-lexical": ("legalir-out-lexical", _lexical_caches()),
     "out-candidates": (
@@ -762,6 +897,11 @@ DATASET_TITLES: dict[str, str] = {
     "out-reranker-v8": "LegalIR reranker v8 (LoRA)",
     "out-reranker-v9": "LegalIR reranker v9 (LoRA)",
     "out-reranker-v10": "LegalIR reranker v10 (LoRA)",
+    "out-embed-e1": "LegalIR embedder e1 (merged)",
+    "out-index-e1": "LegalIR out-index e1 (dense)",
+    "out-pairs-e1": "LegalIR pairs e1 (new window)",
+    "out-reranker-e1": "LegalIR reranker e1 (LoRA)",
+    "out-candidates-e1": "LegalIR candidates e1 top-40",
     "out-qa-generator": "LegalIR QA generator (LoRA Qwen3-1.7B)",
     "out-lexical": "LegalIR lexical cache",
     "out-candidates": "LegalIR candidates top-40",

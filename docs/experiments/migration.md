@@ -16,7 +16,8 @@ trên Kaggle — không upload lại qua mạng nhà.
 Scope mở rộng 4 → **13 slugs IR còn sống** (script `kaggle_migrate.py` đã fix:
 thêm candidates, pairs-v5/v6, reranker-v5..v9, qembs, scores; titles khớp
 `DATASET_TITLES`; bỏ retired/Task-2/baseline-cũ có ghi rõ): `test_migrate.py`
-khóa coverage/marker/title.
+khóa coverage/marker/title. Round 3 (21/09, chain-e1): +6 slugs
+(reranker-v10 + embed/index/pairs/reranker/candidates-e1) → **19 slugs**.
 
 Khác Round 1:
 - **`KAGGLE_USERNAME` bắt buộc** nếu acc đích mới tinh (chưa có dataset nào —

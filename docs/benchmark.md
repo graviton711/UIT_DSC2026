@@ -360,6 +360,16 @@ Script: `artifacts/temp/pairs_audit6.py`. Proxy = `overlap(query, chunk) = |quer
 
 **Kết luận**: thông tin *có tồn tại* trong nhãn hàng xóm (coverage 36–48% miss) nhưng **độ phân giải không đủ** — vote không tách được gold thật khỏi doc phổ biến cùng chủ đề ở mức câu. Dòng "label propagation" đóng sổ; 0 GPU, không tốn gì. Cùng với §7j/§7k/§7l, toàn bộ lever rẻ của tầng chấm đã được đo và đóng.
 
+### 7n. v10a post-mortem — diff v9→v10a (21/09, 0 GPU, recompute từ partials khớp kernel tuyệt đối)
+
+Fix 1 / regress 2, multi 0.6944→0.6778 (net −0.1 dev, McNemar n.s.):
+- Fix: `78006` 0→1.0 (v10a sửa lại đúng ca v9 đã phá — best-chunk gold ở vị trí 4/5, train cap-3 chưa từng thấy mà max-pool vẫn cứu được: cơ chế MIL hoạt động 1 lần).
+- Regress: `102220` 0.5→0 (phá đúng ca multi v9 đã cứu), `107590` 1.0→0 (đảo hit/miss qua 4 runs v7→v8→v9→v10a — near-tie нестабиль, nhiễu thuần).
+- **Cap-3 artifact bị bác bỏ:** 2 câu broke đều có gold-chunk tốt nhất ở vị trí 0 (train thấy rõ mà vẫn rớt); toàn window chỉ 10.9% gold-doc có best-chunk ở vị trí 3–4.
+- Taxonomy 19 golds miss trong window (v9): fusion-flip 1 (`28660` rerank #1 → RRF #6), near-tie ~7 (gap ≤0.013, có hòa tuyệt đối `32348`), confident-sai ~11 theo tín hiệu text (blocker khớp hơn/hòa) — đáp án nằm ở scope văn bản, text không chứa.
+- 18 câu / 20 golds ngoài window: 4 ở hạng 41–80 (cứu được nhưng 2× cost đổi +0.4 — kill kinh tế), 6 ở 81–250, 10 ngoài 250 (chỉ e1 với tới; simulation đã chứng minh 3 golds 2500+→top-40 convert được).
+- Kết luận: churn 1v2 không pattern, nghi phạm số 1 trắng án → KILL xác nhận, không retry cap-5 (đốt ~2× GPU đuổi nhiễu là sai kinh tế). Partials: `artifacts/v{9,10}/eval_scores_part*.json`; script diff: `artifacts/temp/diff_v7_v8.py` (tái dùng logic RRF).
+
 ## 8. Sweep N chunk candidate
 
 | N | Retained% | med_pos | med_neg_rank |
@@ -395,7 +405,7 @@ Tái lập reproduce: stack hiện tại deterministic từ data hiện tại (m
 **Park (thiếu bằng chứng on-task):** Qwen3-Reranker-0.6B fine-tune — MTEB hơn BGE nhưng 0 số đo VN-legal, DRiLL top-teams 100% BGE, code chưa hỗ trợ (cần scoring head causal-LM + path inference). Pyvi word-seg — gain không tái lập.
 
 **Queued (viết spec trước, chạy khi slot trống):**
-- `v10` — **spec 20/09 tối, ưu tiên #1 sau khi v9-LTR KILL** (KHÁC chain-v9 listwise đã chạy 0.9437): sửa đúng 2 bệnh đã lượng hoá (§7l) — *loss pointwise* + *thiếu negative đúng loại blocker*. **Không mở window, không tăng cost rerank.** Quyết 21/09: **tách 2 bước** (base rate qua gate thấp — thiết kế cho thất bại có thông tin, không lặp sai lầm gộp-biến của v6):
+- `v10` — **spec 20/09 tối, đã CHẠY 21/09 → FAIL gate, KILL cả dòng** (KHÁC chain-v9 listwise 0.9437): sửa đúng 2 bệnh đã lượng hoá (§7l) — *loss pointwise* + *thiếu negative đúng loại blocker*. **Không mở window, không tăng cost rerank.** Quyết 21/09: **tách 2 bước** (base rate qua gate thấp — thiết kế cho thất bại có thông tin, không lặp sai lầm gộp-biến của v6):
   - **`v10a` (CHẠY XONG 21/09, chain-v10): FAIL gate → KILL cả dòng "sửa tầng chấm" (kèm v10b).** Dev **0.9427** (+0.2 vs v5, −0.1 vs v9): nhãn doc + max-pool, neg CŨ, KHÔNG mine (regroup pairs v6; custom `compute_loss`, train chunk/doc cap 3; hyperparam = v9). Giả thuyết MIL bị bác bỏ đúng hướng dự liệu — nhãn doc thật không thắng chunk + lambda. Tầng chấm vắt kiệt (v5→v9→v10a loanh quanh nhiễu). predict-v10 chain tự push nhưng cancel submit.
   - ~~**`v10b` (sau v10a): + blocker-negs + mine-pairs-v10 mới**~~ — **CANCEL 21/09**: nền doc-level đã thua, đắp blocker-negs không cứu được.
   - **Đổi granularity supervision: chunk → doc (đòn bẩy chính).** Metric BTC chấm ở mức **doc** với partial credit; training hiện chấm ở mức **chunk** với nhãn *suy diễn* từ doc ⇒ sinh ra 94.3% nhóm mâu thuẫn (§7l). Bản sửa: **nhãn là nhãn doc thật (chính xác 100%, không nhiễu)**, group = 40 doc của window, điểm 1 doc = **max/LogSumExp qua các chunk của doc đó** (MaxP trở thành *pooling học được*, gradient chỉ chảy vào chunk tốt nhất) ⇒ hết bệnh nhãn mà không cần heuristic lọc boilerplate.
@@ -412,6 +422,12 @@ Tái lập reproduce: stack hiện tại deterministic từ data hiện tại (m
   - **Gate**: `lift@40 ≥ +1.0` ⇒ GO e1-full (fine-tune full 6.5k câu → **re-encode toàn corpus 267k chunk** → window mới → re-mine pairs → retrain reranker ≈ 1 ngày GPU). `+0.5…+1.0` ⇒ vẫn GO nhưng ghép thêm lever trần khác (dưới). `< +0.5` ⇒ KILL **e1**, chuyển lever trần kế tiếp trong hàng đợi — **không có nhánh "chốt baseline"**.
   - **Ràng buộc**: embedder 568M giữ nguyên kiến trúc (chỉ thêm weights train) ⇒ tổng tham số vẫn ~1.14B < 4B.
   - **Bẫy đã biết**: dev ⊂ train.json ⇒ fine-tune **chỉ trên `train_rest`** (loại dev) như script đã làm; LoRA `add_adapter` fail → fallback full fine-tune (T4 16GB đủ).
+  - **e1-full (implement 21/09, chain-e1 — đường duy nhất còn lại sau khi tầng chấm đóng sổ):** probe chứng minh lift (+15.2 @40, transfer +0.3) nhưng probe ≠ full (encode batch 16, không save adapter — bài học 21/09: re-encode 267k bằng đường probe ≈ 10h).
+    - **Train:** cùng recipe probe (CachedMNRL + LoRA r16 QKV, lr 2e-5, chỉ `train_rest`) scale full 6.5k pairs, **2 epochs**, **save adapter** → dataset `out-embed-e1` (~1–3h GPU).
+    - **Re-encode:** `index-dense` load adapter fine-tune, encode 267k chunk **batch 64** (đường production, KHÔNG đường encode của probe) → `out-index-e1`. Đo throughput 10 phút trước khi commit ngày GPU.
+    - **Mine/train/eval trên window mới:** `mine-pairs-e1` (KHÔNG mount `out-qembs` cũ — qembs encoder cũ đầu độc mine; encode fresh, không push đè cache chung) → `train-reranker-e1` (recipe v9 lambdaloss chunk-level đã chứng minh, KHÔNG v10a) → `retrieve-candidates-e1` → `eval-e1`.
+    - **Gate end-to-end:** dev (RRF k=60, window 40 mới) ≥ **0.9457** (cùng bar tầng chấm — window +0.3 phải convert ≥ +0.2 end-to-end). Fail → KILL e1, private 0.9324 v9 là đích cuối.
+    - **Cost:** ~8–12h GPU nối tiếp 6 steps (không song song được) — có thể tràn 2 session; mỗi step persist thành dataset nên chết đâu chạy lại đó. Book quota 1 ngày+ trên acc mới trước khi bấm.
   - **KQ probe 21/09: lift@40 +15.2 (+20.7 @5)** — 0.670→0.822 dense-only capped-3. Nhưng **transfer sang hybrid production chỉ +0.3** (offline simulation 0 GPU, RRF lexical + dense-mới = **0.9753** vs 0.9723; khớp tuyệt đối 2 đầu 0.822/0.9723 ⇒ pipeline đo đáng tin): dense mới cứu đúng 3 golds từ hạng 2500+ về top-40, rời rạc với bucket listwise. **Quyết định: CHƯA GO full-cycle** (~5-6h GPU + xáo pipeline lấy +0.2 private là đắt) — làm sau listwise, stack cộng dồn khi cần 0.95.
 
 - **Hàng đợi lever TRẦN (đo bằng `window_recall@40` dev — metric gate của mọi thay đổi truy hồi; baseline 0.9723):** không có nhánh "chốt baseline", chỉ có thứ tự theo cost/gain.

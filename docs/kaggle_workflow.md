@@ -53,6 +53,7 @@ Không có train track nào đang chạy. Chain chính = adapter production `rer
 | **v9-LTR doc-level (local, KHÁC chain-v9)** | **KILL 20/09** (kiểm chứng local XONG, gate 0.9550 không đạt — max deploy +0.16; benchmark §7k) |
 | **v9 listwise LambdaNDCG (chain-v9, GPU)** | dev **0.9437** (+0.3, fix 6/regress 3, multi +1.5) — trượt gate dev sít sao nhưng **private 0.9324 (+0.13 vs v5) = CHAMPION mới 21/09**, transfer thật |
 | **v10a doc-level LambdaNDCG+max-pool (chain-v10, GPU)** | dev **0.9427** (−0.1 vs v9) — **FAIL gate → KILL 21/09 cả dòng "sửa tầng chấm" (kèm v10b)** |
+| **e1-full fine-tune embedder (chain-e1, GPU)** | post-mortem v10a §7n xong — đường duy nhất còn lại: train LoRA 2 epochs → re-encode 267k (batch 64) → window mới → retrain v9-recipe. Gate end-to-end dev ≥ 0.9457 |
 
 Step `measure-window-bm25` đã chạy xong (artifact `window_ranks_dev_bm25.json` về local); nếu máy còn báo state cũ thì `clear-state`.
 
@@ -117,6 +118,12 @@ Mỗi lần `run <step>`:
 | `measure-window` | CPU | data, out-index, out-lexical | *(diagnostic, 0 GPU)* Đo first-stage sâu dev-500: recall@40/60/80/150/250 + dump top-250 ids → `artifacts/window_ranks_dev.json` (không push, pull về đọc). Quyết track window: golds 41-80 → mở; 100+ → kill. **Kết quả 20/09: window widening KILL** |
 | `measure-window-bm25` | CPU | data, out-index, out-lexical | *(diagnostic, 0 GPU)* Cùng lệnh `measure-window` + `--override retrieval.word_scoring=bm25` → `artifacts/window_ranks_dev_bm25.json`. **Chạy xong 20/09: @40 0.9713 vs TF-IDF 0.9723 < gate 0.9763 → FAIL** (benchmark §1b-ter) |
 | `embed-ft-probe` | T4×2 | data, out-index, out-pairs-v5 | *(diagnostic, e1 track truy hồi — CHẠY XONG 21/09)* Fine-tune bi-encoder in-domain rồi đo `window_recall@40/@5` zero-shot vs fine-tuned → `artifacts/e1_report.json` (không push). **KQ: lift@40 +15.2 (+20.7 @5) nhưng transfer sang hybrid production chỉ +0.3** (offline simulation 0 GPU) → chưa GO full-cycle, chờ stack sau listwise |
+| `embed-train-full` | T4×2 | data, out-pairs-v5 | *(chain-e1)* Cùng recipe probe scale full 6.5k pairs `train_rest`, 2 epochs, lr 2e-5, LoRA r16 + **save adapter** → push `out-embed-e1` (~1–3h GPU) |
+| `index-dense-e1` | T4×2 | data, out-embed-e1 | *(chain-e1)* Re-encode 267k chunk bằng adapter fine-tune, batch 64 đường production (KHÔNG đường encode batch-16 của probe) → push `out-index-e1`. Đo throughput 10' trước khi commit |
+| `mine-pairs-e1` | T4×2 | data, out-index-e1 | *(chain-e1)* Mine inference-window trên index mới → push `out-pairs-e1`. KHÔNG mount `out-qembs` cũ (encoder cũ đầu độc mine); encode fresh, không push đè cache chung |
+| `train-reranker-e1` | T4×2 | data, out-pairs-e1 | *(chain-e1)* Retrain recipe v9 (lambdaloss chunk-level + pos_per_doc=1, batch 1 + accum 2 + GC + save 400) trên pairs mới → push `out-reranker-e1` (~3–4h) |
+| `retrieve-candidates-e1` | T4×2 | data, out-index-e1, out-lexical | *(chain-e1)* Build candidate window mới (embedder mới + lexical cũ, RRF k=60) → push `out-candidates-e1` |
+| `eval-e1` | T4×2 | data, out-candidates-e1, out-reranker-e1 | *(diagnostic)* Gate end-to-end dev ≥ 0.9457 → `eval_report_e1.json` (không push). Fail → KILL e1 |
 | `dump` | T4×2 | data, out-index, out-reranker-v5, out-lexical | *(diagnostic)* Gate end-to-end + dump 6 scores×40/câu → `rankings_dev_full.json` (về qua pull-output, không push) |
 | `predict` | T4×2 | data, out-index, out-lexical, out-reranker-v5 | *(diagnostic)* Submission bằng adapter production (`submission.zip`) |
 | `predict-private` | T4×2 | data, out-index, out-lexical, out-reranker-v5 | *(chain chính)* Submission vòng private → `submissions/ir/submission_private.zip` |
@@ -166,6 +173,11 @@ Mỗi step produce intermediate artifact riêng, fault domain tách rõ:
 | `legalir-out-reranker-v8` | `models/reranker-v8/` (LoRA adapter upsample — FAIL gate 0.9397, không submit) | kernel `train-reranker-v8` |
 | `legalir-out-reranker-v9` | `models/reranker-v9/` (LoRA adapter listwise LambdaNDCG — dev 0.9437, chưa quyết submit) | kernel `train-reranker-v9` |
 | `legalir-out-reranker-v10` | `models/reranker-v10/` (LoRA adapter doc-level LambdaNDCG + max-pool — dev 0.9427, FAIL gate, KILL) | kernel `train-reranker-v10` |
+| `legalir-out-embed-e1` | `models/embed-e1/` (LoRA adapter bi-encoder fine-tune in-domain — chờ train) | kernel `embed-train-full` |
+| `legalir-out-index-e1` | `dense_cache/dense_*` re-encode bằng embed-e1 (267k chunk, batch 64) | kernel `index-dense-e1` |
+| `legalir-out-pairs-e1` | `training_pairs_e1.jsonl` (mine trên window mới) | kernel `mine-pairs-e1` |
+| `legalir-out-reranker-e1` | `models/reranker-e1/` (LoRA adapter retrain recipe v9 trên pairs mới) | kernel `train-reranker-e1` |
+| `legalir-out-candidates-e1` | `candidates_top40_e1.jsonl` + sidecar (window mới) | kernel `retrieve-candidates-e1` |
 
 ### Layout dataset adapter (bug 19/09)
 

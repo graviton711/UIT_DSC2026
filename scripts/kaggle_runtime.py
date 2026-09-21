@@ -328,6 +328,41 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-reranker-v10 → artifacts/models/")
         else:
             LOGGER.warning("Không mount được legalir-out-reranker-v10 — thiếu adapter v10")
+    if "out-embed-e1" in MOUNTS:
+        source = find_input("legalir-out-embed-e1")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-embed-e1 → artifacts/models/ (model merged, load như thường)")
+        else:
+            LOGGER.warning("Không mount được legalir-out-embed-e1 — thiếu embedder e1")
+    if "out-index-e1" in MOUNTS:
+        source = find_input("legalir-out-index-e1")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-index-e1 → artifacts/ (dense_cache window mới)")
+        else:
+            LOGGER.warning("Không mount được legalir-out-index-e1 — bắt đầu không có dense index e1")
+    if "out-pairs-e1" in MOUNTS:
+        source = find_input("legalir-out-pairs-e1")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-pairs-e1 → artifacts/training_pairs_e1.jsonl")
+        else:
+            LOGGER.warning("Không mount được legalir-out-pairs-e1 — thiếu training pairs e1")
+    if "out-reranker-e1" in MOUNTS:
+        source = find_input("legalir-out-reranker-e1")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-reranker-e1 → artifacts/models/")
+        else:
+            LOGGER.warning("Không mount được legalir-out-reranker-e1 — thiếu adapter e1")
+    if "out-candidates-e1" in MOUNTS:
+        source = find_input("legalir-out-candidates-e1")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-candidates-e1 → artifacts/candidates_top40_e1.jsonl")
+        else:
+            LOGGER.warning("Không mount được legalir-out-candidates-e1 — thiếu candidates e1")
     if "out-qa-generator" in MOUNTS:
         source = find_input("legalir-out-qa-generator")
         if source is not None:
@@ -565,6 +600,8 @@ ADAPTER_DATASETS: dict[str, str] = {
     "out-reranker-v8": "reranker-v8",
     "out-reranker-v9": "reranker-v9",
     "out-reranker-v10": "reranker-v10",
+    "out-embed-e1": "embed-e1",
+    "out-reranker-e1": "reranker-e1",
 }
 
 
@@ -619,6 +656,11 @@ def push_dataset(name: str) -> None:
         "out-reranker-v8": "legalir-out-reranker-v8",
         "out-reranker-v9": "legalir-out-reranker-v9",
         "out-reranker-v10": "legalir-out-reranker-v10",
+        "out-embed-e1": "legalir-out-embed-e1",
+        "out-index-e1": "legalir-out-index-e1",
+        "out-pairs-e1": "legalir-out-pairs-e1",
+        "out-reranker-e1": "legalir-out-reranker-e1",
+        "out-candidates-e1": "legalir-out-candidates-e1",
         "out-qa-generator": "legalir-out-qa-generator",
         "out-candidates": "legalir-out-candidates",
         "out-qembs": "legalir-out-qembs",
@@ -681,6 +723,27 @@ def push_dataset(name: str) -> None:
     elif name == "out-reranker-v10":
         # 1-track-1 theo chuẩn models/<adapter>/... (xem ADAPTER_DATASETS).
         title = "LegalIR reranker v10 (LoRA)"
+    elif name == "out-embed-e1":
+        # Model merged plain stage thành models/embed-e1 (xem ADAPTER_DATASETS).
+        title = "LegalIR embedder e1 (merged)"
+    elif name == "out-index-e1":
+        sources = [OUTPUT_DIR / "artifacts" / d for d in ("dense_cache",)]
+        sources = [s for s in sources if s.is_dir()]
+        title = "LegalIR out-index e1 (dense)"
+    elif name == "out-pairs-e1":
+        sources = [OUTPUT_DIR / "artifacts" / "training_pairs_e1.jsonl"]
+        sources = [s for s in sources if s.is_file()]
+        title = "LegalIR pairs e1 (new window)"
+    elif name == "out-reranker-e1":
+        # 1-track-1 theo chuẩn models/<adapter>/... (xem ADAPTER_DATASETS).
+        title = "LegalIR reranker e1 (LoRA)"
+    elif name == "out-candidates-e1":
+        sources = [OUTPUT_DIR / "artifacts" / "candidates_top40_e1.jsonl"]
+        meta = OUTPUT_DIR / "artifacts" / "candidates_top40_e1.meta.json"
+        if meta.is_file():
+            sources = [*sources, meta]
+        sources = [s for s in sources if s.is_file()]
+        title = "LegalIR candidates e1 top-40"
     elif name == "out-qa-generator":
         # Keep the dataset layout `models/qa-lora/...`; mounting it into
         # PROJECT_DIR/artifacts restores `artifacts/models/qa-lora`.
