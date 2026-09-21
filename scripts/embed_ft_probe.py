@@ -160,23 +160,27 @@ def main() -> None:
 
     has_adapter = False
     try:
-        from peft import LoraConfig
+        # 21/09: KHÔNG dùng model.add_adapter wrapper của ST — transformers
+        # 5.0 đổi signature (peft_config kwarg bị reject) trong khi kernel
+        # cài transformers unpinned (env drift giữa probe-day và full-day).
+        # Dùng peft TRỰC TIẾP lên underlying HF model: API ổn định mọi version.
+        from peft import LoraConfig, get_peft_model
         peft_config = LoraConfig(
             r=16, lora_alpha=32, lora_dropout=0.05,
             target_modules=["query", "key", "value"],
             task_type="FEATURE_EXTRACTION")
-        model.add_adapter("e1", peft_config=peft_config)
-        model.set_adapter("e1")
+        hf_model = get_peft_model(model[0].auto_model, peft_config,
+                                  adapter_name="e1")
+        model[0].auto_model = hf_model
         has_adapter = True
-        print("LoRA adapter bật", flush=True)
+        print("LoRA adapter bật (peft trực tiếp)", flush=True)
         if args.save_model:
             # Fail-fast phút 5 (không phải giờ 5): merge handle phải tồn tại
-            # TRƯỚC khi đốt giờ train — underlying là peft PeftModel.
-            hf = model[0].auto_model
-            if not hasattr(hf, "merge_and_unload"):
+            # TRƯỚC khi đốt giờ train.
+            if not hasattr(model[0].auto_model, "merge_and_unload"):
                 raise RuntimeError(
-                    f"underlying {type(hf).__name__} không có merge_and_unload — "
-                    "không save được model merged, dừng sớm")
+                    f"underlying {type(model[0].auto_model).__name__} không có "
+                    "merge_and_unload — không save được model merged, dừng sớm")
             print("merge handle OK (save-verify sau train)", flush=True)
     except Exception as exc:  # raise lại SystemExit bên dưới nếu cần save
         print(f"add_adapter fail ({exc}) → full fine-tune", flush=True)
