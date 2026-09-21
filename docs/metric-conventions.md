@@ -72,5 +72,8 @@ Ghi chú tên (xong 18/09): `retrieve_candidates.py` log `window_hit_rate@K`
   0.9343 (02/09) là lịch sử (corpus drift, không tái tạo) — chỉ reference, cấm so.
 - Baseline hiện tại: **private 0.9311** (adapter v5 + RRF, 19/09; v6 private
   0.9322 ≈ ngang, v7 hòa dev 0.9407 nhưng không submit — baseline giữ nguyên).
+  v9-listwise dev 0.9437 (+0.3, 21/09) CHƯA adopt: paired fix 6/regress 3
+  (McNemar p≈0.32, không significant) + chưa có số private → giữ v5 cho tới
+  khi có adapter vượt significant + test không thua.
 - Bản cải tiến chỉ adopt khi hơn baseline trên cùng protocol (dev gate + số test):
   dev McNemar p < 0.05 và test không thua (trừ drift ±1 điểm đã biết).
