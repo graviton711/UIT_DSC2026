@@ -30,6 +30,7 @@ def test_probe_defaults_unchanged(monkeypatch) -> None:
     assert (args.steps, args.epochs, args.max_pairs, args.save_model) == (
         600, None, 6000, None,
     )
+    assert args.encode_batch == 64
 
 
 def test_full_flags_parse(monkeypatch) -> None:

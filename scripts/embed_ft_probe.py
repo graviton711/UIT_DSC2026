@@ -34,6 +34,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lr", type=float, default=2e-5)
     p.add_argument("--batch", type=int, default=4)
     p.add_argument("--accum", type=int, default=2)
+    p.add_argument("--encode-batch", type=int, default=64,
+                   help="Batch encode đo lift (21/09: default cũ 16 lết 2h+ "
+                   "trên 25k chunk — T4 16GB chịu 64 dư sức ở 1024 tokens)")
     p.add_argument("--model", default="AITeamVN/Vietnamese_Embedding_v2")
     p.add_argument("--out", default="artifacts/e1_report.json")
     p.add_argument("--emb-out", default="artifacts/e1_embeddings.npz")
@@ -62,10 +65,19 @@ def load_chunks_capped(cpd: int) -> tuple[list[str], list[str]]:
 
 
 def encode(model, texts, max_len: int, batch: int) -> np.ndarray:
+    # Encode theo block 5000 + heartbeat (21/09: job câm 20 phút vì
+    # show_progress_bar=False mà không có log nào — đoán mò download/treo).
     model.max_seq_length = max_len
-    emb = model.encode(texts, batch_size=batch, normalize_embeddings=True,
-                       show_progress_bar=False, convert_to_numpy=True)
-    emb = np.asarray(emb, dtype=np.float32)
+    parts = []
+    t0 = time.time()
+    for start in range(0, len(texts), 5000):
+        block = texts[start:start + 5000]
+        emb = model.encode(block, batch_size=batch, normalize_embeddings=True,
+                           show_progress_bar=False, convert_to_numpy=True)
+        parts.append(np.asarray(emb, dtype=np.float32))
+        print(f"encode {min(start + 5000, len(texts))}/{len(texts)} "
+              f"({time.time()-t0:.0f}s)", flush=True)
+    emb = np.concatenate(parts) if len(parts) > 1 else parts[0]
     n = np.linalg.norm(emb, axis=1, keepdims=True)
     return emb / np.maximum(n, 1e-12)
 
@@ -95,7 +107,9 @@ def main() -> None:
         SentenceTransformerTrainer,
         SentenceTransformerTrainingArguments,
     )
-    from sentence_transformers.losses import CachedMultipleNegativesRankingLoss
+    from sentence_transformers.sentence_transformer.losses import (
+        CachedMultipleNegativesRankingLoss,
+    )
 
     chunks, doc_ids = load_chunks_capped(args.chunks_per_doc)
     dev = json.loads(Path("data/legalir/dev_500.json").read_text(encoding="utf-8"))
@@ -105,8 +119,10 @@ def main() -> None:
     print(f"chunks={len(chunks)} queries={len(q_texts)}", flush=True)
 
     model = SentenceTransformer(args.model, device="cuda", trust_remote_code=True)
-    base_c = encode(model, chunks, 768, 16)
-    base_q = encode(model, q_texts, 256, 32)
+    # Regime production (21/09): serve thật encode chunk ở max_length 1024 —
+    # probe cũ đo ở 768 nên lift không transfer 1:1. Query ngắn, 256 đủ.
+    base_c = encode(model, chunks, 1024, args.encode_batch)
+    base_q = encode(model, q_texts, 256, args.encode_batch)
     report = {"model": args.model, "zero_shot": {
         "window_recall@40": window_recall(doc_ids, base_c, base_q, gold, q_ids, 40),
         "window_recall@5": window_recall(doc_ids, base_c, base_q, gold, q_ids, 5)},
@@ -115,20 +131,31 @@ def main() -> None:
     print(f"zero-shot: {report['zero_shot']}", flush=True)
 
     dev_qids = set(gold)
-    anchors, positives, seen = [], [], set()
+    # Gom HẾT positives train_rest rồi shuffle seed (21/09: bản cũ lấy 6000
+    # đầu file — lệch chủ đề nếu file xếp theo thứ tự; full lấy hết nên
+    # shuffle là no-op nhưng probe-mode đúng).
+    import random as _random
+    pool = []
     with Path("artifacts/training_pairs_v5.jsonl").open(encoding="utf-8") as fh:
         for line in fh:
             row = json.loads(line)
             if not int(row["label"]):
                 continue
             qid = str(row["question_id"])
-            if qid in dev_qids or qid in seen:
+            if qid in dev_qids:
                 continue
-            seen.add(qid)
-            anchors.append(str(row["query"]))
-            positives.append(str(row["passage"]))
-            if args.max_pairs and len(anchors) >= args.max_pairs:
-                break
+            pool.append((qid, str(row["query"]), str(row["passage"])))
+    _random.Random(2026).shuffle(pool)
+    if args.max_pairs:
+        pool = pool[:args.max_pairs]
+    seen = set()
+    anchors, positives = [], []
+    for qid, query, passage in pool:
+        if qid in seen:
+            continue
+        seen.add(qid)
+        anchors.append(query)
+        positives.append(passage)
     print(f"train pairs: {len(anchors)}", flush=True)
 
     has_adapter = False
@@ -209,8 +236,8 @@ def main() -> None:
         gc.collect()
         print(f"model merged → {out_dir}", flush=True)
 
-    ft_c = encode(model, chunks, 768, 16)
-    ft_q = encode(model, q_texts, 256, 32)
+    ft_c = encode(model, chunks, 1024, args.encode_batch)
+    ft_q = encode(model, q_texts, 256, args.encode_batch)
     report["fine_tuned"] = {
         "window_recall@40": window_recall(doc_ids, ft_c, ft_q, gold, q_ids, 40),
         "window_recall@5": window_recall(doc_ids, ft_c, ft_q, gold, q_ids, 5)}

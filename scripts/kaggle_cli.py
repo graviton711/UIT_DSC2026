@@ -511,13 +511,15 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     ),
     "embed-train-full": (
         # e1-full pha 1: cùng recipe probe (CachedMNRL + LoRA r16 QKV, lr 2e-5,
-        # chỉ train_rest) scale full 6.5k pairs (--max-pairs 0), 2 epochs,
-        # SAVE model merged (verify reload drift ≤1e-3, die nếu lệch) → push
-        # out-embed-e1. Vẫn chạy đo lift probe (report) — xác nhận trước khi
-        # đốt các pha sau. ~1-3h GPU.
+        # chỉ train_rest) scale full 6.5k pairs (--max-pairs 0), 1 epoch
+        # (21/09: probe 600 steps ≈ 0.74 epoch đã +15.2 — epoch 2 không bằng
+        # chứng, thêm cost + nguy cơ overfit trên 6.5k), SAVE model merged
+        # (verify reload drift ≤1e-3, die nếu lệch) → push out-embed-e1.
+        # Vẫn chạy đo lift probe (report, regime production 1024 + shuffle) —
+        # xác nhận trước khi đốt các pha sau. ~1-2h GPU.
         "ir",
         (
-            "embed-ft-probe --max-pairs 0 --epochs 2.0 --lr 2e-5 "
+            "embed-ft-probe --max-pairs 0 --epochs 1.0 --lr 2e-5 "
             "--save-model artifacts/models/embed-e1"
         ),
         10,
