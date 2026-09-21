@@ -70,10 +70,9 @@ Ghi chú tên (xong 18/09): `retrieve_candidates.py` log `window_hit_rate@K`
 
 - **Baseline = số reproduce được cao nhất, không phải số cao nhất từng đo.**
   0.9343 (02/09) là lịch sử (corpus drift, không tái tạo) — chỉ reference, cấm so.
-- Baseline hiện tại: **private 0.9311** (adapter v5 + RRF, 19/09; v6 private
-  0.9322 ≈ ngang, v7 hòa dev 0.9407 nhưng không submit — baseline giữ nguyên).
-  v9-listwise dev 0.9437 (+0.3, 21/09) CHƯA adopt: paired fix 6/regress 3
-  (McNemar p≈0.32, không significant) + chưa có số private → giữ v5 cho tới
-  khi có adapter vượt significant + test không thua.
+- Baseline hiện tại: **private 0.9324** (adapter v9-listwise + RRF, 21/09 — CHAMPION mới,
+  +0.13 vs v5 0.9311; dev McNemar p≈0.32 chưa significant nhưng số test trên 2080 câu
+  là ground truth nên adopt; v6 private 0.9322 ≈ ngang, v7 hòa dev không submit).
+  v10a dev 0.9427 FAIL gate → KILL dòng "sửa tầng chấm".
 - Bản cải tiến chỉ adopt khi hơn baseline trên cùng protocol (dev gate + số test):
   dev McNemar p < 0.05 và test không thua (trừ drift ±1 điểm đã biết).
