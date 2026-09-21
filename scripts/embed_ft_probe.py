@@ -158,7 +158,6 @@ def main() -> None:
         positives.append(passage)
     print(f"train pairs: {len(anchors)}", flush=True)
 
-    has_adapter = False
     try:
         # 21/09: KHÔNG dùng model.add_adapter wrapper của ST — transformers
         # 5.0 đổi signature (peft_config kwarg bị reject) trong khi kernel
@@ -169,25 +168,38 @@ def main() -> None:
             r=16, lora_alpha=32, lora_dropout=0.05,
             target_modules=["query", "key", "value"],
             task_type="FEATURE_EXTRACTION")
-        hf_model = get_peft_model(model[0].auto_model, peft_config,
-                                  adapter_name="e1")
-        model[0].auto_model = hf_model
-        has_adapter = True
-        print("LoRA adapter bật (peft trực tiếp)", flush=True)
-        if args.save_model:
-            # Fail-fast phút 5 (không phải giờ 5): merge handle phải tồn tại
-            # TRƯỚC khi đốt giờ train.
-            if not hasattr(model[0].auto_model, "merge_and_unload"):
-                raise RuntimeError(
-                    f"underlying {type(model[0].auto_model).__name__} không có "
-                    "merge_and_unload — không save được model merged, dừng sớm")
-            print("merge handle OK (save-verify sau train)", flush=True)
-    except Exception as exc:  # raise lại SystemExit bên dưới nếu cần save
+        # Gán vào .model (attribute thường mà property auto_model đọc) —
+        # 21/09: gán vào .auto_model (property read-only) bị nn.Module nuốt
+        # lặng vào _modules, forward vẫn đọc base gốc → train nhầm + crash
+        # lúc merge. Lỗi này không báo gì nên phải verify ngoài try.
+        model[0].model = get_peft_model(
+            model[0].auto_model, peft_config, adapter_name="e1")
+        print("LoRA adapter gắn (peft trực tiếp) — chờ verify ngoài try", flush=True)
+    except Exception as exc:
         print(f"add_adapter fail ({exc}) → full fine-tune", flush=True)
-        if args.save_model and not has_adapter:
+        if args.save_model:
             raise SystemExit(
-                "LỖI: --save-model cần LoRA (merge được) — add_adapter fail nên "
-                "không có gì để merge, dừng thay vì lưu model nửa vời") from exc
+                "LỖI: --save-model cần LoRA (merge được) — add_adapter fail, "
+                "dừng thay vì lưu model nửa vời") from exc
+    # Verify NGOÀI try (21/09: để trong try bị except nuốt thành fail-silent
+    # "add_adapter fail → full fine-tune" rồi train sai cả run). Die thẳng.
+    if args.save_model:
+        _auto = model[0].auto_model
+        _active = list(getattr(_auto, "active_adapters", None) or ())
+        if "e1" not in _active:
+            raise SystemExit(
+                f"LỖI: adapter e1 không active (đang: {_active}) — dừng, "
+                "không train mù")
+        if not hasattr(_auto, "merge_and_unload"):
+            raise SystemExit(
+                f"LỖI: underlying {type(_auto).__name__} không merge được — dừng")
+        print("verify: adapter e1 active + merge handle OK", flush=True)
+    # Train/serve nhất quán truncation (21/09: encode cuối đo base_q đặt
+    # max_seq_length=256, collator cắt chunk train còn 256 trong khi serve
+    # 1024 — chunk train mù nửa sau thành nhiễu nhãn). Serve 1024 ⇒ train 1024.
+    # Query ngắn nên không ảnh hưởng. OOM thì hạ --batch (flag có sẵn).
+    model.max_seq_length = 1024
+    print("train truncation: 1024 tokens (khớp serve)", flush=True)
 
     model.train()
     ds = Dataset.from_dict({"anchor": anchors, "positive": positives})
