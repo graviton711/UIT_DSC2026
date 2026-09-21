@@ -379,6 +379,17 @@ Câu hỏi: blocker-negs là đoán mò hay có cơ sở? Ba phép đo trên par
 - Chuẩn kiểm chứng = chuẩn e1-simulation (tiền đề + trần, không thay train thật). Đủ điều kiện đốt ~4h GPU.
 - Phụ: 18 câu / 20 golds ngoài window (4 ở 41–80, 6 ở 81–250, 10 ngoài 250); 19/20 golds ngoài khớp query kém hơn top docs + ngắn hơn 2.3× (thiên vị doc dài của MaxP/overlap) — quần thể mục tiêu của e1, không phải v10c. 3 golds thiếu file corpus local (`288457`, `263763`, `131890`) chờ verify kernel.
 
+### 7p. Local sweep 21/09 — thử rộng mọi thứ CPU, mỗi thí nghiệm kèm split-half (A tune / B lock)
+
+Lệnh user: thử tất cả local. Protocol đăng ký trước: ADOPT iff thắng baseline CẢ 2 nửa ≥ +0.5, còn lại KILL (chống selection bias — xác LTR-60). Kết quả: **ADOPT 0/7**.
+- **P2 Khoản-separation:** tách mịn theo Khoản/Điểm không tách gold-blocker tốt hơn (Δ±0.004 cả miss lẫn hit-control) — KILL.
+- **P3 Khoản sparse recall:** word TF-IDF production fit trên 1.084M Khoản-chunks (4× index): recall@40 = 0.9537 = hiện tại tuyệt đối — KILL (+4× cost đổi 0).
+- **Sparse weights joint 36 combos:** argmax-A (0.4/0.2/0/0) +0.8 trên A, **−0.4 trên B** — overfit textbook, KILL. (Phụ: ref/meta flip 0↔0.1 không đổi số — kênh chết xác nhận lần 2.)
+- **RRF k (30/120):** ±0.0000 cả 2 nửa — núm chết. **Fusion rrf+α:** jagged theo α (B: +0.8/+0.4/+0.4), fail rule A-margin — KILL (multiple-comparison luck). **Guard τ:** −2.0..−2.4 ĐỀU cả 2 nửa — có hại, cấm.
+- **RM3 PRF (β 0.3/0.5/0.8):** ±0.0000 tuyệt đối cả 2 nửa — KILL. (Bài học tooling: bug index subset làm B=0.008 — bắt được vì split-half, thêm 1 vote cho protocol.)
+- **Forensics:** strip chunk-0 sẽ xóa best-chunk của 8/19 misses → KILL ý tưởng (có hại); query-length không pattern; near-tie 9/19 + fusion-flip 1/19 (đã biết).
+- Kết luận sweep: **không có núm local nào đẻ tín hiệu.** Mọi đường tăng điểm còn lại đều cần GPU (v10c/e1 đang chạy) hoặc track mới (QE probe, scope signals). Scripts local-only: `artifacts/temp/p2_khoan_sep.py`, `p3_khoan_sparse.py`, `tune_sparse_{precompute,grid}.py`, `tune_fusion_split.py`, `probe_rm3.py`; matrices Temp (không commit).
+
 ## 8. Sweep N chunk candidate
 
 | N | Retained% | med_pos | med_neg_rank |
