@@ -8,10 +8,20 @@ Chạy 1 LẦN trong Kaggle Notebook (acc ĐÍCH, CPU, Internet ON, không tốn
 
 Env cần thiết (set trong notebook cell trước khi chạy):
     KAGGLE_API_TOKEN        = token acc ĐÍCH (username tự suy qua datasets list --mine)
+    KAGGLE_USERNAME         = username acc ĐÍCH (BẮT BUỘC nếu acc đích mới tinh
+                              chưa có dataset nào — `list --mine` rỗng thì không
+                              suy ra được username)
     MIGRATE_SOURCE_TOKEN    = token acc NGUỒN (alias: KAGGLE_API_TOKEN_OLD)
 
 Mỗi slug: download từ nguồn (--unzip) -> `datasets create` dưới đích -> poll status.
 Dataset đã tồn tại ở đích thì bỏ qua (idempotent — chạy lại thoải mái).
+
+Phạm vi (20/09): toàn bộ dataset IR còn sống. BỎ QUA có chủ ý:
+  - retired (v2/hybrid/v4/micro/listnet/lambda/st-bce — xem RETIRED_DATASETS
+    trong tests/test_no_orphans.py),
+  - out-pairs-v3 + out-reranker (baseline cũ, diagnostic — rollback bằng git+train lại),
+  - out-qa-generator (Task 2, track khác).
+Test khóa coverage: tests/test_migrate.py::test_slugs_cover_live_datasets.
 """
 
 from __future__ import annotations
@@ -33,20 +43,48 @@ LOG = logging.getLogger("migrate")
 
 SLUGS: list[tuple[str, str]] = [
     ("legalir-data", "LegalIR data"),
-    ("legalir-out-index", "LegalIR out-index (vector db)"),
-    ("legalir-out-lexical", "LegalIR out-lexical"),
-    ("legalir-out-reranker-micro", "LegalIR out-reranker micro (model lora)"),
+    ("legalir-out-index", "LegalIR out-index (dense)"),
+    ("legalir-out-lexical", "LegalIR lexical cache"),
+    ("legalir-out-candidates", "LegalIR candidates top-40"),
+    ("legalir-out-pairs-v5", "LegalIR pairs v5 (inference-window)"),
+    ("legalir-out-pairs-v6", "LegalIR pairs v6 (full-neg)"),
+    ("legalir-out-reranker-v5", "LegalIR reranker v5 (LoRA)"),
+    ("legalir-out-reranker-v6", "LegalIR reranker v6 (LoRA)"),
+    ("legalir-out-reranker-v7", "LegalIR reranker v7 (LoRA)"),
+    ("legalir-out-reranker-v8", "LegalIR reranker v8 (LoRA)"),
+    ("legalir-out-reranker-v9", "LegalIR reranker v9 (LoRA)"),
+    ("legalir-out-qembs", "LegalIR query embeddings (train)"),
+    ("legalir-out-scores", "LegalIR reranker zero-shot scores"),
 ]
+# Titles khớp DATASET_TITLES trong scripts/kaggle_cli.py (đổi 1 nơi thì đổi cả 2).
 
 WAIT_TIMEOUT_MIN = 15
+# Dataset GBs (index/lexical/candidates) download + xử lý lâu — timeout riêng,
+# nếu không poll vội vàng die oan giữa chừng.
+BIG_TIMEOUT_MIN = {
+    "legalir-out-index": 30,
+    "legalir-out-lexical": 30,
+    "legalir-out-candidates": 30,
+}
 
 # File đặc trưng của từng dataset — verify nội dung thật (không chỉ đếm files,
 # vì dataset rác luôn mang theo .keep). Skip chỉ khi marker tồn tại ở acc đích.
+# Marker phải khớp layout staging của push_dataset() (non-adapter: root theo
+# basename; adapter: models/<adapter>/...) — sai là die rõ ở bước unzip.
 MARKER: dict[str, str] = {
     "legalir-data": "legalir/dev_500.json",
     "legalir-out-index": "dense_cache/dense_",
     "legalir-out-lexical": "lexical_",
-    "legalir-out-reranker-micro": "models/reranker-lora-micro/adapter_model.safetensors",
+    "legalir-out-candidates": "candidates_top40.jsonl",
+    "legalir-out-pairs-v5": "training_pairs_v5.jsonl",
+    "legalir-out-pairs-v6": "training_pairs_v6.jsonl",
+    "legalir-out-reranker-v5": "reranker-v5/adapter",
+    "legalir-out-reranker-v6": "reranker-v6/adapter",
+    "legalir-out-reranker-v7": "reranker-v7/adapter",
+    "legalir-out-reranker-v8": "reranker-v8/adapter",
+    "legalir-out-reranker-v9": "reranker-v9/adapter",
+    "legalir-out-qembs": "qembs_train.npz",
+    "legalir-out-scores": "reranker_scores.jsonl",
 }
 
 # Env TRẮNG cho subprocess kaggle CLI — CHỈ giữ biến hệ thống, tuyệt đối không
@@ -238,6 +276,7 @@ def migrate_one(slug: str, title: str, src: dict[str, str], dst: dict[str, str],
         _die(f"push {slug} thất bại: {(result.stderr or result.stdout or '').strip()[:500]}")
 
     started = time.monotonic()
+    timeout_min = BIG_TIMEOUT_MIN.get(slug, WAIT_TIMEOUT_MIN)
     while True:
         time.sleep(20)
         status = dataset_status(dst, full_dst)
@@ -249,11 +288,15 @@ def migrate_one(slug: str, title: str, src: dict[str, str], dst: dict[str, str],
             if not server_ok:
                 _die(f"{slug}: ready nhưng marker '{marker}' không thấy sau 5 lần chờ")
             LOG.info(f"[migrate]{slug}: XONG")
+            # Dọn staging từng slug ngay (index/lexical/candidates hàng GB —
+            # để dồn tới cuối dễ tràn disk notebook).
+            shutil.rmtree(target_dir, ignore_errors=True)
+            shutil.rmtree(zip_dir, ignore_errors=True)
             return
         if status == "error":
             _die(f"{slug}: Kaggle xử lý dataset thất bại")
-        if elapsed > WAIT_TIMEOUT_MIN * 60:
-            _die(f"{slug}: chưa ready sau {WAIT_TIMEOUT_MIN} phút")
+        if elapsed > timeout_min * 60:
+            _die(f"{slug}: chưa ready sau {timeout_min} phút")
 
 
 def main() -> None:
@@ -271,7 +314,9 @@ def main() -> None:
     if not src_user or not dst_user:
         _die(
             "Không suy ra username từ token — account cần ít nhất 1 dataset "
-            f"(src_user={src_user!r}, dst_user={dst_user!r})"
+            f"(src_user={src_user!r}, dst_user={dst_user!r}). Acc mới tinh chưa "
+            "có dataset nào thì set thêm KAGGLE_USERNAME=<username acc đích> "
+            "trong notebook cell."
         )
     if src_user == dst_user:
         _die(f"Nguồn và đích trùng nhau ({dst_user}) — không có gì để migrate")
