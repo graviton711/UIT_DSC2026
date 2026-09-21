@@ -46,6 +46,8 @@ TRAIN_DEFAULTS: dict[str, Any] = {
     "neg_random_per_question": None,
     "pos_per_doc": None,
     "upsample_multi": None,
+    "doc_level": False,
+    "doc_chunk_cap": 3,
     "learning_rate": 2e-4,
     "eval_fraction": 0.05,
     "loss": "bce",
@@ -278,6 +280,199 @@ def _to_listwise_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return records
 
 
+#: sentence-transformers version mà DocLambdaLoss sao tail math — upgrade ST
+#: là test version-pin fail, re-audit trước khi đổi số này.
+ST_LAMBDA_PINNED = "5.6.1"
+
+_DOC_LAMBDA_CLASS: type | None = None
+
+
+def _to_doc_listwise_rows(
+    rows: list[dict[str, Any]], chunk_cap: int | None = None
+) -> list[dict[str, Any]]:
+    """Gom chunk-pairs → 1 row/câu, mỗi doc = list chunk + label doc thật.
+
+    Label doc = max label chunk (pos mine theo gold-doc nên doc có chunk pos
+    = gold-membership thật, không suy diễn — hết mâu thuẫn 94.3% §7l).
+    Giữ thứ tự window (mine best-first). Bỏ group không có doc gold (loss
+    listwise không định nghĩa). Row thiếu document_id (test cũ) → mỗi row
+    một doc (không gom). chunk_cap giữ N chunk đầu/doc lúc train (khống chế
+    cost ~v9); None = giữ hết.
+    """
+    if chunk_cap is not None and chunk_cap < 1:
+        raise ValueError(f"chunk_cap phải >= 1 hoặc None, nhận {chunk_cap!r}")
+    by_question: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for position, row in enumerate(rows):
+        qid = str(row["question_id"])
+        entry = by_question.get(qid)
+        if entry is None:
+            entry = by_question[qid] = {"query": row["query"], "docs": {}, "order": []}
+            order.append(qid)
+        key = row.get("document_id")
+        key = str(key) if key is not None else f"\0row#{position}"
+        bucket = entry["docs"].get(key)
+        if bucket is None:
+            bucket = entry["docs"][key] = {"chunks": [], "label": 0.0}
+            entry["order"].append(key)
+        bucket["chunks"].append(row["passage"])
+        bucket["label"] = max(bucket["label"], float(row["label"]))
+    records: list[dict[str, Any]] = []
+    for qid in order:
+        entry = by_question[qid]
+        keys = entry["order"]
+        labels = [entry["docs"][key]["label"] for key in keys]
+        if not any(label > 0 for label in labels):
+            continue
+        chunks = [entry["docs"][key]["chunks"] for key in keys]
+        if chunk_cap is not None:
+            chunks = [group[:chunk_cap] for group in chunks]
+        records.append({"query": entry["query"], "docs": chunks, "labels": labels})
+    return records
+
+
+def _doc_lambda_loss_class() -> type:
+    """Subclass ST LambdaLoss với max-pool doc — lazy import (không đòi ST
+    lúc import module, cùng pattern lazy như train fn)."""
+    global _DOC_LAMBDA_CLASS
+    if _DOC_LAMBDA_CLASS is None:
+        import torch
+        from sentence_transformers.cross_encoder.losses import LambdaLoss
+        from sentence_transformers.cross_encoder.losses.lambda_loss import (
+            NDCGLoss1Scheme,
+        )
+        from sentence_transformers.util import batch_to_device
+
+        class DocLambdaLoss(LambdaLoss):
+            """LambdaNDCG trên ĐIỂM DOC = max qua chunk (MIL max-pool).
+
+            ST LambdaLoss chấm 1 text/ứng viên — forward của nó không có chỗ
+            móc pooling nên override tại đây: forward flat (query, chunk)
+            theo mini-batches (giữ pattern ST) → max-pool mỗi doc (gradient
+            chỉ vào chunk tốt nhất) → tail math ST 5.6.1 y hệt (copy, test
+            parity khóa + version-pin).
+
+            inputs = (queries, docs_chunks: list[list[str]]),
+            labels = list[Tensor] nhãn doc (1 tensor/câu).
+            """
+
+            def __init__(self, model, mini_batch_size: int = 32, **kwargs):
+                super().__init__(model, mini_batch_size=mini_batch_size, **kwargs)
+
+            def forward(self, inputs, labels, prompt=None, task=None):
+                from torch import Tensor
+
+                if isinstance(labels, Tensor):
+                    raise TypeError(
+                        "DocLambdaLoss cần list nhãn doc mỗi câu, nhận 1 giá trị/câu."
+                    )
+                if len(inputs) != 2:
+                    raise ValueError(
+                        "DocLambdaLoss cần 2 inputs (queries, docs_chunks), "
+                        f"nhận {len(inputs)}."
+                    )
+                queries, docs_chunks = inputs
+                docs_per_query = [len(docs) for docs in docs_chunks]
+                if docs_per_query != [len(lbls) for lbls in labels]:
+                    raise ValueError(
+                        f"Số doc/câu ({docs_per_query}) lệch số nhãn "
+                        f"({[len(lbls) for lbls in labels]})."
+                    )
+                pairs = [
+                    (query, chunk)
+                    for query, docs in zip(queries, docs_chunks)
+                    for chunks in docs
+                    for chunk in chunks
+                ]
+                chunk_counts = [
+                    [len(chunks) for chunks in docs] for docs in docs_chunks
+                ]
+                mini_batch_size = self.mini_batch_size or 32
+                if mini_batch_size <= 0:
+                    mini_batch_size = len(pairs)
+                logits_list = []
+                for start in range(0, len(pairs), mini_batch_size):
+                    tokens = self.model.preprocess(
+                        pairs[start : start + mini_batch_size],
+                        prompt=prompt,
+                        task=task,
+                    )
+                    tokens = batch_to_device(tokens, self.model.device)
+                    logits = self.model(tokens)["scores"].view(-1)
+                    logits_list.append(logits)
+                chunk_logits = torch.cat(logits_list, dim=0).float()
+                chunk_logits = self.activation_fn(chunk_logits)
+                # Max-pool mỗi doc — tail dưới nhận điểm doc như ST nhận điểm text.
+                sizes = [n for counts in chunk_counts for n in counts]
+                doc_logits = torch.stack(
+                    [part.max() for part in torch.split(chunk_logits, sizes)]
+                )
+                # ---- Tail math copy từ ST 5.6.1 LambdaLoss.forward (dòng
+                # 272-328), chỉ đổi `logits` chunk → `doc_logits` + đếm theo
+                # doc. Test parity + version-pin khóa exactness. ----
+                batch_size = len(queries)
+                max_docs = max(docs_per_query)
+                logits_matrix = torch.full(
+                    (batch_size, max_docs), -1e16, device=self.model.device
+                )
+                doc_indices = torch.cat(
+                    [torch.arange(len(docs)) for docs in docs_chunks], dim=0
+                )
+                batch_indices = torch.repeat_interleave(
+                    torch.arange(batch_size), torch.tensor(docs_per_query)
+                )
+                logits_matrix[batch_indices, doc_indices] = doc_logits
+                labels_matrix = torch.full_like(logits_matrix, float("-inf"))
+                labels_matrix[batch_indices, doc_indices] = torch.cat(
+                    labels, dim=0
+                ).float()
+                labels_matrix = labels_matrix.to(self.model.device)
+                logits_matrix_sorted, indices_pred = logits_matrix.sort(
+                    descending=True, dim=-1
+                )
+                labels_matrix_sorted, _ = labels_matrix.sort(descending=True, dim=-1)
+                true_sorted_by_preds = torch.gather(
+                    labels_matrix, dim=1, index=indices_pred
+                )
+                true_diffs = (
+                    true_sorted_by_preds[:, :, None] - true_sorted_by_preds[:, None, :]
+                )
+                padded_pairs_mask = torch.isfinite(true_diffs)
+                if not isinstance(self.weighting_scheme, NDCGLoss1Scheme):
+                    padded_pairs_mask = padded_pairs_mask & (true_diffs > 0)
+                k = self.k or max_docs
+                ndcg_at_k_mask = torch.zeros(
+                    (max_docs, max_docs), dtype=torch.bool, device=self.model.device
+                )
+                ndcg_at_k_mask[:k, :k] = 1
+                true_sorted_by_preds.clamp_(min=0.0)
+                labels_matrix_sorted.clamp_(min=0.0)
+                pos_idxs = torch.arange(1, max_docs + 1).to(self.model.device)
+                discount = torch.log2(1.0 + pos_idxs.float())[None, :]
+                maxDCGs = torch.sum(
+                    ((torch.pow(2, labels_matrix_sorted) - 1) / discount)[:, :k],
+                    dim=-1,
+                ).clamp(min=self.eps)
+                gain = (torch.pow(2, true_sorted_by_preds) - 1) / maxDCGs[:, None]
+                weights = self.weighting_scheme(gain, discount, true_sorted_by_preds)
+                scores_diffs = (
+                    logits_matrix_sorted[:, :, None] - logits_matrix_sorted[:, None, :]
+                ).clamp(min=-1e8, max=1e8)
+                scores_diffs.masked_fill_(torch.isnan(scores_diffs), 0.0)
+                weighted_probas = (
+                    torch.sigmoid(self.sigma * scores_diffs).clamp(min=self.eps)
+                    ** weights
+                ).clamp(min=self.eps)
+                if self.reduction_log == "natural":
+                    losses = torch.log(weighted_probas)
+                else:
+                    losses = torch.log2(weighted_probas)
+                masked_losses = losses[padded_pairs_mask & ndcg_at_k_mask]
+                return -torch.mean(masked_losses)
+
+        _DOC_LAMBDA_CLASS = DocLambdaLoss
+    return _DOC_LAMBDA_CLASS
+
 
 def train_transformer_reranker(
     pairs_path: str | Path,
@@ -300,6 +495,8 @@ def train_transformer_reranker(
     neg_random_per_question: int | None = TRAIN_DEFAULTS["neg_random_per_question"],
     pos_per_doc: int | None = TRAIN_DEFAULTS["pos_per_doc"],
     upsample_multi: int | None = TRAIN_DEFAULTS["upsample_multi"],
+    doc_level: bool = TRAIN_DEFAULTS["doc_level"],
+    doc_chunk_cap: int | None = TRAIN_DEFAULTS["doc_chunk_cap"],
     learning_rate: float = TRAIN_DEFAULTS["learning_rate"],
     eval_fraction: float = TRAIN_DEFAULTS["eval_fraction"],
     loss: str = TRAIN_DEFAULTS["loss"],
@@ -312,9 +509,14 @@ def train_transformer_reranker(
     """Fine-tune LoRA reranker trên sentence-transformers CrossEncoderTrainer."""
     if loss not in ("bce", *LISTWISE_LOSSES):
         raise ValueError(f"loss phải là 'bce', 'listnet' hoặc 'lambdaloss', nhận {loss!r}")
+    if doc_level and loss != "lambdaloss":
+        raise ValueError(
+            "doc_level chỉ hỗ trợ loss='lambdaloss' (listnet+doc để sau; "
+            f"bce vô nghĩa với max-pool) — nhận loss={loss!r}"
+        )
     use_listwise = loss in LISTWISE_LOSSES
-    if use_listwise and max_train_samples is not None:
-        raise ValueError("listwise cấm --max-train-samples (xé group) — smoke bằng --max-steps")
+    if (use_listwise or doc_level) and max_train_samples is not None:
+        raise ValueError("listwise/doc-level cấm --max-train-samples (xé group) — smoke bằng --max-steps")
     logger.info("Objective=%s (bce champion | listwise theo group câu)", loss)
     try:
         import torch
@@ -377,7 +579,27 @@ def train_transformer_reranker(
 
     from datasets import Dataset
 
-    if use_listwise:
+    if doc_level:
+        train_ds = Dataset.from_list(
+            _to_doc_listwise_rows(train_rows, doc_chunk_cap)
+        )
+        eval_dataset = (
+            Dataset.from_list(_to_doc_listwise_rows(eval_rows, doc_chunk_cap))
+            if eval_rows
+            else None
+        )
+        n_docs = sum(len(r["docs"]) for r in train_ds)
+        n_chunks = sum(len(c) for r in train_ds for c in r["docs"])
+        logger.info(
+            "Doc-level: %d groups / %d docs (TB %.1f/group) / %d chunks "
+            "(TB %.1f/doc) — label doc thật, max-pool lúc loss",
+            len(train_ds),
+            n_docs,
+            n_docs / max(1, len(train_ds)),
+            n_chunks,
+            n_chunks / max(1, n_docs),
+        )
+    elif use_listwise:
         train_ds = Dataset.from_list(_to_listwise_rows(train_rows))
         eval_dataset = Dataset.from_list(_to_listwise_rows(eval_rows)) if eval_rows else None
     else:
@@ -428,7 +650,10 @@ def train_transformer_reranker(
     if loss == "bce":
         loss_fn = BinaryCrossEntropyLoss(model, pos_weight=torch.tensor(positive_weight))
     elif loss == "lambdaloss":
-        loss_fn = LambdaLoss(model)  # NDCGLoss2PPScheme mặc định — mạnh nhất trong paper gốc
+        if doc_level:
+            loss_fn = _doc_lambda_loss_class()(model)  # max-pool doc + math Lambda ST
+        else:
+            loss_fn = LambdaLoss(model)  # NDCGLoss2PPScheme mặc định — mạnh nhất trong paper gốc
     else:
         loss_fn = ListNetLoss(model)
     logger.info("Loss=%s (pos_weight=%.2f nếu BCE)", loss, positive_weight)

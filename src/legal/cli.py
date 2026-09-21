@@ -341,6 +341,13 @@ def command_ir_train_transformer(args) -> None:
                 args.upsample_multi, "training.upsample_multi",
                 TRAIN_DEFAULTS["upsample_multi"],
             ),
+            doc_level=resolve_flag(
+                args.doc_level, "training.doc_level", TRAIN_DEFAULTS["doc_level"]
+            ),
+            doc_chunk_cap=resolve(
+                args.doc_chunk_cap, "training.doc_chunk_cap",
+                TRAIN_DEFAULTS["doc_chunk_cap"],
+            ),
             learning_rate=resolve(
                 args.learning_rate, "training.learning_rate", TRAIN_DEFAULTS["learning_rate"]
             ),
@@ -1057,6 +1064,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--upsample-multi",
         type=int,
         help="Lặp group câu multi-gold (>1 gold doc) N lần trong train (RFS-style; eval không đổi)",
+    )
+    transformer.add_argument(
+        "--doc-level",
+        action="store_true",
+        default=None,
+        help="Supervision mức doc (v10a): gom pairs theo document, label doc thật, "
+        "max-pool qua chunk trong loss (chỉ với --loss lambdaloss)",
+    )
+    transformer.add_argument(
+        "--doc-chunk-cap",
+        type=int,
+        help="Giữ tối đa N chunk đầu/doc lúc train doc-level (file mine best-first; "
+        "khống chế cost ~v9; inference không đổi)",
     )
     transformer.add_argument(
         "--learning-rate",

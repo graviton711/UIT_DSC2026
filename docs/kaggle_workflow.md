@@ -52,6 +52,7 @@ Không có train track nào đang chạy. Chain chính = adapter production `rer
 | Lever #6 BM25 (first-stage, không phải track) | FAIL 20/09 — đóng lever (benchmark §1b-ter) |
 | **v9-LTR doc-level (local, KHÁC chain-v9)** | **KILL 20/09** (kiểm chứng local XONG, gate 0.9550 không đạt — max deploy +0.16; benchmark §7k) |
 | **v9 listwise LambdaNDCG (chain-v9, GPU)** | dev **0.9437** (+0.3, fix 6/regress 3, multi +1.5) — trượt gate 0.9457 sít sao, chưa submit |
+| **v10a doc-level LambdaNDCG+max-pool (chain-v10, GPU)** | regroup pairs v6 theo doc, custom loss (ST không có pooling hook) — tách v10b (blocker-negs + mine mới) để mỗi bước đúng 1 biến |
 
 Step `measure-window-bm25` đã chạy xong (artifact `window_ranks_dev_bm25.json` về local); nếu máy còn báo state cũ thì `clear-state`.
 
@@ -110,6 +111,9 @@ Mỗi lần `run <step>`:
 | `train-reranker-v9` | T4×2 | data, out-pairs-v6 | *(listwise LambdaNDCG — 1 biến loss so với v7, KHÔNG upsample)* Trả nợ 19/09 (loss chưa từng có số gate): batch 1/GPU + accum 2 + GC bật lại + save/eval 400 → push `out-reranker-v9`. Dev **0.9437** (+0.3, fix 6/regress 3, multi +1.5), trượt gate 0.9457 sít sao |
 | `eval-v9` | T4×2 | data, out-candidates, out-reranker-v9 | *(diagnostic)* Gate v9 → `eval_report_v9.json` (không push) |
 | `predict-v9` | T4×2 | data, out-index, out-lexical, out-reranker-v9 | Submission v9 → `submissions/ir/submission_v9.zip` (chỉ submit khi quyết — kỳ vọng private ~0.935) |
+| `train-reranker-v10` | T4×2 | data, out-pairs-v6 | *(doc-level LambdaNDCG + max-pool — 1 biến granularity nhãn so với v9, KHÔNG mine mới)* Regroup pairs v6 theo doc (label doc thật), custom `compute_loss` (forward chunk micro-batch 32 → max-pool → LambdaLoss ST), train chunk/doc cap 3, batch 1 + accum 2 + GC + save/eval 400 → push `out-reranker-v10`. Gate như v9 (dev ≥ 0.9457 + fix ≥10/regress ≤3 + multi ròng >0) |
+| `eval-v10` | T4×2 | data, out-candidates, out-reranker-v10 | *(diagnostic)* Gate v10 → `eval_report_v10.json` (không push) |
+| `predict-v10` | T4×2 | data, out-index, out-lexical, out-reranker-v10 | Submission v10 → `submissions/ir/submission_v10.zip` (dormant tới khi qua gate) |
 | `measure-window` | CPU | data, out-index, out-lexical | *(diagnostic, 0 GPU)* Đo first-stage sâu dev-500: recall@40/60/80/150/250 + dump top-250 ids → `artifacts/window_ranks_dev.json` (không push, pull về đọc). Quyết track window: golds 41-80 → mở; 100+ → kill. **Kết quả 20/09: window widening KILL** |
 | `measure-window-bm25` | CPU | data, out-index, out-lexical | *(diagnostic, 0 GPU)* Cùng lệnh `measure-window` + `--override retrieval.word_scoring=bm25` → `artifacts/window_ranks_dev_bm25.json`. **Chạy xong 20/09: @40 0.9713 vs TF-IDF 0.9723 < gate 0.9763 → FAIL** (benchmark §1b-ter) |
 | `embed-ft-probe` | T4×2 | data, out-index, out-pairs-v5 | *(diagnostic, e1 track truy hồi — CHẠY XONG 21/09)* Fine-tune bi-encoder in-domain rồi đo `window_recall@40/@5` zero-shot vs fine-tuned → `artifacts/e1_report.json` (không push). **KQ: lift@40 +15.2 (+20.7 @5) nhưng transfer sang hybrid production chỉ +0.3** (offline simulation 0 GPU) → chưa GO full-cycle, chờ stack sau listwise |
@@ -161,6 +165,7 @@ Mỗi step produce intermediate artifact riêng, fault domain tách rõ:
 | `legalir-out-reranker-v7` | `models/reranker-v7/` (LoRA adapter pos-sạch — HÒA v5 0.9407, không submit) | kernel `train-reranker-v7` |
 | `legalir-out-reranker-v8` | `models/reranker-v8/` (LoRA adapter upsample — FAIL gate 0.9397, không submit) | kernel `train-reranker-v8` |
 | `legalir-out-reranker-v9` | `models/reranker-v9/` (LoRA adapter listwise LambdaNDCG — dev 0.9437, chưa quyết submit) | kernel `train-reranker-v9` |
+| `legalir-out-reranker-v10` | `models/reranker-v10/` (LoRA adapter doc-level LambdaNDCG + max-pool — chờ train) | kernel `train-reranker-v10` |
 
 ### Layout dataset adapter (bug 19/09)
 

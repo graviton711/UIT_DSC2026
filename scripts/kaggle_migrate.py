@@ -57,6 +57,7 @@ SLUGS: list[tuple[str, str]] = [
     ("legalir-out-reranker-v7", "LegalIR reranker v7 (LoRA)"),
     ("legalir-out-reranker-v8", "LegalIR reranker v8 (LoRA)"),
     ("legalir-out-reranker-v9", "LegalIR reranker v9 (LoRA)"),
+    ("legalir-out-reranker-v10", "LegalIR reranker v10 (LoRA)"),
     ("legalir-out-qembs", "LegalIR query embeddings (train)"),
     ("legalir-out-scores", "LegalIR reranker zero-shot scores"),
 ]
@@ -87,6 +88,7 @@ MARKER: dict[str, str] = {
     "legalir-out-reranker-v7": "reranker-v7/adapter",
     "legalir-out-reranker-v8": "reranker-v8/adapter",
     "legalir-out-reranker-v9": "reranker-v9/adapter",
+    "legalir-out-reranker-v10": "reranker-v10/adapter",
     "legalir-out-qembs": "qembs_train.npz",
     "legalir-out-scores": "reranker_scores.jsonl",
 }

@@ -2,12 +2,15 @@ import pytest
 
 from legal.training.reranker import (
     LISTWISE_LOSSES,
+    ST_LAMBDA_PINNED,
     TRAIN_DEFAULTS,
     _assert_no_leak,
     _best_checkpoint_args,
     _cap_pairs_per_question,
+    _doc_lambda_loss_class,
     _split_eval,
     _to_bce_rows,
+    _to_doc_listwise_rows,
     _to_listwise_rows,
     _upsample_multi_gold,
     cuda_supports_bf16,
@@ -228,7 +231,7 @@ def test_train_command_resolves_all_defaults(tmp_path):
         max_length=None, batch_size=None, gradient_accumulation=None,
         max_steps=None, max_train_samples=None, resume=None, save_steps=None,
         save_total_limit=None, no_best_checkpoint=None, pos_per_doc=None,
-        upsample_multi=None,
+        upsample_multi=None, doc_level=None, doc_chunk_cap=None,
         gradient_checkpointing=None,
         pos_per_question=None, neg_hard_per_question=None,
         neg_random_per_question=None, learning_rate=None, eval_fraction=None,
@@ -382,4 +385,151 @@ def test_upsample_multi_thieu_document_id_an_toan():
         {"question_id": "q1", "label": 1, "retrieval_score": 0.4},
     ]
     assert _upsample_multi_gold(rows, 4) == rows  # không doc → coi single
+
+
+def _chunkrow(qid, doc, label, passage):
+    return {
+        "question_id": qid, "document_id": doc, "label": label,
+        "retrieval_score": 0.5, "query": f"câu hỏi {qid}", "passage": passage,
+    }
+
+
+def test_to_doc_rows_groups_chunks_and_doc_labels():
+    rows = [
+        _chunkrow("q1", "d1", 1, "gold-a"),
+        _chunkrow("q1", "d1", 1, "gold-b"),  # chunk phụ cùng gold doc → cùng doc
+        _chunkrow("q1", "d9", 0, "neg-a"),
+        _chunkrow("q2", "d2", 1, "gold-c"),
+    ]
+    records = _to_doc_listwise_rows(rows)
+    assert len(records) == 2
+    q1 = next(r for r in records if r["query"] == "câu hỏi q1")
+    assert q1["docs"] == [["gold-a", "gold-b"], ["neg-a"]]  # giữ thứ tự window
+    assert q1["labels"] == [1.0, 0.0]  # label doc = max label chunk
+
+
+def test_to_doc_rows_drops_group_without_gold():
+    rows = [_chunkrow("q1", "d9", 0, "neg-a"), _chunkrow("q2", "d2", 1, "gold")]
+    records = _to_doc_listwise_rows(rows)
+    assert [r["query"] for r in records] == ["câu hỏi q2"]
+
+
+def test_to_doc_rows_chunk_cap_and_missing_doc_id():
+    rows = [
+        _chunkrow("q1", "d1", 1, "a"),
+        _chunkrow("q1", "d1", 1, "b"),
+        _chunkrow("q1", "d1", 1, "c"),
+        _chunkrow("q1", "d9", 0, "n"),
+    ]
+    assert _to_doc_listwise_rows(rows, chunk_cap=2)[0]["docs"][0] == ["a", "b"]
+    assert _to_doc_listwise_rows(rows)[0]["docs"][0] == ["a", "b", "c"]  # None = giữ hết
+    with pytest.raises(ValueError, match="chunk_cap"):
+        _to_doc_listwise_rows(rows, chunk_cap=0)
+    # Row thiếu document_id (test cũ) → mỗi row một doc, không gom, không crash
+    nodoc = [
+        {"question_id": "q1", "label": 1, "query": "câu hỏi q1", "passage": "x"},
+        {"question_id": "q1", "label": 0, "query": "câu hỏi q1", "passage": "y"},
+    ]
+    rec = _to_doc_listwise_rows(nodoc)
+    assert len(rec) == 1 and len(rec[0]["docs"]) == 2
+
+
+def test_doc_level_defaults():
+    assert TRAIN_DEFAULTS["doc_level"] is False
+    assert TRAIN_DEFAULTS["doc_chunk_cap"] == 3
+
+
+def test_train_rejects_doc_level_with_bce(tmp_path):
+    pairs = tmp_path / "p.jsonl"
+    pairs.write_text('{"question_id": "q1", "label": 1}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="doc_level"):
+        train_transformer_reranker(
+            pairs, tmp_path / "o", seed=1, loss="bce", doc_level=True,
+            eval_fraction=0.0,
+        )
+
+
+def test_train_rejects_doc_level_max_train_samples(tmp_path):
+    pairs = tmp_path / "p.jsonl"
+    pairs.write_text('{"question_id": "q1", "label": 1}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="xé group"):
+        train_transformer_reranker(
+            pairs, tmp_path / "o", seed=1, loss="lambdaloss",
+            doc_level=True, max_train_samples=10, eval_fraction=0.0,
+        )
+
+
+def _make_stub_model():
+    """Stub CrossEncoder cho loss tests: điểm tra bảng theo text, có 1 tham
+    số scale để kiểm chứng gradient chảy (stub thật không có param)."""
+    torch = pytest.importorskip("torch")
+
+    class _StubModel:
+        num_labels = 1
+        device = torch.device("cpu")
+
+        def __init__(self, table):
+            self._table = table
+            self.p = torch.nn.Parameter(torch.tensor(1.0))
+
+        def preprocess(self, pairs, prompt=None, task=None):
+            return {"texts": [text for _, text in pairs]}
+
+        def __call__(self, tokens):
+            return {
+                "scores": torch.stack(
+                    [self._table[text] * self.p for text in tokens["texts"]]
+                )
+            }
+
+    return torch, _StubModel
+
+
+def test_st_lambda_version_pinned():
+    st = pytest.importorskip("sentence_transformers")
+    assert st.__version__ == ST_LAMBDA_PINNED  # upgrade ST → re-audit tail copy
+
+
+def test_doc_lambda_parity_single_chunk():
+    # Group 1-chunk/doc phải suy biến về đúng ST LambdaLoss (bitwise).
+    torch, stub_cls = _make_stub_model()
+    st_losses = pytest.importorskip("sentence_transformers.cross_encoder.losses")
+    table = {"c1": torch.tensor(0.7), "c2": torch.tensor(0.2)}
+    doc_loss = _doc_lambda_loss_class()(stub_cls(table))
+    ref_loss = st_losses.LambdaLoss(stub_cls(table))
+    labels = [torch.tensor([1.0, 0.0])]
+    assert torch.equal(
+        doc_loss((["q"], [[["c1"], ["c2"]]]), labels),
+        ref_loss((["q"], [["c1", "c2"]]), labels),
+    )
+
+
+def test_doc_lambda_maxpool_selects_best_chunk():
+    # Doc [c1=0.1, c2=0.9] phải cho đúng điểm như ST chấm c2 đơn (0.9).
+    torch, stub_cls = _make_stub_model()
+    st_losses = pytest.importorskip("sentence_transformers.cross_encoder.losses")
+    table = {
+        "c1": torch.tensor(0.1), "c2": torch.tensor(0.9), "c3": torch.tensor(0.3),
+    }
+    doc_loss = _doc_lambda_loss_class()(stub_cls(table))
+    ref_loss = st_losses.LambdaLoss(stub_cls(table))
+    labels = [torch.tensor([1.0, 0.0])]
+    assert torch.equal(
+        doc_loss((["q"], [[["c1", "c2"], ["c3"]]]), labels),
+        ref_loss((["q"], [["c2", "c3"]]), labels),
+    )
+
+
+def test_doc_lambda_minibatch_invariant_and_backward():
+    torch, stub_cls = _make_stub_model()
+    cls = _doc_lambda_loss_class()
+    table = {"c1": torch.tensor(0.4), "c2": torch.tensor(0.6), "c3": torch.tensor(0.2)}
+    inputs = (["q"], [[["c1", "c2"], ["c3"]]])
+    labels = [torch.tensor([1.0, 0.0])]
+    loss_full = cls(stub_cls(table), mini_batch_size=32)(inputs, labels)
+    stub = stub_cls(table)
+    loss_micro = cls(stub, mini_batch_size=1)(inputs, labels)
+    assert torch.equal(loss_full, loss_micro)
+    loss_micro.backward()  # gradient phải chảy về tham số (qua max-pool)
+    assert stub.p.grad is not None and torch.isfinite(stub.p.grad).all()
 

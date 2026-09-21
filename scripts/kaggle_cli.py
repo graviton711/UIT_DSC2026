@@ -456,6 +456,59 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-index", "out-lexical", "out-reranker-v9"],
         None,
     ),
+    "train-reranker-v10": (
+        # v10a doc-level LambdaNDCG + max-pool: 1 biến duy nhất so với v9 là
+        # GRANULARITY NHÃN (chunk→doc) — regroup pairs v6 theo document_id
+        # (KHÔNG mine mới, neg cũ, loss lambda = v9).
+        # KHÔNG --pos-per-doc: v9 dùng =1 (best-chunk/gold-doc) nhưng v10a cần
+        # GIỮ HẾT chunk gold-doc để max-pool tự chọn (dedup là giết thiết kế).
+        # Custom DocLambdaLoss (ST không có pooling hook): forward chunk
+        # micro-batch 32 → max-pool → math Lambda ST. Memory ≈ v9 (batch 1 +
+        # accum 2 + GC + save/eval 400).
+        # Gate như v9: paired fix ≥10 & regress ≤3 + dev ≥ 0.9457 + multi ròng > 0.
+        "ir",
+        (
+            "train-transformer --config configs/production.yaml --loss lambdaloss --doc-level "
+            "--epochs 1.0 --max-steps=-1 "
+            "--pairs artifacts/training_pairs_v6.jsonl "
+            "--output artifacts/models/reranker-v10 "
+            "--batch-size 1 --gradient-accumulation 2 "
+            "--gradient-checkpointing --save-steps 400 "
+            "--override training.pos_per_question=null "
+            "--override training.neg_hard_per_question=null"
+        ),
+        10,
+        True,
+        ["data", "out-pairs-v6"],
+        "out-reranker-v10",
+    ),
+    "eval-v10": (
+        # Gate v10: chấm adapter v10 trên candidate window — như eval-v9
+        # (inference MaxP không đổi, không cần code eval mới).
+        "ir",
+        (
+            "eval-rerank --config configs/production.yaml --sweep-blend --parallel 2 "
+            "--out artifacts/eval_report_v10.json "
+            "--override reranker.model_path=artifacts/models/reranker-v10"
+        ),
+        4,
+        True,
+        ["data", "out-candidates", "out-reranker-v10"],
+        None,
+    ),
+    "predict-v10": (
+        # Submission v10 (dormant tới khi eval-v10 qua gate).
+        "ir",
+        (
+            "predict --config configs/production.yaml --parallel 2 "
+            "--override reranker.model_path=artifacts/models/reranker-v10 "
+            "--zip-output submissions/ir/submission_v10.zip"
+        ),
+        8,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-v10"],
+        None,
+    ),
     "score-zeroshot": (
         # Zero-shot bge-reranker-v2-m3 score on candidates — GPU T4.
         # Dùng DataParallel khi 2×T4 (tăng ~1.7× throughput với 200/câu).
@@ -580,6 +633,11 @@ STEP_GROUPS: dict[str, str] = {
     "train-reranker-v9": "chain-v9",
     "eval-v9": "chain-v9",
     "predict-v9": "chain-v9",
+    # v10a: doc-level LambdaNDCG + max-pool — 1 biến granularity nhãn so với
+    # v9 (regroup pairs v6, không mine; v10b mine mới để sau).
+    "train-reranker-v10": "chain-v10",
+    "eval-v10": "chain-v10",
+    "predict-v10": "chain-v10",
     "prepare-sft": "qa",
     "train-generator": "qa",
     "predict-qa": "qa",
@@ -662,6 +720,10 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
     "out-reranker-v9": (
         "legalir-out-reranker-v9",
         [ROOT / "artifacts" / "models" / "reranker-v9"],
+    ),
+    "out-reranker-v10": (
+        "legalir-out-reranker-v10",
+        [ROOT / "artifacts" / "models" / "reranker-v10"],
     ),
     "out-qa-generator": ("legalir-out-qa-generator", [ROOT / "artifacts" / "models"]),
     "out-lexical": ("legalir-out-lexical", _lexical_caches()),
