@@ -614,6 +614,68 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-candidates-e1", "out-reranker-e1"],
         None,
     ),
+    "mine-pairs-v10c": (
+        # v10c rewrite offline (CPU): pos giữ nguyên pairs v6, neg thay bằng
+        # chunk docs RRF trên gold (union, top-3/doc, cap 15, fallback cũ).
+        # Đọc pairs v6 (359MB) + candidates (3.7GB, stream) — cấm push local.
+        "ir",
+        (
+            "build-v10c-pairs --pairs artifacts/training_pairs_v6.jsonl "
+            "--candidates artifacts/candidates_top40.jsonl "
+            "--out artifacts/training_pairs_v10c.jsonl"
+        ),
+        4,
+        False,
+        ["out-pairs-v6", "out-candidates"],
+        ["out-pairs-v10c"],
+    ),
+    "train-reranker-v10c": (
+        # v10c: lệnh train Y HỆT v9 (lambdaloss + pos_per_doc=1, batch 1 +
+        # accum 2 + GC + save 400, caps null) — chỉ đổi pairs/output. Pos
+        # train ≡ v9 từng chunk (cùng rows + cùng flag); 1 biến duy nhất =
+        # phân phối neg. Gate như v9, kỳ vọng +0.2–0.4 (§7o).
+        "ir",
+        (
+            "train-transformer --config configs/production.yaml --loss lambdaloss "
+            "--epochs 1.0 --max-steps=-1 "
+            "--pairs artifacts/training_pairs_v10c.jsonl "
+            "--output artifacts/models/reranker-v10c "
+            "--pos-per-doc 1 --batch-size 1 --gradient-accumulation 2 "
+            "--gradient-checkpointing --save-steps 400 "
+            "--override training.pos_per_question=null "
+            "--override training.neg_hard_per_question=null"
+        ),
+        10,
+        True,
+        ["data", "out-pairs-v10c"],
+        "out-reranker-v10c",
+    ),
+    "eval-v10c": (
+        # Gate v10c như v9 — như eval-v9 (inference MaxP không đổi).
+        "ir",
+        (
+            "eval-rerank --config configs/production.yaml --sweep-blend --parallel 2 "
+            "--out artifacts/eval_report_v10c.json "
+            "--override reranker.model_path=artifacts/models/reranker-v10c"
+        ),
+        4,
+        True,
+        ["data", "out-candidates", "out-reranker-v10c"],
+        None,
+    ),
+    "predict-v10c": (
+        # Submission v10c (dormant tới khi eval-v10c qua gate).
+        "ir",
+        (
+            "predict --config configs/production.yaml --parallel 2 "
+            "--override reranker.model_path=artifacts/models/reranker-v10c "
+            "--zip-output submissions/ir/submission_v10c.zip"
+        ),
+        8,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-v10c"],
+        None,
+    ),
     "score-zeroshot": (
         # Zero-shot bge-reranker-v2-m3 score on candidates — GPU T4.
         # Dùng DataParallel khi 2×T4 (tăng ~1.7× throughput với 200/câu).
@@ -743,6 +805,11 @@ STEP_GROUPS: dict[str, str] = {
     "train-reranker-v10": "chain-v10",
     "eval-v10": "chain-v10",
     "predict-v10": "chain-v10",
+    # v10c: blocker-negs — 1 biến phân phối neg so với v9 (pos nguyên).
+    "mine-pairs-v10c": "chain-v10c",
+    "train-reranker-v10c": "chain-v10c",
+    "eval-v10c": "chain-v10c",
+    "predict-v10c": "chain-v10c",
     # e1-full: embedder fine-tune full-cycle (train → re-encode → mine →
     # retrain → retrieve → eval trên window mới).
     "embed-train-full": "chain-e1",
@@ -838,6 +905,15 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
         "legalir-out-reranker-v10",
         [ROOT / "artifacts" / "models" / "reranker-v10"],
     ),
+    # v10c: blocker-negs (pos ≡ v9, rewrite offline từ pairs v6 + candidates).
+    "out-pairs-v10c": (
+        "legalir-out-pairs-v10c",
+        [ROOT / "artifacts" / "training_pairs_v10c.jsonl"],
+    ),
+    "out-reranker-v10c": (
+        "legalir-out-reranker-v10c",
+        [ROOT / "artifacts" / "models" / "reranker-v10c"],
+    ),
     # e1-full: embedder + index/pairs/reranker/candidates trên window mới.
     "out-embed-e1": (
         "legalir-out-embed-e1",
@@ -899,6 +975,8 @@ DATASET_TITLES: dict[str, str] = {
     "out-reranker-v8": "LegalIR reranker v8 (LoRA)",
     "out-reranker-v9": "LegalIR reranker v9 (LoRA)",
     "out-reranker-v10": "LegalIR reranker v10 (LoRA)",
+    "out-pairs-v10c": "LegalIR pairs v10c (blockers)",
+    "out-reranker-v10c": "LegalIR reranker v10c (LoRA)",
     "out-embed-e1": "LegalIR embedder e1 (merged)",
     "out-index-e1": "LegalIR out-index e1 (dense)",
     "out-pairs-e1": "LegalIR pairs e1 (new window)",

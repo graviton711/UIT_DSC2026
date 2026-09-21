@@ -370,6 +370,15 @@ Fix 1 / regress 2, multi 0.6944→0.6778 (net −0.1 dev, McNemar n.s.):
 - 18 câu / 20 golds ngoài window: 4 ở hạng 41–80 (cứu được nhưng 2× cost đổi +0.4 — kill kinh tế), 6 ở 81–250, 10 ngoài 250 (chỉ e1 với tới; simulation đã chứng minh 3 golds 2500+→top-40 convert được).
 - Kết luận: churn 1v2 không pattern, nghi phạm số 1 trắng án → KILL xác nhận, không retry cap-5 (đốt ~2× GPU đuổi nhiễu là sai kinh tế). Partials: `artifacts/v{9,10}/eval_scores_part*.json`; script diff: `artifacts/temp/diff_v7_v8.py` (tái dùng logic RRF).
 
+### 7o. Kiểm chứng local cho v10c — oracle bound + unanimity + rank-climb (21/09, 0 GPU)
+
+Câu hỏi: blocker-negs là đoán mò hay có cơ sở? Ba phép đo trên partials v7/v8/v9/v10 + candidates (read-only, không train):
+- **Oracle bound:** 17 câu convert hoàn toàn + 1 partial nếu gold vượt được mọi blocker (upper bound — thực tế chỉ ăn phần dễ).
+- **Rank-climb (kỳ vọng thực):** số hạng gold phải leo để vào top-5: 8 golds cần 1–3 (near-tie, realistic), 6 cần 5–7, 5 cần 10+ (đòi đổi representation). Kỳ vọng ~1/3 ≈ +0.2–0.4 dev — vừa chạm gate nếu may.
+- **Unanimity (tiền đề):** 17/18 ca scored-miss, cả 4 adapters (BCE v7/v8, lambda v9, doc-lambda v10a) đều xếp blocker trên gold; ngoại lệ duy nhất `28660` split 2–2 (ca fusion-flip: reranker đúng, RRF phá). ⇒ tín hiệu nằm trong DATA, loss/recipe đã cạn — chỉ còn đường data-side hoặc representation-side.
+- Chuẩn kiểm chứng = chuẩn e1-simulation (tiền đề + trần, không thay train thật). Đủ điều kiện đốt ~4h GPU.
+- Phụ: 18 câu / 20 golds ngoài window (4 ở 41–80, 6 ở 81–250, 10 ngoài 250); 19/20 golds ngoài khớp query kém hơn top docs + ngắn hơn 2.3× (thiên vị doc dài của MaxP/overlap) — quần thể mục tiêu của e1, không phải v10c. 3 golds thiếu file corpus local (`288457`, `263763`, `131890`) chờ verify kernel.
+
 ## 8. Sweep N chunk candidate
 
 | N | Retained% | med_pos | med_neg_rank |
@@ -413,6 +422,9 @@ Tái lập reproduce: stack hiện tại deterministic từ data hiện tại (m
   - **Negative (0 GPU, lấy từ window có sẵn)**: (a) **doc xếp TRÊN gold theo RRF** — biết chắc là blocker thật (§7c: mine cũ 0 neg > pos, inference 153/153 blocker > gold ⇒ đây là mảnh còn thiếu), cap 5/câu; (b) ~3 doc **cùng family/version** với gold (cùng `base_number` / cùng `doc_type` + title jaccard ≥ 0.6) — lớp blocker ~23% taxonomy §4.
   - **Train**: 1 epoch, hyperparam giữ như v5 (chỉ đổi data-granularity + loss ⇒ quy được nhân quả). Cost ~4h GPU (ngang v6, KHÔNG 2×).
   - **Gate adopt**: dev (RRF k=60, window 40) ≥ **0.9457** (+0.5 vs v5). Fail → KILL, dừng dòng "sửa tầng chấm".
+- `v10c` — **blocker-negs chunk-level (implement 21/09, chain-v10c): mảnh cuối của spec v10, ý tưởng duy nhất chưa từng chạy riêng.** v10a test nhãn-doc (fail), v10c test đề-luyện: pos giữ nguyên v9 tuyệt đối (rows pos pairs v6 + `--pos-per-doc 1` tại train — **verify local: train-time pos trùng v9 tuyệt đối 6920/6920**), neg thay toàn bộ bằng chunk của docs RRF đứng TRÊN gold (union ≥1 gold, top-3 chunk/doc, cap 15/câu = count cũ; fallback negs v6 khi câu không có blocker — **đo thật: 2188 câu có blocker (34%, TB 7.5 negs) / 4236 fallback (66%, rows ≡ v9 từng dòng)**; 0 group suy biến, qids giữ nguyên). Không mine mới — rewrite offline từ pairs v6 + candidates (chunk text + rank có sẵn, script `scripts/build_v10c_pairs.py`, chạy kernel CPU vì file 3.7GB, cấm push local). 1 biến duy nhất so với v9: phân phối neg. Train/eval/predict như v9, gate cũ, kỳ vọng +0.2–0.4 (kiểm chứng local §7o: oracle 17 câu + unanimity 17/18 + rank-climb).
+  - **Kiểm chứng local trước GPU (21/09, 0 GPU):** oracle bound 17 câu convert + 1 partial nếu gold vượt blocker (upper bound); rank-climb: 8 golds cần nhích 1–3 hạng (realistic), 6 cần 5–7, 5 cần 10+; unanimity: 17/18 ca scored cả 4 adapters (v7/v8/v9/v10a) đều xếp blocker trên gold (ngoại lệ duy nhất `28660` split 2–2 = ca fusion-flip) ⇒ tín hiệu nằm trong DATA, mọi biến loss/recipe đã cạn. Chi tiết §7o.
+  - Fail nữa → đóng vĩnh viễn dòng v10 (không v10d: gộp 2 thứ đã fail là vô lý ablation).
   - ~~v11 = window 80~~ — **KILL bằng lý luận kinh tế 20/09 (user)**: 2× cost rerank chỉ mua +0.57 trần và 0 cải thiện chất lượng xếp hạng ⇒ brute-force, không phải lever. Chỉ xét lại nếu có adapter mới vượt trần cũ rõ rệt.
   - **Kỳ vọng có trần**: oracle near-tie +0.8…+0.9 ⇒ dev tối đa ~0.949–0.950 cho mọi biến thể loss/calibration trên window hiện tại; **0.95 private cần dev ≈ 0.96 > trần fusion tĩnh 0.9573** ⇒ chỉ khả thi nếu đổi hẳn tầng truy hồi (embedder fine-tune, reset chain). Mục tiêu thực tế: **private 0.94 ⇒ dev 0.945–0.950**.
 - `ltr-v9` — **KILL 20/09** (local — khác chain-v9 listwise GPU; spec + kiểm chứng local XONG): doc-level LTR cross-candidate trên window 40. 5-fold OOF chọn params (OOF tốt nhất 0.9356, n=200/leaves=31/lr=0.05), train full 6500 (`train_rest`), eval dev 500 held-out. Protocol tự nhiên (RRF 1:1 với rerank): **0.9423 vs v7 0.9407 (+0.16) / vs v8 0.9397 (+0.26)** — KHÔNG ĐẠT gate 0.9550. Tune α nhiều nhất trên dev: honest 0.9523 (v8) nhưng α-optimal lệch giữa v7/v8 ⇒ không deploy được lên production. Bằng chứng: benchmark §7k; script `artifacts/temp/v9_*.py`.

@@ -258,6 +258,13 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-pairs-v6 → artifacts/training_pairs_v6.jsonl")
         else:
             LOGGER.warning("Không mount được legalir-out-pairs-v6 — thiếu training pairs v6 (full-neg)")
+    if "out-pairs-v10c" in MOUNTS:
+        source = find_input("legalir-out-pairs-v10c")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-pairs-v10c → artifacts/training_pairs_v10c.jsonl")
+        else:
+            LOGGER.warning("Không mount được legalir-out-pairs-v10c — thiếu training pairs v10c (blockers)")
     if "out-candidates" in MOUNTS:
         source = find_input("legalir-out-candidates")
         if source is not None:
@@ -328,6 +335,13 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-reranker-v10 → artifacts/models/")
         else:
             LOGGER.warning("Không mount được legalir-out-reranker-v10 — thiếu adapter v10")
+    if "out-reranker-v10c" in MOUNTS:
+        source = find_input("legalir-out-reranker-v10c")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-reranker-v10c → artifacts/models/")
+        else:
+            LOGGER.warning("Không mount được legalir-out-reranker-v10c — thiếu adapter v10c")
     if "out-embed-e1" in MOUNTS:
         source = find_input("legalir-out-embed-e1")
         if source is not None:
@@ -476,6 +490,14 @@ def run_job() -> int:
             str(PROJECT_DIR / "scripts" / "embed_ft_probe.py"),
             *ARGS[1:],
         ]
+    elif ARGS[0] == "build-v10c-pairs":
+        # v10c (21/09): rewrite pairs v6 (pos nguyên + blocker-negs) — CPU
+        # script độc lập, đọc pairs v6 + candidates, ghi training_pairs_v10c.
+        command = [
+            sys.executable,
+            str(PROJECT_DIR / "scripts" / "build_v10c_pairs.py"),
+            *ARGS[1:],
+        ]
     elif is_training:
         launcher = shutil.which("accelerate") or str(Path(sys.executable).parent / "accelerate")
         command = [launcher, "launch", "-m", "legal.cli", "--task", MODULE, *ARGS]
@@ -600,6 +622,7 @@ ADAPTER_DATASETS: dict[str, str] = {
     "out-reranker-v8": "reranker-v8",
     "out-reranker-v9": "reranker-v9",
     "out-reranker-v10": "reranker-v10",
+    "out-reranker-v10c": "reranker-v10c",
     "out-embed-e1": "embed-e1",
     "out-reranker-e1": "reranker-e1",
 }
@@ -656,6 +679,7 @@ def push_dataset(name: str) -> None:
         "out-reranker-v8": "legalir-out-reranker-v8",
         "out-reranker-v9": "legalir-out-reranker-v9",
         "out-reranker-v10": "legalir-out-reranker-v10",
+        "out-reranker-v10c": "legalir-out-reranker-v10c",
         "out-embed-e1": "legalir-out-embed-e1",
         "out-index-e1": "legalir-out-index-e1",
         "out-pairs-e1": "legalir-out-pairs-e1",
@@ -723,6 +747,13 @@ def push_dataset(name: str) -> None:
     elif name == "out-reranker-v10":
         # 1-track-1 theo chuẩn models/<adapter>/... (xem ADAPTER_DATASETS).
         title = "LegalIR reranker v10 (LoRA)"
+    elif name == "out-pairs-v10c":
+        sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v10c.jsonl"]
+        sources = [s for s in sources if s.is_file()]
+        title = "LegalIR pairs v10c (blockers)"
+    elif name == "out-reranker-v10c":
+        # 1-track-1 theo chuẩn models/<adapter>/... (xem ADAPTER_DATASETS).
+        title = "LegalIR reranker v10c (LoRA)"
     elif name == "out-embed-e1":
         # Model merged plain stage thành models/embed-e1 (xem ADAPTER_DATASETS).
         title = "LegalIR embedder e1 (merged)"

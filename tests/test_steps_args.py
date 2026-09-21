@@ -28,6 +28,7 @@ PSEUDO_COMMANDS = {
     "mine-pairs",
     "eval-rerank",
     "embed-ft-probe",
+    "build-v10c-pairs",
 }
 
 
