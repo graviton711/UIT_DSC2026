@@ -680,6 +680,7 @@ def push_dataset(name: str) -> None:
         "out-reranker-v9": "legalir-out-reranker-v9",
         "out-reranker-v10": "legalir-out-reranker-v10",
         "out-reranker-v10c": "legalir-out-reranker-v10c",
+        "out-pairs-v10c": "legalir-out-pairs-v10c",
         "out-embed-e1": "legalir-out-embed-e1",
         "out-index-e1": "legalir-out-index-e1",
         "out-pairs-e1": "legalir-out-pairs-e1",

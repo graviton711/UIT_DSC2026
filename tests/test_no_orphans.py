@@ -62,6 +62,27 @@ def test_every_dataset_slug_wired_into_kernel_runtime() -> None:
         )
 
 
+def test_runtime_slug_dict_covers_datasets() -> None:
+    """slug-map trong push_dataset() phải có entry cho mọi DATASETS.
+
+    Bài học 21/09 (v10c): test substring slug cũ pass nhờ mount block trong
+    khi KeyError xảy ra ở dict lookup `"name": "legalir-..." — rewrite 68s
+    xong rồi chết lúc push. Check regex đúng form dict-entry mới bắt được.
+    Ngoại lệ: `data` push thủ công từ local, không qua kernel.
+    """
+    import re
+
+    module = _load_cli()
+    runtime_text = _text_of("kaggle_runtime.py")
+    for name in sorted(module.DATASETS):
+        if name == "data":
+            continue
+        assert re.search(rf'^\s*"{name}":\s*"legalir-', runtime_text, re.MULTILINE), (
+            f"dataset {name} thiếu entry slug-dict trong push_dataset() — "
+            "kernel push sẽ KeyError sau khi job xong"
+        )
+
+
 def test_step_push_targets_exist_in_datasets() -> None:
     """Mọi dataset step push phải có trong DATASETS (kẻo push vào hư không)."""
     module = _load_cli()
