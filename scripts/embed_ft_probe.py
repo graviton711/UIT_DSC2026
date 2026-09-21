@@ -225,13 +225,20 @@ def main() -> None:
     if args.save_model:
         # Merge LoRA vào base → model plain (index-dense load như model
         # thường qua --override retrieval.dense.model, KHÔNG cần code mới).
+        # 21/09 lần 3: `model[0].auto_model = ...merge...` gán vào property
+        # read-only bị nn.Module nuốt lặng (giống bug adapter) → save ra
+        # layout adapter (e1/ + mất 0_Transformer) → reload crash. Gán .model.
         # Verify reload: encode mẫu trước/sau, lệch > 1e-3 là die.
         from sentence_transformers import SentenceTransformer as _ST
         probe_texts = (anchors[:10] + positives[:10])[:20]
         before = np.asarray(model.encode(
             probe_texts, batch_size=8, normalize_embeddings=True,
             show_progress_bar=False, convert_to_numpy=True), dtype=np.float32)
-        model[0].auto_model = model[0].auto_model.merge_and_unload()
+        model[0].model = model[0].auto_model.merge_and_unload()
+        if "peft" in type(model[0].auto_model).__module__:
+            raise SystemExit(
+                "LỖI: merge không nhả peft wrapper "
+                f"({type(model[0].auto_model).__name__}) — gán rơi vào void, dừng")
         out_dir = Path(args.save_model)
         out_dir.mkdir(parents=True, exist_ok=True)
         model.save_pretrained(str(out_dir))
