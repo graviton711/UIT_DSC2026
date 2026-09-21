@@ -258,3 +258,14 @@ def test_kernel_bootstrap_silences_tqdm_everywhere() -> None:
     runtime_text = (SCRIPTS / "kaggle_runtime.py").read_text(encoding="utf-8")
     assert 'os.environ.setdefault("TQDM_DISABLE", "1")' in runtime_text
     assert 'os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")' in runtime_text
+
+
+def test_check_mounts_empty_list_returns_empty() -> None:
+    """Step không mount gì (migrate-datasets) không được crash.
+
+    Bug 20/09: ThreadPoolExecutor(max_workers=min(0, 5)) raise ValueError —
+    đường mounts=[] chưa từng chạy/test tới khi migrate cần nó.
+    """
+    module = _load_cli()
+    assert module._check_mounts([], set()) == set()
+    assert module._check_mounts([], None) == set()

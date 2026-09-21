@@ -1020,6 +1020,10 @@ def _check_mounts(mounts: list[str], allow_missing: set[str] | None = None) -> s
     Trả về set tên mount KHÔNG mount được (để caller prune khỏi dataset_sources
     — Kaggle reject kernel push nếu source trỏ dataset không tồn tại).
     """
+    if not mounts:
+        # Step không mount gì (vd migrate-datasets chạy notebook độc lập) —
+        # ThreadPoolExecutor(0) crash, trong khi không có gì để check.
+        return set()
     allow_missing = allow_missing or set()
     missing: set[str] = set()
     from concurrent.futures import ThreadPoolExecutor, TimeoutError, as_completed
