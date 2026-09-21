@@ -761,6 +761,7 @@ DATASET_TITLES: dict[str, str] = {
     "out-reranker-v7": "LegalIR reranker v7 (LoRA)",
     "out-reranker-v8": "LegalIR reranker v8 (LoRA)",
     "out-reranker-v9": "LegalIR reranker v9 (LoRA)",
+    "out-reranker-v10": "LegalIR reranker v10 (LoRA)",
     "out-qa-generator": "LegalIR QA generator (LoRA Qwen3-1.7B)",
     "out-lexical": "LegalIR lexical cache",
     "out-candidates": "LegalIR candidates top-40",
