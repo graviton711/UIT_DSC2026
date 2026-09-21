@@ -51,6 +51,10 @@ Khác Round 1:
 - **Verify marker file cụ thể** (vd `legalir/dev_500.json`) ngay sau unzip và
   sau khi `create + ready` — thiếu là `die` ngay
 - **Slug đích chưa đầy đủ** (cả bản rác từ lần chạy hỏng) sẽ bị đè version mới
-- **Idempotent** — slug đã đầy đủ thì bỏ qua
+- **Thay thế toàn bộ, không skip** (quyết 21/09): migrate là clone một lần để
+  làm tiếp ở acc còn GPU, src là source of truth — đích có marker cũng đè lại
+  hết. Skip-if-marker chỉ tạo nghi ngờ ("data bên trong có giống nhau không?")
+  mà không tiết kiệm gì đáng kể. Hệ quả: file chỉ có ở đích sẽ MẤT — cần giữ
+  gì thì merge vào src trước.
 - **Credentials plaintext** trong kernel private (.env nhúng qua ENV_VARS) —
   đừng public kernel. Multi-account là vùng xám ToS Kaggle

@@ -13,8 +13,12 @@ Env cần thiết (set trong notebook cell trước khi chạy):
                               suy ra được username)
     MIGRATE_SOURCE_TOKEN    = token acc NGUỒN (alias: KAGGLE_API_TOKEN_OLD)
 
-Mỗi slug: download từ nguồn (--unzip) -> `datasets create` dưới đích -> poll status.
-Dataset đã tồn tại ở đích thì bỏ qua (idempotent — chạy lại thoải mái).
+Mỗi slug: download từ nguồn (--unzip) -> `datasets create`/`version` dưới đích
+-> poll status. LUÔN thay thế toàn bộ (kể cả đích đã có marker) — migrate là
+clone một lần để làm tiếp ở acc còn GPU, src là source of truth duy nhất;
+check "đã có thì bỏ qua" chỉ tạo nghi ngờ mà không tiết kiệm được gì đáng kể.
+Hệ quả: file chỉ có ở đích (không có ở nguồn) sẽ MẤT sau version push —
+cần giữ gì thì merge vào src trước khi migrate.
 
 Phạm vi (20/09): toàn bộ dataset IR còn sống. BỎ QUA có chủ ý:
   - retired (v2/hybrid/v4/micro/listnet/lambda/st-bce — xem RETIRED_DATASETS
@@ -216,9 +220,11 @@ def migrate_one(slug: str, title: str, src: dict[str, str], dst: dict[str, str],
                 dst_user: str, workdir: str) -> None:
     full_dst = f"{dst_user}/{slug}"
     marker = MARKER[slug]
-    if has_marker(listing(dst, full_dst), marker):
-        LOG.info(f"[migrate]{slug}: đã đầy đủ ở acc đích (marker OK) — bỏ qua")
-        return
+    # KHÔNG skip khi đích đã có marker — luôn thay thế toàn bộ bằng nội dung
+    # nguồn (xem docstring). Chỉ log để operator biết đây là create hay version.
+    exists = dataset_status(dst, full_dst) is not None
+    LOG.info(f"[migrate]{slug}: thay thế toàn bộ từ nguồn "
+             f"({'version' if exists else 'create mới'})")
 
     target_dir = os.path.join(workdir, slug)
     shutil.rmtree(target_dir, ignore_errors=True)
@@ -266,7 +272,7 @@ def migrate_one(slug: str, title: str, src: dict[str, str], dst: dict[str, str],
         }, handle)
 
     LOG.info(f"[migrate]{slug}: đẩy lên acc đích...")
-    if dataset_status(dst, full_dst) is None:
+    if not exists:
         result = run(["kaggle", "datasets", "create", "-p", target_dir,
                       "--dir-mode", "zip"], dst, cwd=target_dir)
     else:
