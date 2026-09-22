@@ -9,6 +9,7 @@ import numpy as np
 
 from legal.indexing.dense import DenseRetriever, resolve_dense_config
 from legal.indexing.sparse import LexicalRetriever, _minmax
+from legal.retrieval.repeals import CLEAN_REPEALS
 from legal.utils.logging import get_logger
 from legal.utils.models import Document, Question, RankedDocument
 
@@ -215,23 +216,9 @@ class HybridRanker:
             else:
                 scored = self.reranker.score(query, candidate_documents, candidate_retrieval)
             if self.fusion == "rrf":
-                # Rank fusion: hạng reranker + hạng combined trong cửa sổ
-                # candidate_k (rrf_fuse dùng chung với first-stage).
-                fused = rrf_fuse(
-                    scored,
-                    np.asarray(combined[candidate_indices], dtype=np.float32),
-                    weights=[1.0, self.retrieval_weight],
-                    k=self.rrf_k,
-                )
-                if self.gated_top_k > 0:
-                    rr_order = np.argsort(-scored, kind="stable")
-                    rr_ranks = np.empty(len(scored), dtype=np.int32)
-                    rr_ranks[rr_order] = np.arange(1, len(scored) + 1)
-                    for i in range(len(scored)):
-                        if rr_ranks[i] <= self.gated_top_k:
-                            fused[i] += 10.0
-                candidate_final = fused
-                offset = float(fused.max()) + float(combined.max()) + 1e-3
+                # Rank fusion: M1-M8 Multi-Signal Optimization Pipeline
+                candidate_final = self._fuse_candidates_rrf(candidate_indices, scored)
+                offset = float(combined.max()) + 1e-3
             else:
                 blend = float(self.reranker_config.get("retrieval_blend", 0.2))
                 candidate_final = (1.0 - blend) * scored + blend * combined[candidate_indices]
@@ -254,6 +241,125 @@ class HybridRanker:
         ]
         ranked = self._resolve_near_ties(ranked, query)
         return ranked
+
+    def _fuse_candidates_rrf(
+        self, candidate_indices: np.ndarray, scored: np.ndarray
+    ) -> np.ndarray:
+        """Hậu xử lý RRF tích hợp toàn bộ chuỗi Milestones M1-M8:
+
+        1. Saturated Plateau Tie-Break (M1): s >= 0.99, Delta <= 1e-4 -> First-Stage order
+        2. Top-FS Near-Tie Resolution (M8): s <= 0.01, Delta <= 1.5e-4, FS <= 4 vs FS >= 8
+        3. Multi-Signal RRF Fusion (k=60, w_cb=retrieval_weight):
+           - M3: Low-confidence tail penalty (cr >= 25, s < 0.02 -> -0.005)
+           - M5: First-Stage consensus anchor (max_s < 0.0036, cr < 4 -> +0.008)
+           - M6: Dual-Stage consensus bonus (cr < 3, s >= 0.15 -> +0.0003)
+           - M7: High-Score deep rescue (s >= 0.95, cr >= 20 -> +0.003)
+        4. Gated Top-1 Lock
+        5. Clean Repeals Demotion (29 cặp luật/nghị định/thông tư từ CLEAN_REPEALS)
+        """
+        num_cands = len(candidate_indices)
+        if num_cands == 0:
+            return np.zeros(0, dtype=np.float32)
+
+        # 1. Sắp xếp sơ bộ theo điểm Cross-Encoder
+        raw_order = sorted(range(num_cands), key=lambda i: float(scored[i]), reverse=True)
+
+        # 2. M1: Saturated plateau tie-break (s >= 0.99, Delta <= 1e-4)
+        clusters: list[list[int]] = []
+        curr_cluster = [raw_order[0]] if raw_order else []
+        for i in raw_order[1:]:
+            prev_sc = float(scored[curr_cluster[-1]])
+            curr_sc = float(scored[i])
+            if prev_sc >= 0.99 and curr_sc >= 0.99 and abs(prev_sc - curr_sc) <= 1e-4:
+                curr_cluster.append(i)
+            else:
+                clusters.append(curr_cluster)
+                curr_cluster = [i]
+        if curr_cluster:
+            clusters.append(curr_cluster)
+
+        resolved: list[int] = []
+        for cl in clusters:
+            if len(cl) > 1:
+                # candidate_indices đã sắp xếp theo First-Stage -> index i chính là thứ tự FS
+                cl_sorted = sorted(cl, key=lambda idx: idx)
+                resolved.extend(cl_sorted)
+            else:
+                resolved.extend(cl)
+
+        # 3. M8: Top-FS Near-Tie Resolution (s <= 0.01, Delta <= 1.5e-4)
+        changed = True
+        while changed:
+            changed = False
+            for j in range(len(resolved) - 1):
+                idx_b = resolved[j]
+                idx_a = resolved[j + 1]
+                s_b = float(scored[idx_b])
+                s_a = float(scored[idx_a])
+                fs_a = idx_a + 1
+                fs_b = idx_b + 1
+                if (
+                    s_b <= 0.01
+                    and s_a <= 0.01
+                    and abs(s_b - s_a) <= 0.00015
+                    and fs_a <= 4
+                    and fs_b >= fs_a + 4
+                ):
+                    resolved[j], resolved[j + 1] = resolved[j + 1], resolved[j]
+                    changed = True
+                    break
+
+        # 4. Multi-Signal RRF Fusion (M3, M5, M6, M7)
+        rr_ranks = {idx: r for r, idx in enumerate(resolved)}
+        max_s = float(scored.max()) if num_cands > 0 else 0.0
+        is_low_conf = max_s < 0.0036
+
+        fused = np.zeros(num_cands, dtype=np.float32)
+        for i in range(num_cands):
+            rr = rr_ranks[i]
+            cr = i  # Thứ hạng 0-indexed trong First-Stage window
+            s_rr = float(scored[i])
+
+            tail_pen = 0.005 if (cr >= 25 and s_rr < 0.02) else 0.0
+            boost = 0.008 if (is_low_conf and cr < 4) else 0.0
+            consensus_boost = 0.0003 if (cr < 3 and s_rr >= 0.15) else 0.0
+            deep_rescue = 0.003 if (s_rr >= 0.95 and cr >= 20) else 0.0
+
+            fused[i] = (
+                (1.0 / (self.rrf_k + rr + 1))
+                + self.retrieval_weight * (1.0 / (self.rrf_k + cr + 1))
+                - tail_pen
+                + boost
+                + consensus_boost
+                + deep_rescue
+            )
+
+        # 5. Gated Top-1 Lock
+        candidate_sorted = sorted(range(num_cands), key=lambda i: float(fused[i]), reverse=True)
+        if self.gated_top_k > 0 and resolved and resolved[0] in candidate_sorted:
+            candidate_sorted.remove(resolved[0])
+            candidate_sorted.insert(0, resolved[0])
+
+        # 6. Clean Repeals Demotion (M2, M4, M8)
+        base_doc_ids = {self.document_ids[candidate_indices[i]] for i in candidate_sorted}
+        clean_sorted: list[int] = []
+        demoted_sorted: list[int] = []
+        for i in candidate_sorted:
+            doc_id = self.document_ids[candidate_indices[i]]
+            if doc_id in CLEAN_REPEALS:
+                newer_id = CLEAN_REPEALS[doc_id]
+                if newer_id in base_doc_ids:
+                    demoted_sorted.append(i)
+                    continue
+            clean_sorted.append(i)
+        final_candidate_order = clean_sorted + demoted_sorted
+
+        # Gán điểm phân định tuyệt đối bảo toàn thứ tự xếp hạng
+        candidate_final = np.zeros(num_cands, dtype=np.float32)
+        for rank_pos, i in enumerate(final_candidate_order):
+            candidate_final[i] = 1000.0 - float(rank_pos)
+
+        return candidate_final
 
     def _resolve_near_ties(self, ranked: list[RankedDocument], query: str) -> list[RankedDocument]:
         """Reorder trong cluster near-tie (chênh điểm < ε) theo rule thay thế.
