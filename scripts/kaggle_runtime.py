@@ -342,6 +342,20 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-reranker-v10c → artifacts/models/")
         else:
             LOGGER.warning("Không mount được legalir-out-reranker-v10c — thiếu adapter v10c")
+    if "out-reranker-v10ln" in MOUNTS:
+        source = find_input("legalir-out-reranker-v10ln")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-reranker-v10ln → artifacts/models/")
+        else:
+            LOGGER.warning("Không mount được legalir-out-reranker-v10ln — thiếu adapter v10ln")
+    if "out-reranker-vn" in MOUNTS:
+        source = find_input("legalir-out-reranker-vn")
+        if source is not None:
+            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
+            LOGGER.info("Copy out-reranker-vn → artifacts/models/")
+        else:
+            LOGGER.warning("Không mount được legalir-out-reranker-vn — thiếu adapter vn")
     if "out-embed-e1" in MOUNTS:
         source = find_input("legalir-out-embed-e1")
         if source is not None:
@@ -623,6 +637,8 @@ ADAPTER_DATASETS: dict[str, str] = {
     "out-reranker-v9": "reranker-v9",
     "out-reranker-v10": "reranker-v10",
     "out-reranker-v10c": "reranker-v10c",
+    "out-reranker-v10ln": "reranker-v10ln",
+    "out-reranker-vn": "reranker-vn",
     "out-embed-e1": "embed-e1",
     "out-reranker-e1": "reranker-e1",
 }
@@ -680,6 +696,8 @@ def push_dataset(name: str) -> None:
         "out-reranker-v9": "legalir-out-reranker-v9",
         "out-reranker-v10": "legalir-out-reranker-v10",
         "out-reranker-v10c": "legalir-out-reranker-v10c",
+        "out-reranker-v10ln": "legalir-out-reranker-v10ln",
+        "out-reranker-vn": "legalir-out-reranker-vn",
         "out-pairs-v10c": "legalir-out-pairs-v10c",
         "out-embed-e1": "legalir-out-embed-e1",
         "out-index-e1": "legalir-out-index-e1",
@@ -748,6 +766,12 @@ def push_dataset(name: str) -> None:
     elif name == "out-reranker-v10":
         # 1-track-1 theo chuẩn models/<adapter>/... (xem ADAPTER_DATASETS).
         title = "LegalIR reranker v10 (LoRA)"
+    elif name == "out-reranker-vn":
+        # 1-track-1 theo chuẩn models/<adapter>/... (xem ADAPTER_DATASETS).
+        title = "LegalIR reranker vn (LoRA)"
+    elif name == "out-reranker-v10ln":
+        # 1-track-1 theo chuẩn models/<adapter>/... (xem ADAPTER_DATASETS).
+        title = "LegalIR reranker v10ln (LoRA)"
     elif name == "out-pairs-v10c":
         sources = [OUTPUT_DIR / "artifacts" / "training_pairs_v10c.jsonl"]
         sources = [s for s in sources if s.is_file()]

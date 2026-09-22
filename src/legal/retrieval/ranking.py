@@ -16,20 +16,30 @@ from legal.utils.models import Document, Question, RankedDocument
 os.environ.setdefault("TRANSFORMERS_TQDM_DISABLE", "1")
 
 
-def rrf_fuse(*streams: np.ndarray, k: float = 60.0) -> np.ndarray:
+def rrf_fuse(
+    *streams: np.ndarray,
+    weights: list[float] | tuple[float, ...] | None = None,
+    k: float = 60.0,
+) -> np.ndarray:
     """Reciprocal Rank Fusion dùng chung inference + mining (fix 14/09).
 
     Cùng công thức từng nằm rời ở `_retrieval_scores` và
     `_hybrid_candidate_doc_ids` (bản sao tay — drift class). k=60 chuẩn:
     gold mà MỘT retriever tin (hạng cao) vẫn được giữ dù retriever kia
-    chấm thấp.
+    chấm thấp. Hỗ trợ weights không đối xứng (Reranker dominance).
     """
     fused = np.zeros(len(streams[0]), dtype=np.float32)
-    for scores in streams:
+    if weights is None:
+        stream_weights = [1.0] * len(streams)
+    else:
+        stream_weights = list(weights)
+    for w, scores in zip(stream_weights, streams):
+        if w <= 0.0:
+            continue
         order = np.argsort(-scores, kind="stable")
         ranks = np.empty(len(scores), dtype=np.float32)
         ranks[order] = np.arange(1, len(scores) + 1, dtype=np.float32)
-        fused += 1.0 / (k + ranks)
+        fused += float(w) / (k + ranks)
     return fused
 
 
@@ -92,6 +102,11 @@ class HybridRanker:
         # phiếu bằng hạng) nên near_tie bị bỏ qua khi fusion=rrf.
         self.fusion = str(self.reranker_config.get("fusion", "weighted"))
         self.rrf_k = float(self.reranker_config.get("rrf_k", 60.0))
+        # Reranker Dominance: retrieval_weight < 1.0 hạ tỷ trọng first-stage
+        # để ngăn first-stage phủ quyết (veto) docs reranker xếp cao. gated_top_k > 0
+        # bảo toàn tuyệt đối top-k của reranker ở đầu danh sách.
+        self.retrieval_weight = float(self.reranker_config.get("retrieval_weight", 1.0))
+        self.gated_top_k = int(self.reranker_config.get("gated_top_k", 0))
         self.documents_by_id = {document.document_id: document for document in documents}
         self._stage_times: dict[str, float] = {
             "score_all": 0.0,
@@ -185,8 +200,16 @@ class HybridRanker:
                 fused = rrf_fuse(
                     scored,
                     np.asarray(combined[candidate_indices], dtype=np.float32),
+                    weights=[1.0, self.retrieval_weight],
                     k=self.rrf_k,
                 )
+                if self.gated_top_k > 0:
+                    rr_order = np.argsort(-scored, kind="stable")
+                    rr_ranks = np.empty(len(scored), dtype=np.int32)
+                    rr_ranks[rr_order] = np.arange(1, len(scored) + 1)
+                    for i in range(len(scored)):
+                        if rr_ranks[i] <= self.gated_top_k:
+                            fused[i] += 10.0
                 candidate_final = fused
                 offset = float(fused.max()) + float(combined.max()) + 1e-3
             else:

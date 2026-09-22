@@ -138,6 +138,8 @@ def main() -> None:
     pool = []
     with Path("artifacts/training_pairs_v5.jsonl").open(encoding="utf-8") as fh:
         for line in fh:
+            if not line.strip():
+                continue
             row = json.loads(line)
             if not int(row["label"]):
                 continue

@@ -76,3 +76,4 @@ Ghi chú tên (xong 18/09): `retrieve_candidates.py` log `window_hit_rate@K`
   v10a dev 0.9427 FAIL gate → KILL dòng "sửa tầng chấm".
 - Bản cải tiến chỉ adopt khi hơn baseline trên cùng protocol (dev gate + số test):
   dev McNemar p < 0.05 và test không thua (trừ drift ±1 điểm đã biết).
+- **Band nhiễu đọc gate (22/09):** recompute local lệch kernel ±0.001 (nửa câu) do numpy/BLAS ulp lật hạng hòa tuyệt đối; ~8 câu swing đảo qua mọi adapter. Mọi verdict cách gate <2 câu net phải ghi kèm ±nhiễu — gate dev không đủ mịn, private mới là gate thật.

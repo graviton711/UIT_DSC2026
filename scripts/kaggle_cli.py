@@ -676,6 +676,113 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         ["data", "out-index", "out-lexical", "out-reranker-v10c"],
         None,
     ),
+    "train-reranker-v10ln": (
+        # v10ln ListNet retry 1 phát (blocker-negs + recipe SOTA listwise):
+        # IDENTICAL v10c, chỉ đổi loss lambda→listnet (skew pathology SL@K)
+        # + LR 5e-5 (giữa SOTA 2e-5 và data ít) + accum 8 (= batch 16, khớp
+        # SOTA + rank gradient ≤16) + save/eval 100 (bắt buộc: ~380
+        # steps/epoch < 400 — giữ 400 là mù cả epoch). Head giữ nguyên
+        # (tiền lệ v9), max_grad_norm giữ default (batch↑+LR↓ tự hết cắn).
+        # Gate như v9, kỳ vọng +0.2–0.4. Fail thì đóng vĩnh viễn dòng v10.
+        "ir",
+        (
+            "train-transformer --config configs/production.yaml --loss listnet "
+            "--epochs 1.0 --max-steps=-1 "
+            "--pairs artifacts/training_pairs_v10c.jsonl "
+            "--output artifacts/models/reranker-v10ln "
+            "--pos-per-doc 1 --batch-size 1 --gradient-accumulation 8 "
+            "--gradient-checkpointing --save-steps 100 "
+            "--learning-rate 0.00005 "
+            "--override training.pos_per_question=null "
+            "--override training.neg_hard_per_question=null"
+        ),
+        10,
+        True,
+        ["data", "out-pairs-v10c"],
+        "out-reranker-v10ln",
+    ),
+    "eval-v10ln": (
+        # Gate v10ln như v9 — như eval-v10c (inference MaxP không đổi).
+        "ir",
+        (
+            "eval-rerank --config configs/production.yaml --sweep-blend --parallel 2 "
+            "--out artifacts/eval_report_v10ln.json "
+            "--override reranker.model_path=artifacts/models/reranker-v10ln"
+        ),
+        4,
+        True,
+        ["data", "out-candidates", "out-reranker-v10ln"],
+        None,
+    ),
+    "predict-v10ln": (
+        # Submission v10ln (dormant tới khi eval-v10ln qua gate).
+        "ir",
+        (
+            "predict --config configs/production.yaml --parallel 2 "
+            "--override reranker.model_path=artifacts/models/reranker-v10ln "
+            "--zip-output submissions/ir/submission_v10ln.zip"
+        ),
+        8,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-v10ln"],
+        None,
+    ),
+    "train-reranker-vn": (
+        # vn base-model swap: pairs v6 + pos_per_doc=1 + caps null + lambdaloss
+        # (pipeline data đã chứng minh qua v9) + RECIPE SOTA (LR 5e-5, batch 16,
+        # save/eval 100 — như v10ln, KHÔNG recipe cũ 2e-4/batch 4 của v9).
+        # Lý do (21/09): LR-sensitivity khác nhau theo base — test base mới
+        # bằng LR cũ có nguy cơ false negative (recipe phá base này, đổ oan
+        # cho base). Recipe SOTA nhẹ nhàng hơn nên công bằng cross-base hơn,
+        # và là hằng số chung cho mọi track mới (so sánh sau này sạch).
+        # Đánh đổi thừa nhận: vn-vs-v9 thành 2 biến (base + recipe) — residual
+        # nhỏ hơn false-negative của giữ recipe cũ. Base AITeamVN/
+        # Vietnamese_Reranker (XLM-R seqcls đã verify tương thích).
+        # Gate như v9.
+        "ir",
+        (
+            "train-transformer --config configs/production.yaml --loss lambdaloss "
+            "--epochs 1.0 --max-steps=-1 "
+            "--pairs artifacts/training_pairs_v6.jsonl "
+            "--output artifacts/models/reranker-vn "
+            "--base-model AITeamVN/Vietnamese_Reranker "
+            "--pos-per-doc 1 --batch-size 1 --gradient-accumulation 8 "
+            "--gradient-checkpointing --save-steps 100 "
+            "--learning-rate 0.00005 "
+            "--override training.pos_per_question=null "
+            "--override training.neg_hard_per_question=null"
+        ),
+        10,
+        True,
+        ["data", "out-pairs-v6"],
+        "out-reranker-vn",
+    ),
+    "eval-vn": (
+        # Gate vn như v9 — như eval-v9 (inference MaxP không đổi).
+        "ir",
+        (
+            "eval-rerank --config configs/production.yaml --sweep-blend --parallel 2 "
+            "--out artifacts/eval_report_vn.json "
+            "--override reranker.model_path=artifacts/models/reranker-vn"
+        ),
+        4,
+        True,
+        ["data", "out-candidates", "out-reranker-vn"],
+        None,
+    ),
+    "predict-vn": (
+        # Submission vn (dormant tới khi eval-vn qua gate).
+        "ir",
+        (
+            "predict --config configs/production.yaml --parallel 2 "
+            "--override reranker.model_path=artifacts/models/reranker-vn "
+            "--zip-output submissions/ir/submission_vn.zip"
+        ),
+        8,
+        True,
+        ["data", "out-index", "out-lexical", "out-reranker-vn"],
+        None,
+    ),
     "score-zeroshot": (
         # Zero-shot bge-reranker-v2-m3 score on candidates — GPU T4.
         # Dùng DataParallel khi 2×T4 (tăng ~1.7× throughput với 200/câu).
@@ -810,6 +917,14 @@ STEP_GROUPS: dict[str, str] = {
     "train-reranker-v10c": "chain-v10c",
     "eval-v10c": "chain-v10c",
     "predict-v10c": "chain-v10c",
+    # v10ln: ListNet retry 1 phát (IDENTICAL v10c, chỉ đổi loss + recipe SOTA).
+    "train-reranker-v10ln": "chain-v10ln",
+    "eval-v10ln": "chain-v10ln",
+    "predict-v10ln": "chain-v10ln",
+    # vn: base-model swap — 1 biến base model so với v9.
+    "train-reranker-vn": "chain-vn",
+    "eval-vn": "chain-vn",
+    "predict-vn": "chain-vn",
     # e1-full: embedder fine-tune full-cycle (train → re-encode → mine →
     # retrain → retrieve → eval trên window mới).
     "embed-train-full": "chain-e1",
@@ -905,6 +1020,14 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
         "legalir-out-reranker-v10",
         [ROOT / "artifacts" / "models" / "reranker-v10"],
     ),
+    "out-reranker-vn": (
+        "legalir-out-reranker-vn",
+        [ROOT / "artifacts" / "models" / "reranker-vn"],
+    ),
+    "out-reranker-v10ln": (
+        "legalir-out-reranker-v10ln",
+        [ROOT / "artifacts" / "models" / "reranker-v10ln"],
+    ),
     # v10c: blocker-negs (pos ≡ v9, rewrite offline từ pairs v6 + candidates).
     "out-pairs-v10c": (
         "legalir-out-pairs-v10c",
@@ -975,6 +1098,8 @@ DATASET_TITLES: dict[str, str] = {
     "out-reranker-v8": "LegalIR reranker v8 (LoRA)",
     "out-reranker-v9": "LegalIR reranker v9 (LoRA)",
     "out-reranker-v10": "LegalIR reranker v10 (LoRA)",
+    "out-reranker-vn": "LegalIR reranker vn (LoRA)",
+    "out-reranker-v10ln": "LegalIR reranker v10ln (LoRA)",
     "out-pairs-v10c": "LegalIR pairs v10c (blockers)",
     "out-reranker-v10c": "LegalIR reranker v10c (LoRA)",
     "out-embed-e1": "LegalIR embedder e1 (merged)",

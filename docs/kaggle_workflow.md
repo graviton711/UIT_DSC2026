@@ -54,6 +54,8 @@ Không có train track nào đang chạy. Chain chính = adapter production `rer
 | **v9 listwise LambdaNDCG (chain-v9, GPU)** | dev **0.9437** (+0.3, fix 6/regress 3, multi +1.5) — trượt gate dev sít sao nhưng **private 0.9324 (+0.13 vs v5) = CHAMPION mới 21/09**, transfer thật |
 | **v10a doc-level LambdaNDCG+max-pool (chain-v10, GPU)** | dev **0.9427** (−0.1 vs v9) — **FAIL gate → KILL 21/09 cả dòng "sửa tầng chấm" (kèm v10b)** |
 | **v10c blocker-negs chunk-level (chain-v10c, GPU)** | mảnh cuối spec v10 (blocker-negs chưa từng chạy riêng): pos ≡ v9, neg = chunk docs RRF trên gold, rewrite offline, gate cũ, kỳ vọng +0.2–0.4 |
+| **v10ln ListNet retry (chain-v10ln, GPU)** | STOP giữa train ~epoch 0.55 (loss plateau 2.5, P(gold)≈0.08) — KHÔNG số gate, giả thuyết quay về chưa-test. Dồn quota cho vn |
+| **vn base-model swap (chain-vn, GPU)** | dev **0.9437/0.9447 (tie-flip)** — **FAIL gate → KILL 22/09.** Đổi 2 lấy 2 trong ~8 câu swing, multi lùi; ensemble v9+vn thua solo. Base không phải đòn bẩy |
 | **e1-full fine-tune embedder (chain-e1, GPU)** | post-mortem v10a §7n xong — đường duy nhất còn lại: train LoRA 2 epochs → re-encode 267k (batch 64) → window mới → retrain v9-recipe. Gate end-to-end dev ≥ 0.9457 |
 
 Step `measure-window-bm25` đã chạy xong (artifact `window_ranks_dev_bm25.json` về local); nếu máy còn báo state cũ thì `clear-state`.
@@ -63,7 +65,7 @@ Step `measure-window-bm25` đã chạy xong (artifact `window_ranks_dev_bm25.jso
 - `chain-lambda`/`chain-st` (mine-v4/train-lambda/eval-lambda/predict-lambda/train-bce-v4/eval-bce-v4): train crash / 0-pos, chưa từng ra số gate — cắt 19/09.
 - `chain-v6` (mine-pairs-v6/train-reranker-v6/eval-v6/predict-v6): KILL 19/09 (dev 0.9357 < v5, private 0.9322 ≈ ngang; root cause pos-noise 20/09). Steps giữ lại để reproduce, không nằm trong chain chính.
 - v7/v8/v9 đều có chain group riêng (`chain-v7/v8/v9` trong registry): chạy `run-chain --chain chain-vX` hoặc từng step `run <step>` — xem bảng "Trạng thái track".
-- `eval-vn`/`predict-vn`: kill 13/09 (VN zero-shot 0.8153 < bge 0.8453).
+- `eval-vn`/`predict-vn` (13/09, diagnostic zero-shot — ĐÃ XÓA khỏi registry 19/09): kill (VN zero-shot 0.8153 < bge 0.8453). Tên được TÁI DÙNG cho chain-vn 21/09 (fine-tune, xem bảng steps) — hai track khác nhau hoàn toàn.
 - `eval-no-rerank`/`predict-no-rerank`: số drift đã đóng sổ vào benchmark.
 - Muốn chạy lại: `git log -S '<tên step>' -- scripts/kaggle_cli.py` lấy code cũ.
 
@@ -120,6 +122,12 @@ Mỗi lần `run <step>`:
 | `train-reranker-v10c` | T4×2 | data, out-pairs-v10c | *(chain-v10c)* Lệnh train Y HỆT v9 (lambdaloss + pos_per_doc=1, batch 1 + accum 2 + GC + save 400), chỉ đổi pairs/output → push `out-reranker-v10c` (~4h) |
 | `eval-v10c` | T4×2 | data, out-candidates, out-reranker-v10c | *(diagnostic)* Gate như v9 (dev ≥ 0.9457 + fix ≥10/regress ≤3 + multi ròng >0) → `eval_report_v10c.json` (không push) |
 | `predict-v10c` | T4×2 | data, out-index, out-lexical, out-reranker-v10c | Submission v10c → `submissions/ir/submission_v10c.zip` (dormant tới khi qua gate) |
+| `train-reranker-v10ln` | T4×2 | data, out-pairs-v10c | *(chain-v10ln)* Y hệt v10c, chỉ đổi `--loss listnet` + LR 5e-5 + accum 8 + save/eval 100 (recipe SOTA listwise) → push `out-reranker-v10ln` (~4h) |
+| `eval-v10ln` | T4×2 | data, out-candidates, out-reranker-v10ln | *(diagnostic)* Gate như v9 → `eval_report_v10ln.json` (không push) |
+| `predict-v10ln` | T4×2 | data, out-index, out-lexical, out-reranker-v10ln | Submission v10ln → `submissions/ir/submission_v10ln.zip` (dormant tới khi qua gate) |
+| `train-reranker-vn` | T4×2 | data, out-pairs-v6 | *(chain-vn)* Base VN + recipe SOTA (lambdaloss + pos_per_doc=1, LR 5e-5, batch 16, save/eval 100 — như v10ln; data pipeline v9) → push `out-reranker-vn` (~4h). Fail thì chỉ còn đổ lỗi cho base (recipe đã chuẩn) |
+| `eval-vn` | T4×2 | data, out-candidates, out-reranker-vn | *(diagnostic, chain-vn — KHÁC track zero-shot 13/09 đã xóa)* Gate như v9 → `eval_report_vn.json` (không push). **KQ 22/09: dev 0.9437/0.9447 — FAIL** |
+| `predict-vn` | T4×2 | data, out-index, out-lexical, out-reranker-vn | Submission vn → `submissions/ir/submission_vn.zip` (chain tự push nhưng **cancel submit** — dev ≡ v9 ± nhiễu) |
 | `measure-window` | CPU | data, out-index, out-lexical | *(diagnostic, 0 GPU)* Đo first-stage sâu dev-500: recall@40/60/80/150/250 + dump top-250 ids → `artifacts/window_ranks_dev.json` (không push, pull về đọc). Quyết track window: golds 41-80 → mở; 100+ → kill. **Kết quả 20/09: window widening KILL** |
 | `measure-window-bm25` | CPU | data, out-index, out-lexical | *(diagnostic, 0 GPU)* Cùng lệnh `measure-window` + `--override retrieval.word_scoring=bm25` → `artifacts/window_ranks_dev_bm25.json`. **Chạy xong 20/09: @40 0.9713 vs TF-IDF 0.9723 < gate 0.9763 → FAIL** (benchmark §1b-ter) |
 | `embed-ft-probe` | T4×2 | data, out-index, out-pairs-v5 | *(diagnostic, e1 track truy hồi — CHẠY XONG 21/09)* Fine-tune bi-encoder in-domain rồi đo `window_recall@40/@5` zero-shot vs fine-tuned → `artifacts/e1_report.json` (không push). **KQ: lift@40 +15.2 (+20.7 @5) nhưng transfer sang hybrid production chỉ +0.3** (offline simulation 0 GPU) → chưa GO full-cycle, chờ stack sau listwise |
@@ -179,7 +187,9 @@ Mỗi step produce intermediate artifact riêng, fault domain tách rõ:
 | `legalir-out-reranker-v9` | `models/reranker-v9/` (LoRA adapter listwise LambdaNDCG — dev 0.9437, chưa quyết submit) | kernel `train-reranker-v9` |
 | `legalir-out-reranker-v10` | `models/reranker-v10/` (LoRA adapter doc-level LambdaNDCG + max-pool — dev 0.9427, FAIL gate, KILL) | kernel `train-reranker-v10` |
 | `legalir-out-pairs-v10c` | `training_pairs_v10c.jsonl` (pos ≡ v9 + blocker-negs, rewrite offline) | kernel `mine-pairs-v10c` |
-| `legalir-out-reranker-v10c` | `models/reranker-v10c/` (LoRA adapter lambda + blocker-negs — chờ train) | kernel `train-reranker-v10c` |
+| `legalir-out-reranker-v10c` | `models/reranker-v10c/` (LoRA adapter lambda + blocker-negs — train bị stop, không số) | kernel `train-reranker-v10c` |
+| `legalir-out-reranker-v10ln` | `models/reranker-v10ln/` (LoRA adapter ListNet + blocker-negs + recipe SOTA — chờ train) | kernel `train-reranker-v10ln` |
+| `legalir-out-reranker-vn` | `models/reranker-vn/` (LoRA adapter lambda trên base VN — dev 0.9437/0.9447, FAIL gate, KILL) | kernel `train-reranker-vn` |
 | `legalir-out-embed-e1` | `models/embed-e1/` (LoRA adapter bi-encoder fine-tune in-domain — chờ train) | kernel `embed-train-full` |
 | `legalir-out-index-e1` | `dense_cache/dense_*` re-encode bằng embed-e1 (267k chunk, batch 64) | kernel `index-dense-e1` |
 | `legalir-out-pairs-e1` | `training_pairs_e1.jsonl` (mine trên window mới) | kernel `mine-pairs-e1` |

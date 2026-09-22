@@ -55,6 +55,8 @@ reranker:
   # RRF dùng hạng nên bất biến thang đo; near_tie bị bỏ qua khi fusion=rrf.
   fusion: rrf
   rrf_k: 60
+  retrieval_weight: 0.3    # Reranker Dominant RRF (hạ tỷ trọng first-stage, tránh veto)
+  gated_top_k: 1           # Bảo vệ tuyệt đối doc rank 1 của reranker
   # near_tie: chỉ áp dụng khi `fusion=weighted` (linear blend champion).
   # Khi `fusion=rrf` (default từ 19/09): RRF gộp near-tie bằng HẠNG → eps của
   # near_tie vô nghĩa trên thang RRF (ranking.py warn và bỏ qua).

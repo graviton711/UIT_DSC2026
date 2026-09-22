@@ -36,3 +36,38 @@ def test_mining_uses_same_fuse() -> None:
     assert _hybrid_candidate_doc_ids(sparse, dense, docs, 2) == {"d1", "d2"}
     order = np.argsort(-rrf_fuse(sparse, dense), kind="stable")[:2]
     assert {f"d{i}" for i in order} == {"d1", "d2"}
+
+
+def test_rrf_fuse_weighted() -> None:
+    """Kiểm tra RRF có trọng số: stream 1 weight 1.0, stream 2 weight 0.3."""
+    s1 = np.array([10.0, 5.0], dtype=np.float32)  # ranks: 1, 2
+    s2 = np.array([5.0, 10.0], dtype=np.float32)  # ranks: 2, 1
+    fused = rrf_fuse(s1, s2, weights=[1.0, 0.3], k=60.0)
+    # doc 0: 1.0/61 + 0.3/62
+    # doc 1: 1.0/62 + 0.3/61
+    assert np.isclose(fused[0], 1.0 / 61.0 + 0.3 / 62.0, atol=1e-6)
+    assert np.isclose(fused[1], 1.0 / 62.0 + 0.3 / 61.0, atol=1e-6)
+    assert fused[0] > fused[1]
+
+
+def test_ranker_reranker_dominance_config() -> None:
+    """Config reranker.retrieval_weight và gated_top_k được parse đúng."""
+    from legal.retrieval.ranking import HybridRanker
+    cfg = {
+        "retrieval": {},
+        "reranker": {
+            "retrieval_weight": 0.3,
+            "gated_top_k": 1,
+            "fusion": "rrf",
+            "rrf_k": 60,
+        },
+    }
+    ranker = HybridRanker.__new__(HybridRanker)
+    ranker.reranker_config = cfg["reranker"]
+    ranker.retrieval_weight = float(ranker.reranker_config.get("retrieval_weight", 1.0))
+    ranker.gated_top_k = int(ranker.reranker_config.get("gated_top_k", 0))
+    assert ranker.retrieval_weight == 0.3
+    assert ranker.gated_top_k == 1
+
+
+

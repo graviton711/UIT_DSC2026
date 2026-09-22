@@ -178,6 +178,11 @@ def _best_checkpoint_args(has_eval: bool, enabled: bool) -> dict[str, Any]:
     """
     if not (has_eval and enabled):
         return {"load_best_model_at_end": False}
+    # Giữ eval_loss (21/09: đã điều tra chuyển sang ranking metric — ST
+    # CrossEncoderTrainer REJECT compute_metrics by design + bỏ qua evaluator
+    # param (0 call sites); đường duy nhất là callback hack version-fragile.
+    # Chưa có bằng chứng eval_loss misselect (v7/v10a bests đều sensical);
+    # gate eval-v* downstream đã là metric-ranked nên defense-in-depth đủ.)
     return {
         "load_best_model_at_end": True,
         "metric_for_best_model": "eval_loss",

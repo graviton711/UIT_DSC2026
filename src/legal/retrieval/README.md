@@ -28,3 +28,11 @@ cũ). Khi `chunk_k>0` với reranker có `score_chunks`:
 Bỏ được `best_passage` (đếm trùng từ thô, không dùng index) và đảm bảo
 `max_length` khớp chunk thay vì cắt passage 4500 chars. Dữ liệu train phải mine
 cùng `chunk_k` (xem `legal.training.pairs`).
+
+### Reranker Dominance (Asymmetric RRF)
+
+Khi kết hợp điểm Cross-Encoder và First-Stage bằng RRF (`fusion=rrf`):
+* `rrf_fuse(*streams, weights=..., k=60.0)`: hỗ trợ trọng số không đối xứng qua `weights`.
+* `reranker.retrieval_weight` (mặc định 1.0, cấu hình khuyến nghị 0.3): hạ tỷ trọng First-Stage để ngăn First-Stage phủ quyết (veto) các tài liệu Cross-Encoder đã xếp hạng cao.
+* `reranker.gated_top_k` (mặc định 0): bảo toàn tuyệt đối top-k ứng viên của Cross-Encoder trong danh sách xếp hạng cuối cùng.
+

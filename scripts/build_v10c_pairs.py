@@ -49,6 +49,10 @@ def _blocker_neg_rows(
     doc_rank nhỏ = hạng tốt. Blocker = non-gold có rank < rank gold TỆ NHẤT
     (tức đứng trên ít nhất 1 gold — union cho multi-gold).
     """
+    if blocker_docs < 1 or chunks_per_doc < 1 or neg_cap < 1:
+        raise ValueError(
+            f"caps phải >= 1 (blocker_docs={blocker_docs}, "
+            f"chunks_per_doc={chunks_per_doc}, neg_cap={neg_cap})")
     gold_ranks = [doc_ranks[g] for g in gold_ids if g in doc_ranks]
     if not gold_ranks:
         return None
