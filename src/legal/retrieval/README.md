@@ -36,3 +36,10 @@ Khi kết hợp điểm Cross-Encoder và First-Stage bằng RRF (`fusion=rrf`):
 * `reranker.retrieval_weight` (mặc định 1.0, cấu hình khuyến nghị 0.3): hạ tỷ trọng First-Stage để ngăn First-Stage phủ quyết (veto) các tài liệu Cross-Encoder đã xếp hạng cao.
 * `reranker.gated_top_k` (mặc định 0): bảo toàn tuyệt đối top-k ứng viên của Cross-Encoder trong danh sách xếp hạng cuối cùng.
 
+### Adaptive Tiered Chunking (`adaptive_chunk_k`)
+
+Khi mở rộng `candidate_k` (ví dụ lên 100), để tránh bùng nổ số lượng chunk và nhiễu distractor ở rank sâu:
+* `reranker.adaptive_chunk_k`: danh sách các ngưỡng `[[up_to_rank, k_val], ...]`.
+* Ví dụ: `[[20, 3], [50, 2], [100, 1]]` (Rank 1-20 lấy 3 chunks, Rank 21-50 lấy 2 chunks, Rank 51-100 lấy 1 chunk).
+* `LexicalRetriever.best_chunk_texts` và `best_chunk_indices` hỗ trợ `k` là `int` hoặc `Sequence[int]`.
+

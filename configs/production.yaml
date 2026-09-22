@@ -44,10 +44,14 @@ retrieval:
 reranker:
   type: transformer
   model_path: artifacts/models/reranker-v5
-  candidate_k: 40
+  candidate_k: 100         # Mở rộng từ 40 lên 100 đón 8 ca gold doc bị kẹt ở first-stage
   batch_size: 64
   max_length: 2048
   chunk_k: 5
+  adaptive_chunk_k:        # Schedule S2: Rank 1..20 k=3, 21..50 k=2, 51..100 k=1
+    - [20, 3]
+    - [50, 2]
+    - [100, 1]
   chunk_selection: dense   # sparse|dense — chọn chunk/doc cho reranker. sparse: doc dense-only lấy 5 chunk đầu (header, không có đáp án) → rerank phá giá trị dense (74% miss 17/09). dense đã đo +0.6 dev (02/09)
   retrieval_blend: 0.25  # CHẾT dưới fusion=rrf (chỉ dùng khi rollback weighted) — eval --sweep-blend cũng bỏ qua
   # Fusion tầng chấm: weighted (linear blend champion) | rrf (rank fusion

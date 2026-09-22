@@ -107,6 +107,13 @@ class HybridRanker:
         # bảo toàn tuyệt đối top-k của reranker ở đầu danh sách.
         self.retrieval_weight = float(self.reranker_config.get("retrieval_weight", 1.0))
         self.gated_top_k = int(self.reranker_config.get("gated_top_k", 0))
+        # Adaptive Tiered Chunking: danh sách ngưỡng [[up_to_rank, k_val], ...]
+        adaptive_cfg = self.reranker_config.get("adaptive_chunk_k", None)
+        self.adaptive_chunk_k = (
+            [(int(item[0]), int(item[1])) for item in adaptive_cfg]
+            if adaptive_cfg
+            else None
+        )
         self.documents_by_id = {document.document_id: document for document in documents}
         self._stage_times: dict[str, float] = {
             "score_all": 0.0,
@@ -179,8 +186,21 @@ class HybridRanker:
                     chunk_scores = self.dense.chunk_scores(query)
                 else:
                     chunk_scores = self.lexical.score_chunks(query)
+                if self.adaptive_chunk_k is not None:
+                    k_per_doc = []
+                    for rank_idx in range(len(candidate_documents)):
+                        doc_rank = rank_idx + 1
+                        doc_k = chunk_k
+                        for up_to_rank, val in self.adaptive_chunk_k:
+                            if doc_rank <= up_to_rank:
+                                doc_k = val
+                                break
+                        k_per_doc.append(doc_k)
+                    actual_k: int | list[int] = k_per_doc
+                else:
+                    actual_k = chunk_k
                 groups = self.lexical.best_chunk_texts(
-                    query, candidate_documents, k=chunk_k, scores=chunk_scores
+                    query, candidate_documents, k=actual_k, scores=chunk_scores
                 )
                 flat_passages = [text for group in groups for text in group]
                 flat_scores = self.reranker.score_chunks(query, flat_passages)

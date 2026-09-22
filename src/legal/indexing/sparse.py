@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import joblib
 import numpy as np
@@ -428,7 +428,7 @@ class LexicalRetriever:
         self,
         query: str,
         documents: list[Document],
-        k: int = 1,
+        k: int | Sequence[int] = 1,
         scores: np.ndarray | None = None,
     ) -> list[list[int]]:
         """Top-k chunk GLOBAL INDEX của mỗi doc theo điểm sparse (xếp theo điểm).
@@ -436,13 +436,24 @@ class LexicalRetriever:
         Helper cho cửa sổ candidate doc × chunk (retrieve-candidates): chỉ trả
         index, không build text — caller map chunk_index → text qua self.chunks.
         `best_chunk_texts` trước đây duplicate logic này; nay ủy thác về đây.
+        Hỗ trợ k là Sequence[int] cho adaptive chunking theo từng tài liệu.
         """
-        if k < 1:
-            raise ValueError("k phải là số nguyên dương")
+        if isinstance(k, (list, tuple)):
+            if len(k) != len(documents):
+                raise ValueError(f"len(k) ({len(k)}) phải bằng len(documents) ({len(documents)})")
+            k_list = [int(x) for x in k]
+            for val in k_list:
+                if val < 1:
+                    raise ValueError("Mọi giá trị k phải là số nguyên dương")
+        else:
+            if k < 1:
+                raise ValueError("k phải là số nguyên dương")
+            k_list = [int(k)] * len(documents)
+
         if scores is None:
             scores = self.score_chunks(query)
         out: list[list[int]] = []
-        for document in documents:
+        for doc_idx, document in enumerate(documents):
             index = self.document_indices.get(document.document_id)
             if index is None:
                 out.append([])
@@ -452,7 +463,8 @@ class LexicalRetriever:
             if not len(candidates):
                 out.append([])
                 continue
-            top = min(k, len(candidates))
+            doc_k = k_list[doc_idx]
+            top = min(doc_k, len(candidates))
             selected = candidates[np.argpartition(-scores[candidates], top - 1)[:top]]
             selected = selected[np.argsort(-scores[selected])]
             out.append([int(i) for i in selected])
@@ -462,18 +474,15 @@ class LexicalRetriever:
         self,
         query: str,
         documents: list[Document],
-        k: int = 1,
+        k: int | Sequence[int] = 1,
         scores: np.ndarray | None = None,
     ) -> list[list[str]]:
         """Top-k chunk text của mỗi doc theo điểm sparse — nguyên liệu trực tiếp cho reranker.
 
         `scores` tùy chọn tránh tính lại matmul khi caller đã gọi `score_chunks`
         (xem `HybridRanker.rank`). Text trả về dạng `"title\\ncontent"`.
+        Hỗ trợ k là Sequence[int] cho adaptive chunking theo từng tài liệu.
         """
-        if k < 1:
-            raise ValueError("k phải là số nguyên dương")
-        if scores is None:
-            scores = self.score_chunks(query)
         indices_per_doc = self.best_chunk_indices(query, documents, k=k, scores=scores)
         texts: list[list[str]] = []
         for document, indices in zip(documents, indices_per_doc):
