@@ -114,7 +114,7 @@ Mỗi lần `run <step>`:
 | `predict-v8` | T4×2 | data, out-index, out-lexical, out-reranker-v8 | Submission v8 → `submissions/ir/submission_v8.zip` (cancel, không submit) |
 | `train-reranker-v9` | T4×2 | data, out-pairs-v6 | *(listwise LambdaNDCG — 1 biến loss so với v7, KHÔNG upsample)* Trả nợ 19/09 (loss chưa từng có số gate): batch 1/GPU + accum 2 + GC bật lại + save/eval 400 → push `out-reranker-v9`. Dev **0.9437** (+0.3, fix 6/regress 3, multi +1.5), trượt gate 0.9457 sít sao |
 | `eval-v9` | T4×2 | data, out-candidates, out-reranker-v9 | *(diagnostic)* Gate v9 → `eval_report_v9.json` (không push) |
-| `predict-v9` | T4×2 | data, out-index, out-lexical, out-reranker-v9 | Submission v9 → `submissions/ir/submission_v9.zip` (**đã submit 21/09: private 0.9324 = CHAMPION mới**) |
+| `predict-v9` | T4×2 | data, out-index, out-lexical, out-reranker-v9 | Submission v9: (1) `v9` private 0.9324; (2) `v9_1` (Pool 100 + Adaptive Chunking, ID 939234) private 0.9321 (FAIL); (3) `v9_2` (Reranker Dominance w_cb=0.3, k=40, gate=1, ID 939239) **private 0.9339 = CHAMPION MỚI** |
 | `train-reranker-v10` | T4×2 | data, out-pairs-v6 | *(doc-level LambdaNDCG + max-pool — FAIL gate, KILL 21/09)* 1 biến granularity nhãn so với v9, regroup pairs v6 (KHÔNG mine), custom `compute_loss`, train chunk/doc cap 3 → push `out-reranker-v10`. Dev **0.9427** (−0.1 vs v9): giả thuyết MIL bị bác bỏ |
 | `eval-v10` | T4×2 | data, out-candidates, out-reranker-v10 | *(diagnostic)* Gate v10 → `eval_report_v10.json` (không push) |
 | `predict-v10` | T4×2 | data, out-index, out-lexical, out-reranker-v10 | Submission v10 → `submissions/ir/submission_v10.zip` (chain tự push nhưng **cancel submit** — dev thua v9) |

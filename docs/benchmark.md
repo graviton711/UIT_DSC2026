@@ -102,9 +102,11 @@ Dev 500 câu tách khỏi train (seed 2026). Tương quan dev→public giữ t�
 | Retrieval-only (no reranker, RRF first-stage) | 2026-09-18 | 0.9030 | 0.1940 |
 | **v5 (inference-window + dense chunks, RRF) — private** | **2026-09-19** | **0.9311** | **0.1993** |
 | v6 (full-neg multi-pos + hardest-hybrid, RRF) — private | 2026-09-19 | 0.9322 | 0.2001 |
-| **v9-listwise (LambdaNDCG) — private, CHAMPION mới** | **2026-09-21** | **0.9324** | **0.1999** |
+| **v9-listwise (LambdaNDCG) — private** | 2026-09-21 | 0.9324 | 0.1999 |
+| submission_v9_1 (Pool 100 + Adaptive Chunking) — private (ID 939234) | 2026-09-22 | 0.9321 | 0.1996 |
+| **submission_v9_2 (Reranker Dominance w_cb=0.3, k=40, gate=1) — private (ID 939239), CHAMPION MỚI** | **2026-09-22** | **0.9339** | **0.2001** |
 
-> Dev 0.9337 → public 0.9258 (−0.79). Gain public +0.61 vs champion 0.9197. Precision 0.1994 (ngang LTR-v3). Retrieval-only (no reranker) public 0.9030 — LoRA cũ kéo xuống −0.2 dev (0.9147→0.9127) nhưng vẫn cần: public +2.28 so retrieval-only.
+> Dev 0.9337 → public 0.9258 (−0.79). Gain public +0.61 vs champion 0.9197. Precision 0.1994 (ngang LTR-v3). Retrieval-only (no reranker) public 0.9030 — LoRA cũ kéo xuống −0.2 dev (0.9147→0.9127) nhưng vẫn cần: public +2.28 so retrieval-only. Champion hiện tại: submission_v9_2 (0.9339, +0.0015 vs v9).
 
 ## 4. Audit miss + label noise
 
@@ -146,6 +148,13 @@ Dev 500 câu tách khỏi train (seed 2026). Tương quan dev→public giữ t�
 | **Train v8-B (upsample multi-gold ×4, RFS-style)** | dev **0.9397** | **FAIL gate 0.943 — thua v7 (0.9407) 0.1**. Kernel eval 20/09 (RRF k=60, adapter reranker-v8, 2×T4 shard, 8.3s/câu): recall 0.9397 / precision 0.1964. Diff v7→v8 (partials local, RRF recompute khớp kernel): **fix 4** (`96878` miss→hit — ca RRF-drop karaoke PCCC; + 3 câu multi-gold 0.5→1.0) / **regress 3** (`31850`, `107590`, `32348`: 1.0→0.0, mất trắng khỏi top-5). Multi-gold 30 câu: 0.6444 → **0.6944 (+5.0)** — cơ chế upsample vào ĐÚNG đích, nhưng 21/22 miss của v7 vẫn miss (không ca nào thuộc window/sibling/buried) và score-shift làm rớt 3 gold đơn → ròng −0.1. `predict-v8` cancel (không submit) → baseline private **0.9311 giữ nguyên**. Cảnh báo protocol: sidecar `candidates_top40.meta.json` thiếu → fingerprint check bị bỏ qua (cùng file window 19/09 cho cả v7/v8 nên so sánh nội bộ vẫn công bằng). |
 | **Train v9-listwise LambdaNDCG (KHÁC v9-LTR local)** | dev **0.9437 (+0.3, thắng v5 lần đầu)** | **Trượt gate 0.9457 sít sao (−0.2) nhưng SUBMIT 21/09 → private 0.9324 (+0.13 vs v5) = CHAMPION mới.** 1 biến duy nhất so với v7: loss BCE→lambda (cùng pairs v6 + pos_per_doc=1, KHÔNG upsample; batch 1/GPU + accum 2 + GC bật lại, ~1525 steps). Trả nợ 19/09: loss chưa từng có số gate vì chết data 0-pos. Diff v7→v9 (partials local): **fix 6** (`102220` 0→0.5, `115668` 0.5→1.0, `796` 0.5→1.0 — cả 3 multi-gold! + 3 single lên 1.0) / **regress 3** single (`31850`, `32348`, `78006`) — McNemar p≈0.32, chưa significant. **Multi-only 0.6444 → 0.6944 (+1.5): toàn bộ net gain từ multi-gold**, đúng thiết kế listwise. Private transfer +0.13 (kỳ vọng ~0.935, drift −1.13 cùng họ v5 −0.96) — listwise transfer thật. |
 | **Train v10a (doc-level LambdaNDCG + max-pool)** | dev **0.9427 (+0.2 vs v5, −0.1 vs v9)** | **FAIL gate 0.9457 → KILL 21/09 cả dòng "sửa tầng chấm" (kèm v10b).** 1 biến duy nhất so với v9: granularity nhãn chunk→doc (regroup pairs v6, neg cũ, loss lambda = v9; custom DocLambdaLoss, train chunk/doc cap 3). Giả thuyết MIL (max-pool tự chọn chunk tốt nhất) bị bác bỏ theo đúng hướng dự liệu: nhãn doc thật không thắng nổi chunk + lambda. Tầng chấm vắt kiệt (v5→v9→v10a: 0.9407→0.9437→0.9427, loanh quanh nhiễu) — đường còn lại duy nhất là e1-full (trần truy hồi). predict-v10 chain tự push nhưng cancel submit (dev thua v9). |
+| **submission_v9_1 (Adaptive Tiered Chunking, Pool 100)** | private **0.9321** (ID 939234) | **FAIL (−0.0018 vs v9_2, −0.0003 vs baseline 0.9324).** Giả thuyết nới candidate window k=100 kết hợp adaptive tiered chunking (Top-50 chunk_k=3, 51-100 chunk_k=2) để giảm tải T4 bị bác bỏ. 2 nguyên nhân gốc: (1) Cắt giảm chunk_k làm mù cross-encoder ở các văn bản dài có điều khoản gold nằm ở chunk 3+; (2) Mở rộng pool 100 zero-shot kéo theo ~120k negative distractors làm cross-encoder dự báo dương tính giả chen chân vào top-5. |
+| **submission_v9_2 (Reranker Dominance w_cb=0.3, k=40, gate=1)** | dev **0.9487**, private **0.9339** (ID 939239) | **PASS (+0.0015 vs baseline 0.9324) — CHAMPION MỚI.** Tăng tỷ trọng reranker trong RRF (w_cb=0.3 thay vì 1.0) kết hợp gated_top_k=1 (bảo vệ top-1 của cross-encoder). Cứu thêm 3 câu net trên tập Private 2080 câu, xác lập mốc kỷ lục mới 0.9339. |
+| **3-Way Model Ensemble (0.70 v9 + 0.20 v8 + 0.10 vn)** | dev **0.95333** (+0.00466 vs v9_2, **+2.34 câu net**) | **PASS GATE (+0.46) — RECORD DEV MỚI.** Kết hợp điểm tuyến tính: v9 (listwise lambda) + v8 (multi-gold upsample x4 bù đắp gold 2) + vn (Vietnamese_Reranker triệt tiêu bẹt điểm XLM-R). Đo trên Dev-500: **4 Fixes / 0 Regressions** (McNemar p=0.0625). Split-half bền vững: Odd +0.0040 / Even +0.0053. Multi-gold tăng mạnh 0.6444→0.6889 (+4.4đ), single-gold giữ nguyên 0.9702. Kích thước 1.14B < 4B, inference 32' trên T4x2. |
+| **Strict Statute Demotion (hạ luật cũ cùng họ)** | dev **0.95033** (−0.00300, −1.5 câu) | **FAIL — KILL.** Thử hạ luật cũ khi có luật mới cùng họ trong 19 bộ luật chính. Fix được `157372` (+0.5) nhưng phá nặng 2 câu định nghĩa (`38768` Luật Di sản VH 2001, `84356` Luật SHTT 2005) vì luật sửa đổi bổ sung (2009) giữ nguyên định nghĩa ở luật gốc. |
+| **Ministry Diversity Penalty & Synonym Expansion** | dev tụt nếu penalty > 0.0005; synonym chỉ trúng 2.2% | **FAIL — KILL.** Phạt cùng bộ phá các câu ground truth cần 2 văn bản cùng bộ; từ điển từ đồng nghĩa tạo xung đột ngữ nghĩa (phạt tù vs xử phạt vi phạm hành chính). |
+
+
 
 ### 1c. Drift dev↔public (đo 18/09 — lịch sử submissions)
 
@@ -160,9 +169,11 @@ Dev 500 câu tách khỏi train (seed 2026). Tương quan dev→public giữ t�
 | RRF fusion (champion + fusion) | 0.9337 | 0.9258 | **−0.79** |
 | v5 (adapter mới + fusion) | 0.9407 | 0.9311 (private 2080) | **−0.96** |
 | v6 (full-neg + hardest-hybrid) | 0.9357 | 0.9322 (private 2080) | **−0.35** |
-| v9-listwise (LambdaNDCG) | 0.9437 | 0.9324 (private 2080, CHAMPION 21/09) | **−1.13** |
+| v9-listwise (LambdaNDCG) | 0.9437 | 0.9324 (private 2080) | **−1.13** |
+| submission_v9_1 (Pool 100 + Adaptive Chunk) | 0.9437 | 0.9321 (private 2080) | **−1.16** |
+| **submission_v9_2 (Reranker Dominance w_cb=0.3, k=40, gate=1)** | **0.9487** | **0.9339 (private 2080, CHAMPION 22/09)** | **−1.48** |
 
-Public ≈ dev + 1 điểm hầu như mọi lần (2 lần gần nhất là −1.17/−0.79 vì public khó hơn ở near-tie). Không phải bug — khi so sánh 2 số phải đọc cùng tập. v7/v8 không submit (không có số test).
+Public ≈ dev + 1 điểm hầu như mọi lần (các lần gần nhất trên tập Private 2080 câu có drift từ −0.96 đến −1.48 do tập Private khó hơn ở near-tie và nhiều câu hỏi phân tán). Không phải bug — khi so sánh 2 số phải đọc cùng tập. v7/v8 không submit (không có số test).
 
 * **BCE-v4 multi-pos (train ST)**: KILL 19/09 cùng track lambda (train 0-pos, chưa từng ra số gate).
 
