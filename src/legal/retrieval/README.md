@@ -5,6 +5,7 @@ Retrieve + rerank — engine rank chung cho cả hai task.
 | File | Trách nhiệm |
 |---|---|
 | `ranking.py` | `HybridRanker` — blend lexical + dense + reference + metadata + title stream (`title_weight`); reranker qua DI; offset bảo toàn thứ tự candidate; `chunk_k>0` → chọn top-k chunk theo `chunk_selection` (sparse|dense) rồi max-pool điểm chunk về doc; `candidates_fingerprint` cho eval check window |
+| `structural.py` | `StructuralInjector` — tiêm văn bản cấu trúc vào đuôi candidate_k (rank 39-40): trích dẫn điều khoản tác nghiệp (`quy định tại`, `theo quy định tại`), liên kết văn bản sửa đổi (`sua-doi-...`), luật định danh viện dẫn |
 | `rerank.py` | `TransformerReranker` (LoRA classifier), `build_reranker` (fail-fast khi model local thiếu); `score_chunks(query, passages)` cho luồng chunk-level; batch gom passage theo độ dài để giảm padding |
 | `pipeline.py` | `RetrievalPipeline` — facade IR: HybridRanker + cache_dir/reranker từ config |
 | `evaluation.py` | `evaluate_rankings` — Recall/Precision top_k 1-5 (metric IR); `evaluate_candidate_recall` — Recall@K diagnostic candidate (K tùy biến qua `--cutoffs`, mặc định 5..250); `rankings_to_submission`, `create_submission_files`, `validate_submission` (3-5 doc/câu, nguồn duy nhất) |
@@ -45,9 +46,9 @@ Khi mở rộng `candidate_k` (ví dụ lên 100), để tránh bùng nổ số 
 * Ví dụ: `[[20, 3], [50, 2], [100, 1]]` (Rank 1-20 lấy 3 chunks, Rank 21-50 lấy 2 chunks, Rank 51-100 lấy 1 chunk).
 * `LexicalRetriever.best_chunk_texts` và `best_chunk_indices` hỗ trợ `k` là `int` hoặc `Sequence[int]`.
 
-### Post-Processing Optimization Pipeline (Milestones M1–M8)
+### Post-Processing Optimization Pipeline (Milestones M1–M9)
 
-Khi `fusion=rrf` và sử dụng `HybridRanker`, pipeline thực hiện 8 bước chuẩn hoá không phụ thuộc GPU:
+Khi `fusion=rrf` và sử dụng `HybridRanker`, pipeline thực hiện 9 bước chuẩn hoá không phụ thuộc GPU:
 1. **M1 (Saturated Plateau Tie-Break)**: Các văn bản bão hoà ở đỉnh ($s \ge 0.99, \Delta \le 10^{-4}$) được phân giải thứ hạng theo First-Stage.
 2. **M8 (Top-FS Near-Tie Resolution)**: Các văn bản ở vùng sàn ($s \le 0.01, \Delta \le 1.5 \times 10^{-4}$) nếu văn bản sau thuộc Top-4 First-Stage còn văn bản trước từ hạng 8 trở đi thì đảo thứ tự ưu tiên First-Stage.
 3. **M3 (Low-Confidence Tail Penalty)**: Phạt $-0.005$ cho các ứng viên ở đuôi sâu ($cr \ge 25$) và điểm rerank yếu ($s < 0.02$).
@@ -56,4 +57,6 @@ Khi `fusion=rrf` và sử dụng `HybridRanker`, pipeline thực hiện 8 bướ
 6. **M7 (High-Score Deep Rescue)**: Cứu các tài liệu bị First-Stage xếp sâu ($cr \ge 20$) nhưng Reranker đạt điểm tự tin cực cao ($s \ge 0.95$) bằng bonus $+0.003$.
 7. **Gated Top-1 Lock**: Luôn bảo toàn vị trí số 1 của ứng viên dẫn đầu Reranker.
 8. **Clean Repeals Demotion (M2, M4, M8)**: Hạ hạng các văn bản đã hết hiệu lực hoặc distractor hậu kỳ (từ điển `CLEAN_REPEALS`, gồm 29 cặp luật/nghị định/thông tư) khi văn bản mới cùng xuất hiện trong window.
+9. **M9 (Controlled Statutory Affinity)**: Khi Top 2 có độ tự tin cao ($s \ge 0.85$), tìm tối đa 1 ứng viên duy nhất (`Cap = 1`, `cr < 20`, $s \ge 0.001$) có họ hàng pháp lý (Luật mẹ - Nghị định hướng dẫn) được cộng bonus $+0.0015$ để cứu các ca liên đới sát Top 5.
+
 

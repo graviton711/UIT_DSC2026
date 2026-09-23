@@ -10,6 +10,7 @@ import numpy as np
 from legal.indexing.dense import DenseRetriever, resolve_dense_config
 from legal.indexing.sparse import LexicalRetriever, _minmax
 from legal.retrieval.repeals import CLEAN_REPEALS
+from legal.retrieval.structural import StructuralInjector
 from legal.utils.logging import get_logger
 from legal.utils.models import Document, Question, RankedDocument
 
@@ -116,6 +117,8 @@ class HybridRanker:
             else None
         )
         self.documents_by_id = {document.document_id: document for document in documents}
+        self.doc_id_to_index = {document.document_id: idx for idx, document in enumerate(documents)}
+        self.structural_injector = StructuralInjector(documents)
         self._stage_times: dict[str, float] = {
             "score_all": 0.0,
             "rerank": 0.0,
@@ -181,6 +184,13 @@ class HybridRanker:
                 len(self.documents), int(self.reranker_config.get("candidate_k", 80))
             )
             candidate_indices = initial_order[:candidate_k]
+            # Structural Injection (Lever A): Thay thế tối đa 2 vị trí đuôi bằng văn bản viện dẫn từ Top 5
+            cands_doc_ids = [self.document_ids[idx] for idx in candidate_indices]
+            injected_doc_ids = self.structural_injector.inject_candidates(cands_doc_ids, max_inject=2)
+            if injected_doc_ids != cands_doc_ids:
+                candidate_indices = np.array(
+                    [self.doc_id_to_index[did] for did in injected_doc_ids], dtype=np.int64
+                )
             candidate_documents = [self.documents[index] for index in candidate_indices]
             candidate_retrieval = [float(combined[index]) for index in candidate_indices]
             chunk_k = int(self.reranker_config.get("chunk_k", 0))
@@ -321,10 +331,24 @@ class HybridRanker:
                     changed = True
                     break
 
-        # 4. Multi-Signal RRF Fusion (M3, M5, M6, M7)
+        # 4. Multi-Signal RRF Fusion (M3, M5, M6, M7, M9)
         rr_ranks = {idx: r for r, idx in enumerate(resolved)}
         max_s = float(scored.max()) if num_cands > 0 else 0.0
         is_low_conf = max_s < 0.0036
+
+        # M9: Controlled Statutory Affinity (Cap = 1, bonus = 0.0015)
+        injector = getattr(self, "structural_injector", None)
+        best_affinity_cand_idx = (
+            injector.find_best_affinity_candidate(
+                resolved,
+                candidate_indices,
+                scored,
+                self.document_ids,
+                max_s,
+            )
+            if injector is not None
+            else None
+        )
 
         fused = np.zeros(num_cands, dtype=np.float32)
         for i in range(num_cands):
@@ -336,6 +360,7 @@ class HybridRanker:
             boost = 0.008 if (is_low_conf and cr < 4) else 0.0
             consensus_boost = 0.0003 if (cr < 3 and s_rr >= 0.15) else 0.0
             deep_rescue = 0.003 if (s_rr >= 0.95 and cr >= 20) else 0.0
+            aff_bonus = 0.0015 if (i == best_affinity_cand_idx) else 0.0
 
             fused[i] = (
                 (1.0 / (self.rrf_k + rr + 1))
@@ -344,6 +369,7 @@ class HybridRanker:
                 + boost
                 + consensus_boost
                 + deep_rescue
+                + aff_bonus
             )
 
         # 5. Gated Top-1 Lock
