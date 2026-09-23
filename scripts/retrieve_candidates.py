@@ -48,6 +48,17 @@ from legal.utils.data import load_documents, load_questions
 from legal.utils.logging import get_logger, setup_logging
 
 
+def _flatten_overrides(values) -> list[str]:
+    """Flatten --override values (append-style or legacy nargs='*' lists)."""
+    flat: list[str] = []
+    for item in values or []:
+        if isinstance(item, (list, tuple)):
+            flat.extend(str(value) for value in item)
+        else:
+            flat.append(str(item))
+    return flat
+
+
 def window_metrics(rankings, gold_sets, cutoffs=(40, 5)):
     """Recall doc-window theo 2 công thức (fix 18/09: tên cũ `Recall@K` là
     hit-rate, đem trừ với mean-recall của eval là sai số học).
@@ -244,8 +255,8 @@ def _run_sharded_parent(args) -> None:
             "--out", args.out]
     if args.query_batch is not None:
         base += ["--query-batch", str(args.query_batch)]
-    if args.override:
-        base += ["--override", *args.override]
+    for single_override in _flatten_overrides(args.override):
+        base += ["--override", single_override]
     procs = []
     for index in range(args.parallel):
         env = dict(os.environ)
@@ -260,7 +271,7 @@ def _run_sharded_parent(args) -> None:
         if not part.exists():
             raise SystemExit(f"Thiếu part file {part} — shard chưa ghi xong")
 
-    config = load_config(ROOT / args.config, args.override)
+    config = load_config(ROOT / args.config, _flatten_overrides(args.override))
     questions_path = config.get("data", {}).get("train_questions", "data/legalir/train.json")
     questions = load_questions(project_path(config, questions_path), require_labels=True)
     out_path = ROOT / args.out
@@ -293,7 +304,12 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="configs/production.yaml")
     parser.add_argument("--out", default="artifacts/candidates_top40.jsonl")
-    parser.add_argument("--override", nargs="*", default=[])
+    parser.add_argument(
+        "--override",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+    )
     parser.add_argument("--parallel", type=int, default=1,
                         help=">1: spawn N shard, mỗi shard 1 GPU (như eval --parallel)")
     parser.add_argument("--shard-index", type=int, default=0, help="(Nội bộ) Chỉ số shard hiện tại")
@@ -310,7 +326,7 @@ def main() -> None:
         _run_sharded_parent(args)
         return
 
-    config = load_config(ROOT / args.config, args.override)
+    config = load_config(ROOT / args.config, _flatten_overrides(args.override))
 
     # Ép reranker=none (giữ dense để đo hybrid) — chỉ đo retrieval thô.
     config.setdefault("reranker", {})["type"] = "none"

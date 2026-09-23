@@ -346,3 +346,59 @@ uv run ruff check src tests scripts
    và non-dev evidence mới; không coi một biến thể threshold/cap là lever mới.
 3. Dùng một production-chain slice rẻ để kiểm chứng handoff fail-fast trước
    full 8 bước; không dùng cấu hình 3 epoch từ `minhphu`.
+
+## Fix SaveKernel HTTP 400 — payload nhúng 2 lần (22/09, working tree chưa commit)
+
+- Root cause: `render_script` (`scripts/kaggle_cli.py`) dùng `str.replace`
+  toàn cục, trong khi docstring `scripts/kaggle_runtime.py:3-4` nhắc lại token
+  `__B64_ZIP__` (cùng `__ARGS__`/`__MOUNTS__`/`__ENV_VARS__`/`__PUSH_DATASETS__`).
+  Payload base64 512KB bị nhúng 2 lần → staged `kaggle_run.py` 1.070.927 bytes
+  > giới hạn source Kaggle ~1 MiB → SaveKernel HTTP 400. Metadata, auth
+  (401/403 loại trừ), datasets mount đều đã xác minh OK.
+- Fix (không đổi logic/algo/contract, kernel vẫn self-contained, không dataset
+  source mới, resume/handoff giữ nguyên):
+  - `kaggle_runtime.py`: docstring không còn chứa token `__...__`.
+  - `kaggle_cli.py render_script`: fail-fast khi placeholder ≠ đúng 1 occurrence.
+  - `pack_source`: zip+gzip compresslevel 1→9, gzip mtime=0 (decoder-transparent,
+    artifact byte-ổn định); walk prune `_source_files()` (đỡ quét `.venv`,
+    cùng tập file với rglob cũ — có test khóa).
+  - `push_kernel`: preflight `check_kernel_size()` — die loud khi vượt
+    1.048.576 bytes, warn khi vượt 900.000.
+- Đo sau fix (render đúng args mine-pairs-v6): staged 495.168 bytes, payload
+  đúng 1 bản — dưới cả giới hạn Kaggle lẫn ngưỡng 900KB.
+- Test mới `tests/test_kernel_pack.py`: 8 passed. Full suite local
+  (`PYTHONPATH=src`, system Python 3.13 — `.venv` hỏng, `uv`/`ruff` vắng mặt):
+  **328 passed, 25 skipped, 3 failed** — cả 3 fail đều do môi trường, không liên
+  quan diff: 2 `test_training.py` thiếu extra ML (`sentence-transformers`/peft),
+  1 `test_d1_kaggle_step.py` PermissionError WinError 5 khi stat file artifacts.
+- Chưa push/run Kaggle lại — chờ người dùng xác nhận.
+
+## Audit Kaggle mine-d1c-full exit -9 (21/09, working tree chưa commit)
+
+- Kernel v50 `mine-d1c-full` chết SIGKILL sau ~103 phút im lặng ngay sau
+  `Dense model ready`, tức bên trong `build_candidate_manifest`
+  (retrieval ~6500 query, ~0,9s/query — đúng workload, không treo).
+- Chẩn đoán chính (plausible, chưa confirm): CPU RAM OOM do tích lũy toàn bộ
+  chunk text 40×5/query trong `rows` (~GB) + spike `canonical_json_bytes(rows)`
+  + (sau đó) 3 bản manifest cùng lúc; smoke 500 query chỉ bằng ~1/13 nên qua.
+  VRAM OOM và timeout đã loại trừ từ source (reranker chưa load; timeout 11h).
+- Audit bổ sung mine-v5f vs mine-d1c-full: V5 giữ 6 passages/query (~120MB),
+  D1-C giữ 200 passages/query (~4–8GB) rồi deepcopy 2 lần + serialize 3 lần —
+  cùng chi phí compute, khác retention. `mine-v5f` KHÔNG dùng frozen retrieval
+  (tự retrieval lại; mount exp-v5f-retrieval là dead mount).
+- Quyết định: KHÔNG rerun bản cũ. Triển khai streaming `mine-d1c-stream`:
+  translate frozen train_candidates (đã xác minh: 6500 query đúng thứ tự
+  train.json, 40 docs unique, doc_rank 1..40, chunk_rank liên tục) + pipeline
+  O(1) RAM/query (translate→score→select→pairs, sidecar JSONL, hash incremental
+  cùng digest, manifest single-JSON byte-identical đã chứng minh bằng test).
+  Chain `mine-d1c-full` đã trỏ sang entrypoint mới; rerun duy nhất step này
+  khi sẵn sàng (không tốn quota khác).
+- UPDATE 21/09: scoring đơn tiến trình quá chậm (330/6500, ETA ~900 phút ≈
+  8,7s/query → tổng ~15,7h > timeout 11h của `run()` nên job hiện tại chắc
+  chắn không xong). Phân tích `main()`/`collect_outputs()`: timeout của
+  wrapper vẫn gom partial sidecar về output (resume được), nhưng stop tay
+  (SIGKILL) thì mất hết vì sidecar nằm ở working dir. Quyết định: STOP job
+  hiện tại để giữ quota, chấp nhận chấm lại từ đầu; triển khai sharding 2 GPU
+  trong `mine-d1c-stream` (`--parallel 2`, mỗi shard 1 GPU, merge round-robin
+  deterministic, bytes đồng nhất đã test) → ETA ~8,5h vừa trong timeout 11h.
+  Lệnh rerun duy nhất: `run-chain --chain chain-v5-lce-d1c --from mine-d1c-full`.

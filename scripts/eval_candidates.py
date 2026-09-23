@@ -46,6 +46,34 @@ from legal.utils.logging import get_logger, setup_logging
 BLEND_GRID = [round(index * 0.05, 2) for index in range(11)]  # 0.00 .. 0.50
 
 
+def _flatten_overrides(values) -> list[str]:
+    """Normalize --override values across argparse styles.
+
+    ``legal.cli`` uses ``action="append"`` (one KEY=VALUE per flag) while the
+    standalone scripts historically used ``nargs="*"``. Flatten both shapes
+    into a plain list of KEY=VALUE strings so ``load_config`` receives the
+    same contract everywhere.
+    """
+    flat: list[str] = []
+    for item in values or []:
+        if isinstance(item, (list, tuple)):
+            flat.extend(str(value) for value in item)
+        else:
+            flat.append(str(item))
+    return flat
+
+
+def _dense_by_doc_all_from_records(records: dict[str, dict]) -> dict[str, dict[str, float]]:
+    """Dense doc-level scores from candidates records for near-tie resolve."""
+    dense_by_doc_all: dict[str, dict[str, float]] = {}
+    for qid, record in records.items():
+        dense_by_doc_all[qid] = {
+            doc["document_id"]: float(doc.get("dense_score", 0.0))
+            for doc in (record.get("docs") or [])
+        }
+    return dense_by_doc_all
+
+
 def _load_records(path: Path) -> dict[str, dict]:
     records: dict[str, dict] = {}
     with path.open("r", encoding="utf-8") as handle:
@@ -109,8 +137,6 @@ def _score_questions(questions, records, reranker, logger, tag=""):
             )
     return doc_rerank_all, doc_combined_all, evaluated
 
-
-BLEND_GRID = [round(index * 0.05, 2) for index in range(11)]  # 0.00 .. 0.50
 
 # Cùng hành vi near-tie resolve của HybridRanker (ranking.py): cluster chênh
 # điểm final < eps → reorder theo dense desc, thứ tự ngoài cluster bất biến.
@@ -283,8 +309,8 @@ def _run_sharded_parent(args) -> None:
         base += ["--top-k", str(args.top_k)]
     if args.max_questions is not None:
         base += ["--max-questions", str(args.max_questions)]
-    if args.override:
-        base += ["--override", *args.override]
+    for single_override in _flatten_overrides(args.override):
+        base += ["--override", single_override]
     procs = []
     for index in range(args.parallel):
         env = dict(os.environ)
@@ -296,7 +322,7 @@ def _run_sharded_parent(args) -> None:
     if any(codes):
         raise SystemExit(f"Shard thất bại, exit codes: {codes}")
 
-    config = load_config(ROOT / args.config, args.override)
+    config = load_config(ROOT / args.config, _flatten_overrides(args.override))
     questions_path = args.questions or config.get("data", {}).get("dev_questions")
     if not questions_path:
         raise SystemExit("Thiếu --questions và data.dev_questions trong config")
@@ -311,13 +337,7 @@ def _run_sharded_parent(args) -> None:
     doc_combined_all = {qid: payload["doc_combined"] for qid, payload in merged.items()}
     # Dense doc-level scores từ candidates record (field `docs`) — phục vụ
     # near-tie resolve trong eval (mirrors ranking.py inference).
-    dense_by_doc_all: dict[str, dict[str, float]] = {}
-    for qid in merged:
-        record = records.get(qid) or {}
-        dense_by_doc_all[qid] = {
-            doc["document_id"]: float(doc.get("dense_score", 0.0))
-            for doc in (record.get("docs") or [])
-        }
+    dense_by_doc_all = _dense_by_doc_all_from_records(records)
     evaluated = [question for question in questions if question.question_id in merged]
     if not evaluated:
         raise SystemExit("Không có câu nào khớp giữa questions và candidates")
@@ -348,7 +368,13 @@ def main() -> None:
         help="Quét retrieval_blend 0.00..0.50 và ghi đường cong vào report",
     )
     parser.add_argument("--out", default="artifacts/eval_report.json")
-    parser.add_argument("--override", nargs="*", default=[])
+    parser.add_argument(
+        "--override",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="Ghi đè config, key lồng nhau cách bởi dấu chấm (ví dụ reranker.model_path=artifacts/x)",
+    )
     parser.add_argument("--parallel", type=int, default=1,
                         help=">1: spawn N shard, mỗi shard 1 GPU (như evaluate --parallel)")
     parser.add_argument("--shard-index", type=int, default=0, help="(Nội bộ) Chỉ số shard hiện tại")
@@ -363,7 +389,7 @@ def main() -> None:
         _run_sharded_parent(args)
         return
 
-    config = load_config(ROOT / args.config, args.override)
+    config = load_config(ROOT / args.config, _flatten_overrides(args.override))
     questions_path = args.questions or config.get("data", {}).get("dev_questions")
     if not questions_path:
         raise SystemExit("Thiếu --questions và data.dev_questions trong config")
@@ -376,6 +402,8 @@ def main() -> None:
         logger.info("Shard %d/%d — %d câu", args.shard_index + 1, args.shard_count, len(questions))
     top_k = args.top_k or int(config.get("output", {}).get("top_k", 5))
     blend = float(config.get("reranker", {}).get("retrieval_blend", 0.2))
+    fusion = str(config.get("reranker", {}).get("fusion", "weighted"))
+    rrf_k = float(config.get("reranker", {}).get("rrf_k", 60.0))
 
     candidates_path = ROOT / args.candidates
     records = _load_records(candidates_path)
@@ -419,10 +447,12 @@ def main() -> None:
     if not evaluated:
         raise SystemExit("Không có câu nào khớp giữa questions và candidates")
     _write_report(
-        doc_rerank_all, doc_combined_all, evaluated,
+        doc_rerank_all, doc_combined_all,
+        _dense_by_doc_all_from_records(records), evaluated,
         top_k=top_k, blend=blend, sweep_blend=args.sweep_blend, out=args.out,
         questions_path=questions_path, candidates_file=args.candidates,
         n_candidates_questions=len(records), logger=logger,
+        fusion=fusion, rrf_k=rrf_k,
     )
 
 

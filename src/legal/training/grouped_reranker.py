@@ -92,12 +92,19 @@ def load_pair_groups(
     expected_groups: int | None = None,
     expected_positive_count: int | None = None,
     expected_negative_count: int | None = None,
+    require_unique_documents: bool = True,
 ) -> list[PairGroup]:
     """Load query groups without reordering rows.
 
     The frozen D2 mini calls this through :func:`load_locked_pair_groups` with
     exact 1:5 checks.  Full experimental chains may keep every positive and
     every mined negative, so only the basic group invariants are mandatory.
+
+    ``require_unique_documents=False`` cho phép nhiều chunk cùng document
+    trong một group (chunk-level hard negatives như V5 inference-window với
+    dedup mặc định). Khi đó tính duy nhất được kiểm tra trên cặp
+    (document_id, chunk_id/passage) thay vì document đơn lẻ. Mặc định True
+    để giữ nguyên contract D1/D2 mini.
     """
 
     path = Path(pairs_path)
@@ -152,17 +159,19 @@ def load_pair_groups(
         document_ids = [str(row.get("document_id", "")) for row in rows]
         if not all(document_ids):
             raise ValueError(f"Group {question_id} có document_id thiếu")
-        if (
+        if require_unique_documents and (
             expected_positive_count is not None
             and expected_negative_count is not None
             and len(set(document_ids)) != len(rows)
         ):
             raise ValueError(f"D2 group {question_id} có document_id thiếu/trùng")
         for row in rows:
+            # V5 rows không có chunk_id — dùng passage làm định danh chunk.
+            chunk_ref = str(row.get("chunk_id") or row.get("passage", ""))
             pair_key = (
                 question_id,
                 str(row.get("document_id", "")),
-                str(row.get("chunk_id", "")),
+                chunk_ref,
             )
             if (
                 expected_positive_count is not None

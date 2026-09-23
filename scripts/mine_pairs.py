@@ -43,17 +43,27 @@ from legal.utils.data import load_questions
 from legal.utils.logging import get_logger, setup_logging
 
 
+def _flatten_overrides(values) -> list[str]:
+    flat: list[str] = []
+    for item in values or []:
+        if isinstance(item, (list, tuple)):
+            flat.extend(str(value) for value in item)
+        else:
+            flat.append(str(item))
+    return flat
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="configs/production.yaml")
     parser.add_argument("--out", default="artifacts/training_pairs_v3.jsonl")
-    parser.add_argument("--override", nargs="*", default=[])
+    parser.add_argument("--override", action="append", default=[], metavar="KEY=VALUE")
     args = parser.parse_args()
 
     setup_logging()
     logger = get_logger("mine-pairs")
 
-    config = load_config(ROOT / args.config, args.override)
+    config = load_config(ROOT / args.config, _flatten_overrides(args.override))
 
     questions_path = config.get("data", {}).get("train_questions", "data/legalir/train.json")
     exclude_dev = config.get("training", {}).get("exclude_dev", True)

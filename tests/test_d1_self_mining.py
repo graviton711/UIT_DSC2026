@@ -25,6 +25,7 @@ from legal.training.d1_self_mining import (
     score_candidate_manifest,
     select_from_scored_manifest,
     sha256_bytes,
+    sha256_canonical_stream,
     validate_d1_pair_rows,
     validate_incumbent_adapter,
     validate_scored_manifest,
@@ -287,6 +288,30 @@ def test_scored_manifest_logs_query_passage_progress(caplog) -> None:
     assert "fixture MaxP: 1/1 (100.0%" in messages
     assert "query_id=q_multi" in messages
     assert "passages=200/200" in messages
+
+
+def test_canonical_stream_hash_matches_canonical_bytes() -> None:
+    payloads = [
+        {"b": [3, 1.5, None, True], "a": "tiếng Việt pháp luật §123"},
+        {"queries": [{"id": f"q{i}", "scores": [float(j) for j in range(5)]} for i in range(50)]},
+        [],
+        {},
+    ]
+    for payload in payloads:
+        assert sha256_canonical_stream(payload) == hashlib.sha256(
+            canonical_json_bytes(payload)
+        ).hexdigest()
+
+
+def test_retrieval_candidate_loop_logs_progress(caplog) -> None:
+    questions = [_questions()[0], {**_questions()[0], "question_id": "q_second"}]
+    with caplog.at_level(logging.INFO, logger="legal.training.d1_self_mining"):
+        manifest = build_candidate_manifest(questions, set(), _provider([]), _provenance())
+    messages = "\n".join(record.message for record in caplog.records)
+    assert "D1 retrieval candidates started: queries=2" in messages
+    assert "D1 retrieval candidates: 1/2" in messages
+    assert "query_id=q_second" in messages
+    assert manifest["query_count"] == 2
 
 
 def test_pool80_manifest_and_scoring_are_dynamic_without_changing_production() -> None:

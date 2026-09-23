@@ -31,6 +31,16 @@ from legal.utils.config import load_config, project_path
 from legal.utils.logging import get_logger, log_progress, setup_logging
 
 
+def _flatten_overrides(values) -> list[str]:
+    flat: list[str] = []
+    for item in values or []:
+        if isinstance(item, (list, tuple)):
+            flat.extend(str(value) for value in item)
+        else:
+            flat.append(str(item))
+    return flat
+
+
 def _sigmoid(x: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-np.clip(x, -50, 50)))
 
@@ -39,13 +49,13 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="configs/production.yaml")
     parser.add_argument("--out", default="artifacts/reranker_scores.jsonl")
-    parser.add_argument("--override", nargs="*", default=[])
+    parser.add_argument("--override", action="append", default=[], metavar="KEY=VALUE")
     args = parser.parse_args()
 
     setup_logging()
     logger = get_logger("score-zeroshot")
 
-    config = load_config(ROOT / args.config, args.override)
+    config = load_config(ROOT / args.config, _flatten_overrides(args.override))
 
     # Đọc từ config
     model_name = config.get("training", {}).get("base_model", "BAAI/bge-reranker-v2-m3")

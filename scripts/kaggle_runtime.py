@@ -1,7 +1,10 @@
 """Kaggle kernel runner — chạy TRÊN VM Kaggle (kernel_type=script).
 
-Template: scripts/kaggle_cli.py replace placeholder __B64_ZIP__, __ARGS__,
-__MOUNTS__, __ENV_VARS__, __PUSH_DATASETS__ rồi `kaggle kernels push`.
+Template: scripts/kaggle_cli.py thay các placeholder (B64_ZIP, MODULE, ARGS,
+MOUNTS, ENV_VARS, PUSH_DATASETS) rồi `kaggle kernels push`.
+LƯU Ý: không viết tên placeholder dạng __...__ ở đây — render thay thế
+mọi occurrence, nhắc lại token trong docstring sẽ nhúng payload 2 lần
+và đẩy file vượt giới hạn source Kaggle (~1 MiB → SaveKernel HTTP 400).
 
 Sau job: gom kết quả vào /kaggle/working/output/, push dataset nếu step yêu
 cầu, chờ version mới `ready`, rồi fire-and-forget step kế tiếp. Lỗi
@@ -183,6 +186,89 @@ def extract_dataset_dir(source: Path, target: Path) -> None:
             run(["tar", "-xf", str(source), "-C", str(target)])
 
 
+# Mount nào được symlink thay vì copy — CHỈ khi step hiện tại là consumer
+# (không ghi vào target) và mount là folder đã bung (không chứa archive).
+# Producer (ghi vào target) của từng mount → bắt buộc copy để có bản writable.
+# out-index/out-lexical cùng target artifacts/dense_cache: index-dense mount
+# out-lexical ở vai consumer (chỉ đọc joblib) nhưng ghi dense_cache mới, còn
+# index-lexical là producer của cả hai → gate theo ARGS từng mount.
+_READONLY_LINK_PRODUCERS: dict[str, tuple[tuple[str, ...], ...]] = {
+    "out-index": (("index-dense",), ("index-lexical",)),
+    "out-lexical": (("index-lexical",),),
+    "exp-v5f-retrieval": (("v5-freeze", "retrieval"),),
+}
+
+_SKIP_LINK_NAMES = (".keep", "dataset-metadata.json")
+
+
+def _linkable_mount(source: Path) -> bool:
+    """Mount folder đã bung (không archive) → symlink được, 0 byte disk."""
+    if not source.is_dir():
+        return False
+    return not any(
+        entry.is_file() and entry.name.endswith((".zip", ".tar", ".tar.gz", ".tgz"))
+        for entry in source.iterdir()
+    )
+
+
+def _allow_readonly_link(mount: str) -> bool:
+    """Step hiện tại có được phép đọc mount này qua symlink không."""
+    producers = _READONLY_LINK_PRODUCERS.get(mount, ())
+    if not producers:
+        return False
+    args = list(ARGS) if isinstance(ARGS, list) else []
+    return not any(tuple(args[: len(prefix)]) == prefix for prefix in producers)
+
+
+def _symlink_tree(source: Path, target: Path, *, label: str) -> tuple[int, int]:
+    """Symlink từng file từ mount read-only vào target. Trả về (files, bytes).
+
+    Bỏ qua .keep/dataset-metadata.json. Symlink cùng file đã tồn tại → giữ
+    nguyên; file thật khác nội dung → thay bằng symlink (ngang với copy đè).
+    KHÔNG sửa mount nguồn. OSError (VD Windows thiếu quyền) → raise để
+    caller fallback copy.
+    """
+    linked = 0
+    total = 0
+    for path in sorted(p for p in source.rglob("*") if p.is_file()):
+        if path.name in _SKIP_LINK_NAMES:
+            continue
+        dest = target / path.relative_to(source)
+        if os.path.lexists(dest):
+            try:
+                if dest.is_symlink() and os.path.realpath(dest) == os.path.realpath(path):
+                    continue
+            except OSError:
+                pass
+            if dest.is_dir() and not dest.is_symlink():
+                raise FileExistsError(f"{label}: {dest} là thư mục thật — không đè bằng symlink")
+            dest.unlink()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(path, dest)
+        linked += 1
+        total += path.stat().st_size
+    return linked, total
+
+
+def mount_readonly_dir(source: Path, target: Path, *, mount: str, label: str) -> str:
+    """Mount cache read-only: symlink khi an toàn, ngược lại copy như cũ.
+
+    Trả về 'symlink' hoặc 'copy'. Archive trong mount hoặc step là producer
+    → giữ nguyên đường copy+unzip cũ.
+    """
+    if _allow_readonly_link(mount) and _linkable_mount(source):
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            linked, total = _symlink_tree(source, target, label=label)
+            LOGGER.info("Link %s → %s (%d files, %.1f GB, 0 byte working)",
+                        label, target, linked, total / 1073741824.0)
+            return "symlink"
+        except OSError as exc:
+            LOGGER.warning("Symlink %s thất bại (%s) — fallback copy", label, exc)
+    extract_dataset_dir(source, target)
+    return "copy"
+
+
 def setup_layout() -> None:
     """Mount data thật + sản phẩm task trước (theo MOUNTS) vào PROJECT_DIR."""
     os.chdir(PROJECT_DIR)
@@ -220,15 +306,19 @@ def setup_layout() -> None:
     if "out-index" in MOUNTS:
         source = find_input("legalir-out-index")
         if source is not None:
-            extract_dataset_dir(source, PROJECT_DIR / "artifacts")
-            LOGGER.info("Copy out-index → artifacts/ (dense_cache)")
+            mode = mount_readonly_dir(source, PROJECT_DIR / "artifacts",
+                                      mount="out-index", label="out-index")
+            LOGGER.info("%s out-index → artifacts/ (dense_cache)",
+                        "Link" if mode == "symlink" else "Copy")
         else:
             LOGGER.warning("Không mount được legalir-out-index — bắt đầu không có dense index")
     if "out-lexical" in MOUNTS:
         source = find_input("legalir-out-lexical")
         if source is not None:
-            extract_dataset_dir(source, PROJECT_DIR / "artifacts" / "dense_cache")
-            LOGGER.info("Copy out-lexical → artifacts/dense_cache/ (lexical cache — bỏ fit TF-IDF)")
+            mode = mount_readonly_dir(source, PROJECT_DIR / "artifacts" / "dense_cache",
+                                      mount="out-lexical", label="out-lexical")
+            LOGGER.info("%s out-lexical → artifacts/dense_cache/ (lexical cache — bỏ fit TF-IDF)",
+                        "Link" if mode == "symlink" else "Copy")
         else:
             LOGGER.warning("Không mount được legalir-out-lexical — lexical sẽ fit từ đầu (~10-12 phút/shard)")
     if "out-pairs-v3" in MOUNTS:
@@ -344,6 +434,29 @@ def setup_layout() -> None:
             LOGGER.info("Copy out-qa-generator → artifacts/models/")
         else:
             LOGGER.warning("Không mount được legalir-out-qa-generator — bắt đầu không có QA model")
+    for mount_name, slug, subdir in (
+        ("exp-v5f-retrieval", "legalir-exp-v5f-retrieval", "retrieval"),
+        ("exp-v5f-pairs", "legalir-exp-v5f-pairs", "v5_pairs"),
+        ("exp-full-bce", "legalir-exp-full-bce", "grouped_bce_v5"),
+        ("exp-full-lce", "legalir-exp-full-lce", "grouped_lce_v5"),
+        ("exp-d1c-lce", "legalir-exp-d1c-lce", "d1c_lce_incumbent"),
+        ("exp-full-d1c", "legalir-exp-full-d1c", "grouped_lce_d1c"),
+        ("exp-d1c-mini", "legalir-exp-d1c-mini", "smoke_d1c_497"),
+    ):
+        if mount_name not in MOUNTS:
+            continue
+        source = find_input(slug)
+        if source is None:
+            raise FileNotFoundError(f"Không mount được {slug}")
+        target = PROJECT_DIR / "artifacts" / "experiments" / "d2_full_d1c_lce" / "run_kaggle"
+        target.mkdir(parents=True, exist_ok=True)
+        if mount_name == "exp-v5f-retrieval":
+            mode = mount_readonly_dir(source, target, mount=mount_name, label=mount_name)
+            LOGGER.info("%s %s → %s/%s", "Link" if mode == "symlink" else "Copy",
+                        mount_name, target, subdir)
+        else:
+            extract_dataset_dir(source, target)
+            LOGGER.info("Copy %s → %s/%s", mount_name, target, subdir)
 
 
 def install_deps() -> None:
@@ -414,6 +527,10 @@ def run_job() -> int:
     is_d1_semihard_mini = bool(ARGS) and ARGS[0] == "d1-semihard-mini"
     is_d2_grouped_mini = bool(ARGS) and ARGS[0] == "d2-grouped-mini"
     is_d1_pool80_score = bool(ARGS) and ARGS[0] == "d1-pool80-score"
+    is_v5_freeze = bool(ARGS) and ARGS[0] == "v5-freeze"
+    is_train_full_grouped = bool(ARGS) and ARGS[0] == "train-full-grouped"
+    is_eval_frozen = bool(ARGS) and ARGS[0] == "eval-frozen"
+    is_eval_full_compare = bool(ARGS) and ARGS[0] == "eval-full-compare"
     is_training = bool(ARGS) and ARGS[0] == "train-transformer"
     if is_migrate:
         # Migration datasets giữa accounts — script độc lập đọc env
@@ -460,6 +577,12 @@ def run_job() -> int:
             str(PROJECT_DIR / "scripts" / "mine_d1c.py"),
             *ARGS[1:],
         ]
+    elif ARGS and ARGS[0] == "mine-d1c-stream":
+        command = [
+            sys.executable,
+            str(PROJECT_DIR / "scripts" / "mine_d1c_stream.py"),
+            *ARGS[1:],
+        ]
     elif is_ltr:
         command = [
             sys.executable,
@@ -490,6 +613,30 @@ def run_job() -> int:
         command = [
             sys.executable,
             str(PROJECT_DIR / "scripts" / "d1_pool80_score.py"),
+            *ARGS[1:],
+        ]
+    elif is_v5_freeze:
+        command = [
+            sys.executable,
+            str(PROJECT_DIR / "scripts" / "v5_freeze.py"),
+            *ARGS[1:],
+        ]
+    elif is_train_full_grouped:
+        command = [
+            sys.executable,
+            str(PROJECT_DIR / "scripts" / "train_full_grouped.py"),
+            *ARGS[1:],
+        ]
+    elif is_eval_frozen:
+        command = [
+            sys.executable,
+            str(PROJECT_DIR / "scripts" / "eval_frozen.py"),
+            *ARGS[1:],
+        ]
+    elif is_eval_full_compare:
+        command = [
+            sys.executable,
+            str(PROJECT_DIR / "scripts" / "eval_full_compare.py"),
             *ARGS[1:],
         ]
     elif is_training:
@@ -679,6 +826,12 @@ def push_dataset(name: str) -> bool:
         "out-qa-generator": "legalir-out-qa-generator",
         "out-candidates": "legalir-out-candidates",
         "out-scores": "legalir-out-scores",
+        "exp-v5f-retrieval": "legalir-exp-v5f-retrieval",
+        "exp-v5f-pairs": "legalir-exp-v5f-pairs",
+        "exp-full-bce": "legalir-exp-full-bce",
+        "exp-full-lce": "legalir-exp-full-lce",
+        "exp-d1c-lce": "legalir-exp-d1c-lce",
+        "exp-full-d1c": "legalir-exp-full-d1c",
     }[name]
     owner = _resolve_username()
     if not owner:
@@ -766,6 +919,30 @@ def push_dataset(name: str) -> bool:
         sources = [OUTPUT_DIR / "artifacts" / "reranker_scores.jsonl"]
         sources = [s for s in sources if s.is_file()]
         title = "LegalIR reranker zero-shot scores"
+    elif name == "exp-v5f-retrieval":
+        sources = [OUTPUT_DIR / "artifacts" / "experiments" / "d2_full_d1c_lce" / "run_kaggle" / "retrieval"]
+        sources = [s for s in sources if s.exists()]
+        title = "LegalIR exp V5F retrieval freeze"
+    elif name == "exp-v5f-pairs":
+        sources = [OUTPUT_DIR / "artifacts" / "experiments" / "d2_full_d1c_lce" / "run_kaggle" / "v5_pairs"]
+        sources = [s for s in sources if s.exists()]
+        title = "LegalIR exp V5F frozen pairs"
+    elif name == "exp-full-bce":
+        sources = [OUTPUT_DIR / "artifacts" / "experiments" / "d2_full_d1c_lce" / "run_kaggle" / "grouped_bce_v5"]
+        sources = [s for s in sources if s.exists()]
+        title = "LegalIR exp full grouped BCE"
+    elif name == "exp-full-lce":
+        sources = [OUTPUT_DIR / "artifacts" / "experiments" / "d2_full_d1c_lce" / "run_kaggle" / "grouped_lce_v5"]
+        sources = [s for s in sources if s.exists()]
+        title = "LegalIR exp full grouped LCE"
+    elif name == "exp-d1c-lce":
+        sources = [OUTPUT_DIR / "artifacts" / "experiments" / "d2_full_d1c_lce" / "run_kaggle" / "d1c_lce_incumbent"]
+        sources = [s for s in sources if s.exists()]
+        title = "LegalIR exp D1-C LCE pairs"
+    elif name == "exp-full-d1c":
+        sources = [OUTPUT_DIR / "artifacts" / "experiments" / "d2_full_d1c_lce" / "run_kaggle" / "grouped_lce_d1c"]
+        sources = [s for s in sources if s.exists()]
+        title = "LegalIR exp full LCE D1-C"
     else:
         return False
 
@@ -938,15 +1115,29 @@ def cleanup() -> None:
             pass
 
 
+def log_working_disk(stage: str) -> None:
+    """Log dung lượng filesystem của WORKING_DIR (GB) — baseline/peak disk."""
+    try:
+        total, used, free = shutil.disk_usage(WORKING_DIR)
+        LOGGER.info("Disk %s: total=%.1fGB used=%.1fGB free=%.1fGB (dev=%s)",
+                    stage, total / 1073741824.0, used / 1073741824.0,
+                    free / 1073741824.0, WORKING_DIR.stat().st_dev)
+    except OSError as exc:
+        LOGGER.warning("Không đọc được disk usage (%s): %s", stage, exc)
+
+
 def main() -> None:
     success = False
     try:
         extract_bundle()
         os.chdir(PROJECT_DIR)
         setup_layout()
+        log_working_disk("sau setup layout")
         install_deps()
+        log_working_disk("sau cai dependencies")
         exit_code = run_job()
         success = exit_code == 0
+        log_working_disk("sau job (gan peak truoc collect)")
     except Exception:  # noqa: BLE001 — đảm bảo collect_outputs/cleanup luôn chạy
         import traceback
 

@@ -7,6 +7,8 @@ from legal.utils.logging import (
     _FallbackProgress,
     get_logger,
     log_progress,
+    memory_extra,
+    memory_snapshot,
     setup_logging,
     stage,
 )
@@ -92,3 +94,23 @@ def test_write_atomic_replaces_target(tmp_path):
     write_atomic(target, lambda path: path.write_bytes(b"payload"))
     assert target.read_bytes() == b"payload"
     assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_memory_snapshot_returns_expected_keys():
+    snap = memory_snapshot()
+    assert set(snap) == {
+        "rss_mb",
+        "cgroup_current_mb",
+        "cgroup_max_mb",
+        "cgroup_anon_mb",
+        "cgroup_file_mb",
+        "disk_used_gb",
+        "disk_free_gb",
+        "gpu_allocated_mb",
+        "gpu_reserved_mb",
+    }
+    for value in snap.values():
+        assert value is None or isinstance(value, (int, float))
+    # Không bao giờ raise khi format, kể cả môi trường thiếu mọi nguồn.
+    assert isinstance(memory_extra(snap), str)
+    assert isinstance(memory_extra(), str)

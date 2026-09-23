@@ -128,6 +128,10 @@ def test_multi_positive_lce_matches_logsumexp_reference_and_masks_padding() -> N
             '["mine-d1c", "--incumbent", "m"]',
             "mine_d1c.py",
         ),
+        (
+            '["mine-d1c-stream", "--incumbent", "m"]',
+            "mine_d1c_stream.py",
+        ),
     ],
 )
 def test_runtime_dispatches_new_pseudo_commands(monkeypatch, args: str, script: str) -> None:

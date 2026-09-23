@@ -64,6 +64,13 @@ GPU = os.getenv("KAGGLE_GPU", "NvidiaTeslaT4")
 POLL_INTERVAL = 60
 KERNEL_OUTPUT_TIMEOUT = 600
 
+# Giới hạn source kernel Kaggle (~1 MiB cho code_file + metadata trong thư mục
+# push). Vượt là SaveKernel HTTP 400 — 22/09 mine-pairs-v6 rớt với staged
+# 1.070.927 bytes do payload base64 bị nhúng 2 lần (docstring nhắc lại
+# __B64_ZIP__ + replace-all). Warn sớm ở 900KB để còn headroom cho source lớn dần.
+KERNEL_SOURCE_LIMIT_BYTES = 1_048_576
+KERNEL_SOURCE_WARN_BYTES = 900_000
+
 # module, args, timeout_h, use_gpu, mounts, push_dataset_name — args chạy nguyên vẹn như local.
 STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
     "index-lexical": (
@@ -509,6 +516,165 @@ STEPS: dict[str, tuple[str, str, int, bool, list[str], str | None]] = {
         [],
         None,
     ),
+    # --- Isolated V5-full → grouped-BCE/LCE → D1-C LCE experiment (no overwrite) ---
+    "freeze-v5-retrieval": (
+        "ir",
+        (
+            "v5-freeze retrieval --config configs/exp_d2_full_d1c_lce.yaml "
+            "--out-dir artifacts/experiments/d2_full_d1c_lce/run_kaggle/retrieval"
+        ),
+        2,
+        False,
+        ["data", "out-candidates"],
+        "exp-v5f-retrieval",
+    ),
+    "mine-v5f": (
+        "ir",
+        (
+            "v5-freeze mine-v5 --config configs/exp_d2_full_d1c_lce.yaml "
+            "--out-dir artifacts/experiments/d2_full_d1c_lce/run_kaggle/v5_pairs"
+        ),
+        4,
+        False,
+        ["data", "out-index", "out-lexical", "exp-v5f-retrieval"],
+        "exp-v5f-pairs",
+    ),
+    "train-full-bce": (
+        "ir",
+        (
+            "train-full-grouped --config configs/exp_d2_full_d1c_lce.yaml "
+            "--pairs artifacts/experiments/d2_full_d1c_lce/run_kaggle/v5_pairs/frozen_train_manifest.jsonl "
+            "--output artifacts/experiments/d2_full_d1c_lce/run_kaggle/grouped_bce_v5 "
+            "--manifest artifacts/experiments/d2_full_d1c_lce/run_kaggle/grouped_bce_v5/training_manifest.json "
+            "--mode grouped_bce"
+        ),
+        10,
+        True,
+        ["data", "exp-v5f-pairs"],
+        "exp-full-bce",
+    ),
+    "train-full-lce": (
+        "ir",
+        (
+            "train-full-grouped --config configs/exp_d2_full_d1c_lce.yaml "
+            "--pairs artifacts/experiments/d2_full_d1c_lce/run_kaggle/v5_pairs/frozen_train_manifest.jsonl "
+            "--output artifacts/experiments/d2_full_d1c_lce/run_kaggle/grouped_lce_v5 "
+            "--manifest artifacts/experiments/d2_full_d1c_lce/run_kaggle/grouped_lce_v5/training_manifest.json "
+            "--mode grouped_lce"
+        ),
+        10,
+        True,
+        ["data", "exp-v5f-pairs"],
+        "exp-full-lce",
+    ),
+    "mine-d1c-full": (
+        "ir",
+        (
+            "mine-d1c-stream --config configs/exp_d2_full_d1c_lce.yaml "
+            "--frozen-candidates artifacts/experiments/d2_full_d1c_lce/run_kaggle/retrieval/train_candidates/candidates.jsonl "
+            "--incumbent artifacts/experiments/d2_full_d1c_lce/run_kaggle/grouped_lce_v5/final "
+            "--out artifacts/experiments/d2_full_d1c_lce/run_kaggle/d1c_lce_incumbent/selected_pairs.jsonl "
+            "--manifest-dir artifacts/experiments/d2_full_d1c_lce/run_kaggle/d1c_lce_incumbent "
+            "--parallel 2"
+        ),
+        10,
+        True,
+        ["data", "out-index", "out-lexical", "exp-full-lce", "exp-v5f-retrieval"],
+        "exp-d1c-lce",
+    ),
+    # Smoke test độc lập cho mine-d1c-stream hardened (497 queries, model thật,
+    # batch production). Output riêng, KHÔNG push dataset production, KHÔNG
+    # vào chain — chạy tay `run mine-d1c-mini` sau khi push `exp-d1c-mini`.
+    "mine-d1c-mini": (
+        "ir",
+        (
+            "mine-d1c-stream --config configs/exp_d2_full_d1c_lce.yaml "
+            "--frozen-candidates artifacts/experiments/d2_full_d1c_lce/run_kaggle/smoke_d1c_497/candidates_mini497.jsonl "
+            "--incumbent artifacts/experiments/d2_full_d1c_lce/run_kaggle/grouped_lce_v5/final "
+            "--out artifacts/experiments/d2_full_d1c_lce/smoke_d1c_497/selected_pairs.jsonl "
+            "--manifest-dir artifacts/experiments/d2_full_d1c_lce/smoke_d1c_497 "
+            "--parallel 2"
+        ),
+        10,
+        True,
+        ["data", "out-index", "out-lexical", "exp-full-lce", "exp-d1c-mini"],
+        None,
+    ),
+    # Bounded multi-part smoke: chính frozen mini 497 queries, ép rotation bằng
+    # part_size 120 (249→120+120+9 / 248→120+120+8, 6 parts) để kiểm nghiệm
+    # multi-part integration. Mọi thứ khác giữ nguyên mini-run (incumbent,
+    # policy, seed, fusion, batch 64). Output riêng, KHÔNG push, KHÔNG vào chain.
+    # Full-run sau này quay lại part_size 500 (default production).
+    "mine-d1c-multipart-smoke": (
+        "ir",
+        (
+            "mine-d1c-stream --config configs/exp_d2_full_d1c_lce.yaml "
+            "--frozen-candidates artifacts/experiments/d2_full_d1c_lce/run_kaggle/smoke_d1c_497/candidates_mini497.jsonl "
+            "--incumbent artifacts/experiments/d2_full_d1c_lce/run_kaggle/grouped_lce_v5/final "
+            "--out artifacts/experiments/d2_full_d1c_lce/smoke_d1c_497_multipart_120/selected_pairs.jsonl "
+            "--manifest-dir artifacts/experiments/d2_full_d1c_lce/smoke_d1c_497_multipart_120 "
+            "--parallel 2 "
+            "--part-size-queries 120"
+        ),
+        10,
+        True,
+        ["data", "out-index", "out-lexical", "exp-full-lce", "exp-d1c-mini"],
+        None,
+    ),
+    "train-full-d1c": (
+        "ir",
+        (
+            "train-full-grouped --config configs/exp_d2_full_d1c_lce.yaml "
+            "--pairs artifacts/experiments/d2_full_d1c_lce/run_kaggle/d1c_lce_incumbent/selected_pairs.jsonl "
+            "--output artifacts/experiments/d2_full_d1c_lce/run_kaggle/grouped_lce_d1c "
+            "--manifest artifacts/experiments/d2_full_d1c_lce/run_kaggle/grouped_lce_d1c/training_manifest.json "
+            "--mode grouped_lce"
+        ),
+        10,
+        True,
+        ["data", "exp-d1c-lce"],
+        "exp-full-d1c",
+    ),
+    "eval-full-compare": (
+        "ir",
+        (
+            "eval-full-compare --config configs/exp_d2_full_d1c_lce.yaml "
+            "--run-dir artifacts/experiments/d2_full_d1c_lce/run_kaggle"
+        ),
+        4,
+        True,
+        ["data", "exp-v5f-retrieval", "exp-full-bce", "exp-full-lce", "exp-full-d1c"],
+        None,
+    ),
+    # Eval lẻ từng checkpoint trên cùng frozen dev500 (chạy tay `run <step>`
+    # lần lượt, không qua chain). Dùng đúng eval_frozen + file compare_full
+    # mong đợi để sau này chỉ việc thêm eval_d1c.json.
+    "eval-full-bce": (
+        "ir",
+        (
+            "eval-frozen --config configs/exp_d2_full_d1c_lce.yaml "
+            "--candidates artifacts/experiments/d2_full_d1c_lce/run_kaggle/retrieval/dev500_candidates/candidates.jsonl "
+            "--out artifacts/experiments/d2_full_d1c_lce/run_kaggle/comparison/eval_bce.json "
+            "--override reranker.model_path=artifacts/experiments/d2_full_d1c_lce/run_kaggle/grouped_bce_v5/final"
+        ),
+        4,
+        True,
+        ["data", "exp-v5f-retrieval", "exp-full-bce"],
+        None,
+    ),
+    "eval-full-lce": (
+        "ir",
+        (
+            "eval-frozen --config configs/exp_d2_full_d1c_lce.yaml "
+            "--candidates artifacts/experiments/d2_full_d1c_lce/run_kaggle/retrieval/dev500_candidates/candidates.jsonl "
+            "--out artifacts/experiments/d2_full_d1c_lce/run_kaggle/comparison/eval_lce.json "
+            "--override reranker.model_path=artifacts/experiments/d2_full_d1c_lce/run_kaggle/grouped_lce_v5/final"
+        ),
+        4,
+        True,
+        ["data", "exp-v5f-retrieval", "exp-full-lce"],
+        None,
+    ),
 }
 
 # Vong doi tung step: chain = run-chain chay (best end-to-end hien tai);
@@ -536,6 +702,17 @@ STEP_GROUPS: dict[str, str] = {
     "train-ltr-lce-d1c": "experiment",
     "predict-lce-d1c": "experiment",
     "predict-lce-d1c-ltr": "experiment",
+    "freeze-v5-retrieval": "experiment-v5full",
+    "mine-v5f": "experiment-v5full",
+    "train-full-bce": "experiment-v5full",
+    "train-full-lce": "experiment-v5full",
+    "mine-d1c-full": "experiment-v5full",
+    "mine-d1c-mini": "diagnostic",
+    "mine-d1c-multipart-smoke": "diagnostic",
+    "train-full-d1c": "experiment-v5full",
+    "eval-full-compare": "experiment-v5full",
+    "eval-full-bce": "experiment-v5full",
+    "eval-full-lce": "experiment-v5full",
     "prepare-sft": "qa",
     "train-generator": "qa",
     "predict-qa": "qa",
@@ -575,7 +752,7 @@ CHAINS: dict[str, list[str]] = {
         "index-dense",
         "retrieve-candidates",
         "mine-pairs-v6",
-        "train-reranker-v6",
+        "train-lce-base",
         "mine-d1c",
         "train-lce-d1c",
         "eval-lce-d1c",
@@ -586,13 +763,38 @@ CHAINS: dict[str, list[str]] = {
         "index-dense",
         "retrieve-candidates",
         "mine-pairs-v6",
-        "train-reranker-v6",
+        "train-lce-base",
         "mine-d1c",
         "train-lce-d1c",
         "eval-lce-d1c",
         "dump-lce-d1c",
         "train-ltr-lce-d1c",
         "predict-lce-d1c-ltr",
+    ],
+    "chain-v5full-d1c": [
+        "index-lexical",
+        "index-dense",
+        "retrieve-candidates",
+        "freeze-v5-retrieval",
+        "mine-v5f",
+        "train-full-bce",
+        "train-full-lce",
+        "mine-d1c-full",
+        "train-full-d1c",
+        "eval-full-compare",
+    ],
+    # Alias theo tên gọi thử nghiệm V5-LCE-D1C (cùng stages với chain-v5full-d1c).
+    "chain-v5-lce-d1c": [
+        "index-lexical",
+        "index-dense",
+        "retrieve-candidates",
+        "freeze-v5-retrieval",
+        "mine-v5f",
+        "train-full-bce",
+        "train-full-lce",
+        "mine-d1c-full",
+        "train-full-d1c",
+        "eval-full-compare",
     ],
     "d1-v2": ["index-lexical", "index-dense", "d1-mini-train"],
     "d1-semihard": ["index-lexical", "index-dense", "d1-semihard-mini"],
@@ -722,6 +924,34 @@ DATASETS: dict[str, tuple[str, list[Path]]] = {
             )
         ],
     ),
+    "exp-v5f-retrieval": (
+        "legalir-exp-v5f-retrieval",
+        [ROOT / "artifacts" / "experiments" / "d2_full_d1c_lce" / "run_kaggle" / "retrieval"],
+    ),
+    "exp-v5f-pairs": (
+        "legalir-exp-v5f-pairs",
+        [ROOT / "artifacts" / "experiments" / "d2_full_d1c_lce" / "run_kaggle" / "v5_pairs"],
+    ),
+    "exp-full-bce": (
+        "legalir-exp-full-bce",
+        [ROOT / "artifacts" / "experiments" / "d2_full_d1c_lce" / "run_kaggle" / "grouped_bce_v5"],
+    ),
+    "exp-full-lce": (
+        "legalir-exp-full-lce",
+        [ROOT / "artifacts" / "experiments" / "d2_full_d1c_lce" / "run_kaggle" / "grouped_lce_v5"],
+    ),
+    "exp-d1c-lce": (
+        "legalir-exp-d1c-lce",
+        [ROOT / "artifacts" / "experiments" / "d2_full_d1c_lce" / "run_kaggle" / "d1c_lce_incumbent"],
+    ),
+    "exp-d1c-mini": (
+        "legalir-exp-d1c-mini",
+        [ROOT / "artifacts" / "experiments" / "d2_full_d1c_lce" / "smoke_d1c_497"],
+    ),
+    "exp-full-d1c": (
+        "legalir-exp-full-d1c",
+        [ROOT / "artifacts" / "experiments" / "d2_full_d1c_lce" / "run_kaggle" / "grouped_lce_d1c"],
+    ),
 }
 
 
@@ -746,6 +976,13 @@ DATASET_TITLES: dict[str, str] = {
     "out-scores": "LegalIR reranker zero-shot scores",
     "d1-v36": "LegalIR D1 v36 frozen calibration inputs",
     "d1-c-v40": "LegalIR D1-C v40 frozen D2 inputs",
+    "exp-v5f-retrieval": "LegalIR exp V5F retrieval freeze",
+    "exp-v5f-pairs": "LegalIR exp V5F frozen pairs",
+    "exp-full-bce": "LegalIR exp full grouped BCE",
+    "exp-full-lce": "LegalIR exp full grouped LCE",
+    "exp-d1c-lce": "LegalIR exp D1-C LCE pairs",
+    "exp-d1c-mini": "LegalIR exp D1-C mini 497",
+    "exp-full-d1c": "LegalIR exp full LCE D1-C",
 }
 
 LOCAL_ADAPTER_DATASETS: dict[str, str] = {
@@ -780,6 +1017,48 @@ REQUIRED_OUTPUTS: dict[str, tuple[str, ...]] = {
     "train-ltr-lce-d1c": ("artifacts/ltr_rerank_cross_fullv3.txt",),
     "train-reranker": ("artifacts/models/reranker-lora/adapter_config.json",),
     "dump": ("artifacts/rankings_dev_full.json",),
+    "freeze-v5-retrieval": (
+        "artifacts/experiments/d2_full_d1c_lce/run_kaggle/retrieval/retrieval_config.json",
+        "artifacts/experiments/d2_full_d1c_lce/run_kaggle/retrieval/train_candidates/candidates.jsonl",
+        "artifacts/experiments/d2_full_d1c_lce/run_kaggle/retrieval/dev500_candidates/candidates.jsonl",
+    ),
+    "mine-v5f": (
+        "artifacts/experiments/d2_full_d1c_lce/run_kaggle/v5_pairs/dataset_manifest.json",
+        "artifacts/experiments/d2_full_d1c_lce/run_kaggle/v5_pairs/frozen_train_manifest.jsonl",
+    ),
+    "train-full-bce": (
+        "artifacts/experiments/d2_full_d1c_lce/run_kaggle/grouped_bce_v5/checkpoint_manifest.json",
+        "artifacts/experiments/d2_full_d1c_lce/run_kaggle/grouped_bce_v5/final/adapter_config.json",
+    ),
+    "train-full-lce": (
+        "artifacts/experiments/d2_full_d1c_lce/run_kaggle/grouped_lce_v5/checkpoint_manifest.json",
+        "artifacts/experiments/d2_full_d1c_lce/run_kaggle/grouped_lce_v5/final/adapter_config.json",
+    ),
+    "mine-d1c-full": (
+        "artifacts/experiments/d2_full_d1c_lce/run_kaggle/d1c_lce_incumbent/run_manifest.json",
+        "artifacts/experiments/d2_full_d1c_lce/run_kaggle/d1c_lce_incumbent/selected_pairs.jsonl",
+    ),
+    "mine-d1c-mini": (
+        "artifacts/experiments/d2_full_d1c_lce/smoke_d1c_497/run_manifest.json",
+        "artifacts/experiments/d2_full_d1c_lce/smoke_d1c_497/selected_pairs.jsonl",
+    ),
+    "mine-d1c-multipart-smoke": (
+        "artifacts/experiments/d2_full_d1c_lce/smoke_d1c_497_multipart_120/run_manifest.json",
+        "artifacts/experiments/d2_full_d1c_lce/smoke_d1c_497_multipart_120/selected_pairs.jsonl",
+    ),
+    "train-full-d1c": (
+        "artifacts/experiments/d2_full_d1c_lce/run_kaggle/grouped_lce_d1c/checkpoint_manifest.json",
+        "artifacts/experiments/d2_full_d1c_lce/run_kaggle/grouped_lce_d1c/final/adapter_config.json",
+    ),
+    "eval-full-compare": (
+        "artifacts/experiments/d2_full_d1c_lce/run_kaggle/comparison/paired_metrics.json",
+    ),
+    "eval-full-bce": (
+        "artifacts/experiments/d2_full_d1c_lce/run_kaggle/comparison/eval_bce.json",
+    ),
+    "eval-full-lce": (
+        "artifacts/experiments/d2_full_d1c_lce/run_kaggle/comparison/eval_lce.json",
+    ),
 
     "retrieve-candidates": ("artifacts/candidates_top40.jsonl",),
     "score-zeroshot": ("artifacts/reranker_scores.jsonl",),
@@ -943,13 +1222,39 @@ _EXCLUDE_DIRS = {
 }
 
 
+def _source_files() -> list[Path]:
+    """Mọi file thuộc bundle kernel, đã sort theo posix path (deterministic).
+
+    Prune sớm thư mục loại trừ trong lúc walk — `ROOT.rglob("*")` quét cả
+    `.venv` (GBs, chục nghìn file) mỗi lần pack/mtime-check.
+    Tập file trả về đồng nhất với `_is_source_file` (vẫn là filter cuối).
+    """
+    collected: list[Path] = []
+    stack = [ROOT]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = sorted(current.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_dir() and not entry.is_symlink():
+                if entry.name in _EXCLUDE_DIRS:
+                    continue
+                stack.append(entry)
+            elif _is_source_file(entry):
+                collected.append(entry)
+    return sorted(collected, key=lambda p: p.relative_to(ROOT).as_posix())
+
+
 def _collect_source_mtime() -> float:
     """Trả về mtime lớn nhất của source files. 0.0 nếu không có file nào."""
     latest = 0.0
-    for path in ROOT.rglob("*"):
-        if not _is_source_file(path):
+    for path in _source_files():
+        try:
+            latest = max(latest, path.stat().st_mtime)
+        except OSError:
             continue
-        latest = max(latest, path.stat().st_mtime)
     return latest
 
 
@@ -974,12 +1279,15 @@ def pack_source() -> str:
         if latest_mtime <= _PACK_SOURCE_MTIME or latest_mtime == 0:
             return _PACK_SOURCE_CACHE
     buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
-        for path in sorted(ROOT.rglob("*")):
-            if not _is_source_file(path):
-                continue
+    # compresslevel=9 + gzip mtime=0: decoder-transparent (kernel giải bằng
+    # gzip/zipfile chuẩn), thu payload text và cho artifact byte-ổn định
+    # giữa các lần pack (tiện hash/version). Thứ tự file đã sort.
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+        for path in _source_files():
             archive.write(path, path.relative_to(ROOT).as_posix())
-    result = base64.b64encode(gzip.compress(buffer.getvalue(), compresslevel=1)).decode("ascii")
+    result = base64.b64encode(
+        gzip.compress(buffer.getvalue(), compresslevel=9, mtime=0)
+    ).decode("ascii")
     _PACK_SOURCE_CACHE = result
     _PACK_SOURCE_MTIME = _collect_source_mtime()
     return result
@@ -1023,6 +1331,15 @@ def render_script(
     for placeholder, value in replacements.items():
         if placeholder not in source:
             die(f"Thiếu placeholder {placeholder} trong {RUNTIME.name}")
+        # Fail-fast đúng 1 occurrence: replace-all từng nhúng payload 512KB
+        # 2 lần vì docstring nhắc lại __B64_ZIP__ (22/09: staged 1.070.927
+        # bytes > giới hạn Kaggle → SaveKernel HTTP 400).
+        if source.count(placeholder) != 1:
+            die(
+                f"Placeholder {placeholder} xuất hiện "
+                f"{source.count(placeholder)} lần trong {RUNTIME.name} "
+                f"(cần đúng 1) — xóa mọi đề cập trong comment/docstring trước"
+            )
         source = source.replace(placeholder, value)
     return source
 
@@ -1049,6 +1366,43 @@ def write_metadata(use_gpu: bool, mounts: list[str]) -> None:
     )
 
 
+def staged_kernel_size() -> int:
+    """Tổng bytes mọi file trong KERNEL_DIR — đúng cái `kaggle kernels push` upload."""
+    return sum(path.stat().st_size for path in KERNEL_DIR.rglob("*") if path.is_file())
+
+
+def check_kernel_size() -> int:
+    """Preflight kích thước source trước khi gọi Kaggle API.
+
+    Trả về tổng bytes staged. Vượt KERNEL_SOURCE_LIMIT_BYTES thì die loud
+    (thay vì nhận HTTP 400 mù mờ từ SaveKernel); vượt WARN thì warning.
+    """
+    size = staged_kernel_size()
+    if size > KERNEL_SOURCE_LIMIT_BYTES:
+        die(
+            f"Kernel source {size:,} bytes vượt giới hạn Kaggle "
+            f"{KERNEL_SOURCE_LIMIT_BYTES:,} bytes — push sẽ rớt SaveKernel "
+            f"HTTP 400. Nguyên nhân thường: payload nhúng trùng "
+            f"(placeholder xuất hiện >1 lần trong kaggle_runtime.py) hoặc "
+            f"source phình. Kiểm tra: đếm occurrence placeholder, audit "
+            f"pack_source (zip→gzip→base64), tách bớt file khỏi bundle."
+        )
+    if size > KERNEL_SOURCE_WARN_BYTES:
+        logger.warning(
+            "Kernel source %s bytes vượt ngưỡng cảnh báo %s bytes (giới hạn %s)",
+            f"{size:,}",
+            f"{KERNEL_SOURCE_WARN_BYTES:,}",
+            f"{KERNEL_SOURCE_LIMIT_BYTES:,}",
+        )
+    else:
+        logger.info(
+            "Kernel source %s bytes (giới hạn %s)",
+            f"{size:,}",
+            f"{KERNEL_SOURCE_LIMIT_BYTES:,}",
+        )
+    return size
+
+
 def push_kernel(
     module: str,
     args: str,
@@ -1064,6 +1418,7 @@ def push_kernel(
         encoding="utf-8",
     )
     write_metadata(use_gpu, mounts)
+    check_kernel_size()
     logger.info(
         "→ Push kernel '%s/%s' (mounts: %s, gpu=%s)...",
         username(),
@@ -1100,6 +1455,8 @@ def _check_mounts(mounts: list[str], allow_missing: set[str] | None = None) -> s
     — Kaggle reject kernel push nếu source trỏ dataset không tồn tại).
     """
     allow_missing = allow_missing or set()
+    if not mounts:
+        return set()
     missing: set[str] = set()
     from concurrent.futures import ThreadPoolExecutor, TimeoutError, as_completed
     with ThreadPoolExecutor(max_workers=min(len(mounts), 5)) as pool:
@@ -1475,14 +1832,39 @@ def cmd_run(step: str, *argv: str) -> None:
     finish_run(step, status)
 
 
+def _print_chain_plan(chain_name: str, steps: list[str]) -> None:
+    """In execution plan của chain mà không chạm tới Kaggle API/state.
+
+    Mỗi dòng ghi rõ input datasets, output dataset, GPU và REQUIRED_OUTPUTS
+    để kiểm chứng dependency graph trước khi chạy thật.
+    """
+    print(f"Chain '{chain_name}': {len(steps)} steps")
+    for position, step in enumerate(steps, start=1):
+        _module, args, _timeout_h, use_gpu, mounts, push_dataset = STEPS[step]
+        push = push_dataset if push_dataset else "-"
+        slug = DATASETS[push_dataset][0] if push_dataset and push_dataset in DATASETS else "-"
+        required = REQUIRED_OUTPUTS.get(step, ())
+        print(f"[{position}/{len(steps)}] {step}")
+        print(f"  pseudo: {args.split()[0]} | gpu={'2xT4' if use_gpu else 'cpu'}")
+        print(f"  mounts: {', '.join(mounts) if mounts else '-'}")
+        print(f"  push: {push} (slug: {slug})")
+        print(f"  required_outputs: {', '.join(required) if required else '-'}")
+    print("Handoff: kernel N (collect outputs → push dataset, chờ ready) "
+          "→ tự push kernel N+1 với mounts đã resolve. "
+          "Chỉ cần `push-dataset data` một lần trước chain.")
+
+
 def cmd_run_chain(*argv: str) -> None:
     """Chạy chain kernels — mỗi kernel tự push kernel tiếp theo sau khi xong.
 
-    Usage: run-chain [--chain NAME] [--from STEP] [--to STEP]
+    Usage: run-chain [--chain NAME] [--from STEP] [--to STEP] [--dry-run]
+    --dry-run chỉ in execution plan (stages, mounts, push datasets, GPU,
+    REQUIRED_OUTPUTS), không gọi Kaggle API, không push kernel, không ghi state.
     """
     chain_name = "chain"
     chain_from = None
     chain_to = None
+    dry_run = False
     i = 0
     while i < len(argv):
         if argv[i] == "--chain" and i + 1 < len(argv):
@@ -1494,8 +1876,11 @@ def cmd_run_chain(*argv: str) -> None:
         elif argv[i] == "--to" and i + 1 < len(argv):
             chain_to = argv[i + 1]
             i += 2
+        elif argv[i] == "--dry-run":
+            dry_run = True
+            i += 1
         else:
-            die(f"run-chain arg không hợp lệ: {argv[i]} (dùng --chain NAME --from STEP --to STEP)")
+            die(f"run-chain arg không hợp lệ: {argv[i]} (dùng --chain NAME --from STEP --to STEP [--dry-run])")
     chain = chain_steps(chain_name)
     start_name = chain_from or chain[0]
     end_name = chain_to or chain[-1]
@@ -1511,6 +1896,10 @@ def cmd_run_chain(*argv: str) -> None:
         die(f"Step '{start_name}' (idx={start_idx}) đứng sau '{end_name}' (idx={end_idx}) — --from phải đứng trước --to")
     steps = chain[start_idx:end_idx + 1]
     logger.info("Chain '%s': %d steps — %s", chain_name, len(steps), " → ".join(steps))
+
+    if dry_run:
+        _print_chain_plan(chain_name, steps)
+        return
 
     # Push kernel đầu tiên (fire-and-forget) — mỗi step tự resolve mounts/push
     # của nó khi tới lượt, nên không dùng union mounts/push ở đây.

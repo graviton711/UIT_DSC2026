@@ -30,7 +30,7 @@ from legal.retrieval.ranking import (
     stable_descending_ranks,
 )
 from legal.retrieval.rerank import _sigmoid
-from legal.utils.logging import log_progress
+from legal.utils.logging import log_progress, memory_extra
 from legal.utils.models import Document, Question
 from legal.utils.text import normalize_text
 
@@ -81,6 +81,27 @@ def canonical_json_bytes(value: Any) -> bytes:
 
 def sha256_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
+
+
+def sha256_canonical_stream(value: Any) -> str:
+    """SHA-256 trên cùng byte stream với :func:`canonical_json_bytes`.
+
+    Dùng ``JSONEncoder.iterencode`` với đúng tham số của ``canonical_json_bytes``
+    nên digest đồng nhất bit, nhưng peak memory O(chunk) thay vì O(toàn payload)
+    — tránh spike GB khi hash manifest retrieval ~6500 query.
+    """
+
+    encoder = json.JSONEncoder(
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    digest = hashlib.sha256()
+    for piece in encoder.iterencode(value):
+        digest.update(piece.encode("utf-8"))
+    digest.update(b"\n")
+    return digest.hexdigest()
 
 
 def sha256_file(path: str | Path) -> str:
@@ -350,10 +371,19 @@ def build_candidate_manifest(
         )
     source_questions = list(questions)
     filtered = filter_dev_before_calls(source_questions, dev_ids)
+    total_filtered = len(filtered)
+    retrieval_started = time.perf_counter()
+    logger.info(
+        "D1 retrieval candidates started: queries=%d (dev excluded=%d)",
+        total_filtered,
+        len(source_questions) - total_filtered,
+    )
     rows: list[dict[str, Any]] = []
-    for question in filtered:
+    for query_position, question in enumerate(filtered, start=1):
+        # candidate_provider đã build structures mới hoàn toàn mỗi lần gọi
+        # nên không cần deepcopy thêm (tiết kiệm ~2x transient mỗi query).
+        candidates = candidate_provider(question)
         qid = _query_id(question)
-        candidates = copy.deepcopy(candidate_provider(question))
         document_ids = [str(row["candidate_document_id"]) for row in candidates]
         if len(candidates) != candidate_k or len(set(document_ids)) != candidate_k:
             raise ValueError(f"{qid}: candidate window phải có đúng {candidate_k} docs unique")
@@ -379,6 +409,15 @@ def build_candidate_manifest(
                 "candidates": candidates,
             }
         )
+        if query_position == 1 or query_position % 50 == 0 or query_position == total_filtered:
+            log_progress(
+                logger,
+                "D1 retrieval candidates",
+                query_position,
+                total_filtered,
+                retrieval_started,
+                extra=f"query_id={qid}, {memory_extra()}",
+            )
     query_ids = [row["query_id"] for row in rows]
     if len(set(query_ids)) != len(query_ids):
         raise ValueError("Candidate manifest có query ID trùng")
@@ -386,7 +425,9 @@ def build_candidate_manifest(
         raise AssertionError("Dev leakage trong candidate manifest")
 
     complete_provenance = dict(provenance)
-    payload_hash = sha256_bytes(canonical_json_bytes(rows))
+    # Hash streaming: cùng digest với canonical_json_bytes nhưng không
+    # materialize toàn bộ JSON string (~GB) trong RAM.
+    payload_hash = sha256_canonical_stream(rows)
     complete_provenance["candidate_cache_sha256"] = payload_hash
     validate_provenance(complete_provenance)
     for query in rows:
@@ -441,8 +482,8 @@ def rebind_candidate_manifest_provenance(
         for candidate in query.get("candidates", []):
             candidate.pop("hashes", None)
     complete = dict(provenance)
-    complete["candidate_cache_sha256"] = sha256_bytes(
-        canonical_json_bytes(rebound.get("queries", []))
+    complete["candidate_cache_sha256"] = sha256_canonical_stream(
+        rebound.get("queries", [])
     )
     validate_provenance(complete)
     rebound["provenance"] = complete
@@ -574,6 +615,105 @@ def build_d0_pair_rows(
     return rows, eligible_ids, stats
 
 
+def score_one_query(
+    query: Mapping[str, Any],
+    scorer: RawChunkScorer,
+    *,
+    retrieval_blend: float = 0.25,
+    reranker_fusion: str = "weighted",
+    rrf_k: float = 60.0,
+    candidate_k: int = 40,
+) -> tuple[dict[str, Any], int]:
+    """Score một query row, trả về (scored_query_row, passage_count).
+
+    Body dùng chung cho cả path full-materialization
+    (:func:`score_candidate_manifest`) và path streaming — cùng bytes output.
+    """
+
+    flat_passages = [
+        str(chunk["chunk_text"])
+        for candidate in query["candidates"]
+        for chunk in candidate["chunks"]
+    ]
+    # Match serving: score the complete frozen candidate chunk window in one
+    # ordered stream, with batching owned by TransformerReranker.
+    flat_raw_logits = _raw_scores(scorer, str(query["query"]), flat_passages)
+    scored_candidates: list[dict[str, Any]] = []
+    offset = 0
+    for source_candidate in query["candidates"]:
+        candidate = copy.deepcopy(source_candidate)
+        chunk_count = len(candidate["chunks"])
+        raw_logits = flat_raw_logits[offset : offset + chunk_count]
+        offset += chunk_count
+        sigmoid_scores = _sigmoid(raw_logits)
+        for chunk, raw_logit, sigmoid_score in zip(
+            candidate["chunks"], raw_logits, sigmoid_scores
+        ):
+            chunk["raw_logit"] = float(raw_logit)
+            chunk["sigmoid_score"] = float(sigmoid_score)
+        argmax = int(np.argmax(raw_logits))
+        max_chunk = candidate["chunks"][argmax]
+        candidate["maxp_argmax_chunk_id"] = max_chunk["chunk_id"]
+        candidate["maxp_argmax_chunk_text_sha256"] = max_chunk["chunk_text_sha256"]
+        candidate["maxp_raw_logit"] = float(raw_logits[argmax])
+        candidate["maxp_sigmoid_score"] = float(sigmoid_scores[argmax])
+        scored_candidates.append(candidate)
+    if offset != len(flat_raw_logits):
+        raise AssertionError("D1 flat chunk-score offsets không khớp manifest")
+    maxp_scores = np.asarray(
+        [candidate["maxp_sigmoid_score"] for candidate in scored_candidates],
+        dtype=np.float32,
+    )
+    retrieval_scores = np.asarray(
+        [candidate["rrf_score"] for candidate in scored_candidates],
+        dtype=np.float32,
+    )
+    if reranker_fusion == "rrf":
+        serving_scores = rrf_fuse(maxp_scores, retrieval_scores, k=rrf_k)
+    else:
+        serving_scores = blend_reranker_scores(
+            maxp_scores, retrieval_scores, retrieval_blend
+        )
+    for candidate, serving_score in zip(scored_candidates, serving_scores):
+        candidate["serving_score"] = float(serving_score)
+    serving_ranks = stable_descending_ranks(serving_scores)
+    for candidate, rank in zip(scored_candidates, serving_ranks):
+        candidate["candidate_pre_ltr_rank"] = int(rank)
+    gold_ids = {str(value) for value in query["all_gold_document_ids"]}
+    positive = _best_positive(scored_candidates, gold_ids)
+    gold_candidates = [
+        candidate
+        for candidate in scored_candidates
+        if candidate["candidate_document_id"] in gold_ids
+    ]
+    if positive is None:
+        eligible = False
+        ineligible_reason = f"gold_not_in_frozen_top{candidate_k}"
+        best_gold = None
+    else:
+        eligible = True
+        ineligible_reason = None
+        best_gold_candidate = max(
+            gold_candidates,
+            key=lambda row: (row["maxp_raw_logit"], -row["hybrid_rank"]),
+        )
+        best_gold = {
+            "document_id": best_gold_candidate["candidate_document_id"],
+            "raw_logit": best_gold_candidate["maxp_raw_logit"],
+        }
+    return (
+        {
+            **{key: copy.deepcopy(value) for key, value in query.items() if key != "candidates"},
+            "eligible_in_baseline": eligible,
+            "ineligible_reason": ineligible_reason,
+            "selected_positive": positive,
+            "best_gold": best_gold,
+            "candidates": scored_candidates,
+        },
+        len(flat_passages),
+    )
+
+
 def score_candidate_manifest(
     candidate_manifest: Mapping[str, Any],
     scorer: RawChunkScorer,
@@ -608,90 +748,16 @@ def score_candidate_manifest(
         int(candidate_manifest["chunk_k"]),
     )
     for query_index, query in enumerate(candidate_manifest["queries"], start=1):
-        flat_passages = [
-            str(chunk["chunk_text"])
-            for candidate in query["candidates"]
-            for chunk in candidate["chunks"]
-        ]
-        # Match serving: score the complete frozen candidate chunk window in one
-        # ordered stream, with batching owned by TransformerReranker.
-        flat_raw_logits = _raw_scores(scorer, str(query["query"]), flat_passages)
-        processed_passages += len(flat_passages)
-        scored_candidates: list[dict[str, Any]] = []
-        offset = 0
-        for source_candidate in query["candidates"]:
-            candidate = copy.deepcopy(source_candidate)
-            chunk_count = len(candidate["chunks"])
-            raw_logits = flat_raw_logits[offset : offset + chunk_count]
-            offset += chunk_count
-            sigmoid_scores = _sigmoid(raw_logits)
-            for chunk, raw_logit, sigmoid_score in zip(
-                candidate["chunks"], raw_logits, sigmoid_scores
-            ):
-                chunk["raw_logit"] = float(raw_logit)
-                chunk["sigmoid_score"] = float(sigmoid_score)
-            argmax = int(np.argmax(raw_logits))
-            max_chunk = candidate["chunks"][argmax]
-            candidate["maxp_argmax_chunk_id"] = max_chunk["chunk_id"]
-            candidate["maxp_argmax_chunk_text_sha256"] = max_chunk["chunk_text_sha256"]
-            candidate["maxp_raw_logit"] = float(raw_logits[argmax])
-            candidate["maxp_sigmoid_score"] = float(sigmoid_scores[argmax])
-            scored_candidates.append(candidate)
-        if offset != len(flat_raw_logits):
-            raise AssertionError("D1 flat chunk-score offsets không khớp manifest")
-        maxp_scores = np.asarray(
-            [candidate["maxp_sigmoid_score"] for candidate in scored_candidates],
-            dtype=np.float32,
+        scored_query, passage_count = score_one_query(
+            query,
+            scorer,
+            retrieval_blend=retrieval_blend,
+            reranker_fusion=reranker_fusion,
+            rrf_k=rrf_k,
+            candidate_k=int(candidate_manifest["candidate_k"]),
         )
-        retrieval_scores = np.asarray(
-            [candidate["rrf_score"] for candidate in scored_candidates],
-            dtype=np.float32,
-        )
-        if reranker_fusion == "rrf":
-            serving_scores = rrf_fuse(maxp_scores, retrieval_scores, k=rrf_k)
-        else:
-            serving_scores = blend_reranker_scores(
-                maxp_scores, retrieval_scores, retrieval_blend
-            )
-        for candidate, serving_score in zip(scored_candidates, serving_scores):
-            candidate["serving_score"] = float(serving_score)
-        serving_ranks = stable_descending_ranks(serving_scores)
-        for candidate, rank in zip(scored_candidates, serving_ranks):
-            candidate["candidate_pre_ltr_rank"] = int(rank)
-        gold_ids = {str(value) for value in query["all_gold_document_ids"]}
-        positive = _best_positive(scored_candidates, gold_ids)
-        gold_candidates = [
-            candidate
-            for candidate in scored_candidates
-            if candidate["candidate_document_id"] in gold_ids
-        ]
-        if positive is None:
-            eligible = False
-            ineligible_reason = (
-                f"gold_not_in_frozen_top{int(candidate_manifest['candidate_k'])}"
-            )
-            best_gold = None
-        else:
-            eligible = True
-            ineligible_reason = None
-            best_gold_candidate = max(
-                gold_candidates,
-                key=lambda row: (row["maxp_raw_logit"], -row["hybrid_rank"]),
-            )
-            best_gold = {
-                "document_id": best_gold_candidate["candidate_document_id"],
-                "raw_logit": best_gold_candidate["maxp_raw_logit"],
-            }
-        scored_queries.append(
-            {
-                **{key: copy.deepcopy(value) for key, value in query.items() if key != "candidates"},
-                "eligible_in_baseline": eligible,
-                "ineligible_reason": ineligible_reason,
-                "selected_positive": positive,
-                "best_gold": best_gold,
-                "candidates": scored_candidates,
-            }
-        )
+        processed_passages += passage_count
+        scored_queries.append(scored_query)
         if query_index == 1 or query_index % 10 == 0 or query_index == total_queries:
             log_progress(
                 logger,
@@ -701,7 +767,8 @@ def score_candidate_manifest(
                 started,
                 extra=(
                     f"query_id={query['query_id']}, "
-                    f"passages={processed_passages}/{total_passages}"
+                    f"passages={processed_passages}/{total_passages}, "
+                    f"{memory_extra()}"
                 ),
             )
     result = {
@@ -724,6 +791,33 @@ def score_candidate_manifest(
     return result
 
 
+def validate_scored_row(
+    query: Mapping[str, Any], *, candidate_k: int
+) -> None:
+    """Per-query checks của :func:`validate_scored_manifest` — dùng khi streaming."""
+
+    if query.get("dev_overlap") is not False:
+        raise ValueError(f"{query.get('query_id')}: dev overlap")
+    candidates = query.get("candidates", [])
+    if len(candidates) != candidate_k:
+        raise ValueError(
+            f"{query.get('query_id')}: scored window không đủ {candidate_k}"
+        )
+    ranks = sorted(int(row["candidate_pre_ltr_rank"]) for row in candidates)
+    if ranks != list(range(1, candidate_k + 1)):
+        raise ValueError(
+            f"{query.get('query_id')}: pre-LTR ranks không phải 1..{candidate_k}"
+        )
+    for candidate in candidates:
+        chunks = candidate.get("chunks", [])
+        if not 1 <= len(chunks) <= 5:
+            raise ValueError(f"{query.get('query_id')}: scored candidate cần 1..5 chunks")
+        raw = np.asarray([chunk["raw_logit"] for chunk in chunks], dtype=np.float32)
+        argmax = int(np.argmax(raw))
+        if candidate["maxp_argmax_chunk_id"] != chunks[argmax]["chunk_id"]:
+            raise ValueError(f"{query.get('query_id')}: MaxP argmax provenance sai")
+
+
 def validate_scored_manifest(manifest: Mapping[str, Any]) -> None:
     if manifest.get("schema_version") != D1_SCHEMA_VERSION:
         raise ValueError("Sai scored schema_version")
@@ -744,26 +838,7 @@ def validate_scored_manifest(manifest: Mapping[str, Any]) -> None:
     if int(manifest.get("chunk_k", -1)) != 5:
         raise ValueError("Scored manifest chunk_k phải bằng 5")
     for query in manifest.get("queries", []):
-        if query.get("dev_overlap") is not False:
-            raise ValueError(f"{query.get('query_id')}: dev overlap")
-        candidates = query.get("candidates", [])
-        if len(candidates) != candidate_k:
-            raise ValueError(
-                f"{query.get('query_id')}: scored window không đủ {candidate_k}"
-            )
-        ranks = sorted(int(row["candidate_pre_ltr_rank"]) for row in candidates)
-        if ranks != list(range(1, candidate_k + 1)):
-            raise ValueError(
-                f"{query.get('query_id')}: pre-LTR ranks không phải 1..{candidate_k}"
-            )
-        for candidate in candidates:
-            chunks = candidate.get("chunks", [])
-            if not 1 <= len(chunks) <= 5:
-                raise ValueError(f"{query.get('query_id')}: scored candidate cần 1..5 chunks")
-            raw = np.asarray([chunk["raw_logit"] for chunk in chunks], dtype=np.float32)
-            argmax = int(np.argmax(raw))
-            if candidate["maxp_argmax_chunk_id"] != chunks[argmax]["chunk_id"]:
-                raise ValueError(f"{query.get('query_id')}: MaxP argmax provenance sai")
+        validate_scored_row(query, candidate_k=candidate_k)
 
 
 def _guard_candidates(query: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -1018,6 +1093,34 @@ def _semi_hard_selection(
     )
 
 
+def select_one_query(
+    source_query: Mapping[str, Any],
+    *,
+    policy_version: str = D1_POLICY_P10,
+) -> dict[str, Any]:
+    """Select negatives cho một scored query row — dùng chung cho cả path
+    full-materialization (:func:`select_from_scored_manifest`) và streaming."""
+
+    query = copy.deepcopy(source_query)
+    guarded = _guard_candidates(query)
+    if not query.get("eligible_in_baseline"):
+        selected: list[dict[str, Any]] = []
+        ineligible_reason = query.get("ineligible_reason") or "baseline_ineligible"
+    elif policy_version == D1_POLICY_P10:
+        selected, ineligible_reason = _p10_selection(query)
+    elif policy_version == D1_POLICY_C:
+        selected, ineligible_reason = _conservative_selection(query)
+    else:
+        selected, ineligible_reason = _semi_hard_selection(query)
+    return {
+        **{key: copy.deepcopy(value) for key, value in query.items() if key != "candidates"},
+        "eligible": ineligible_reason is None,
+        "ineligible_reason": ineligible_reason,
+        "guarded_candidates": guarded,
+        "selected_negatives": selected,
+    }
+
+
 def select_from_scored_manifest(
     scored_manifest: Mapping[str, Any],
     *,
@@ -1032,25 +1135,8 @@ def select_from_scored_manifest(
         raise ValueError(f"Policy không hỗ trợ: {policy_version}")
     selected_queries: list[dict[str, Any]] = []
     for source_query in scored_manifest["queries"]:
-        query = copy.deepcopy(source_query)
-        guarded = _guard_candidates(query)
-        if not query.get("eligible_in_baseline"):
-            selected: list[dict[str, Any]] = []
-            ineligible_reason = query.get("ineligible_reason") or "baseline_ineligible"
-        elif policy_version == D1_POLICY_P10:
-            selected, ineligible_reason = _p10_selection(query)
-        elif policy_version == D1_POLICY_C:
-            selected, ineligible_reason = _conservative_selection(query)
-        else:
-            selected, ineligible_reason = _semi_hard_selection(query)
         selected_queries.append(
-            {
-                **{key: copy.deepcopy(value) for key, value in query.items() if key != "candidates"},
-                "eligible": ineligible_reason is None,
-                "ineligible_reason": ineligible_reason,
-                "guarded_candidates": guarded,
-                "selected_negatives": selected,
-            }
+            select_one_query(source_query, policy_version=policy_version)
         )
     result = {
         "schema_version": D1_SCHEMA_VERSION,
@@ -1067,6 +1153,31 @@ def select_from_scored_manifest(
     return result
 
 
+def validate_selection_row(query: Mapping[str, Any]) -> None:
+    """Per-query checks của :func:`validate_selection_manifest` — dùng khi streaming."""
+
+    selected = query.get("selected_negatives", [])
+    if not query.get("eligible"):
+        if selected:
+            raise ValueError(f"{query.get('query_id')}: ineligible nhưng có selection")
+        return
+    if len(selected) != 5:
+        raise ValueError(f"{query.get('query_id')}: D1 cần đúng 5 negatives")
+    document_ids = [str(row["candidate_document_id"]) for row in selected]
+    if len(set(document_ids)) != 5:
+        raise ValueError(f"{query.get('query_id')}: selected docs không unique")
+    gold_ids = {str(value) for value in query["all_gold_document_ids"]}
+    if gold_ids & set(document_ids):
+        raise ValueError(f"{query.get('query_id')}: selected known positive")
+    for expected_index, row in enumerate(selected, start=1):
+        if int(row["selection_index"]) != expected_index:
+            raise ValueError(f"{query.get('query_id')}: selection order sai")
+        if row.get("guard_status") != "safe":
+            raise ValueError(f"{query.get('query_id')}: selected guard violation")
+        if row["training_chunk_id"] != row["maxp_argmax_chunk_id"]:
+            raise ValueError(f"{query.get('query_id')}: passage không phải MaxP argmax")
+
+
 def validate_selection_manifest(manifest: Mapping[str, Any]) -> None:
     if manifest.get("schema_version") != D1_SCHEMA_VERSION:
         raise ValueError("Sai selection schema_version")
@@ -1079,26 +1190,66 @@ def validate_selection_manifest(manifest: Mapping[str, Any]) -> None:
     validate_provenance(manifest.get("provenance", {}))
     _validate_hash(manifest.get("source_scored_manifest_sha256"), "candidate_cache_sha256")
     for query in manifest.get("queries", []):
-        selected = query.get("selected_negatives", [])
-        if not query.get("eligible"):
-            if selected:
-                raise ValueError(f"{query.get('query_id')}: ineligible nhưng có selection")
-            continue
-        if len(selected) != 5:
-            raise ValueError(f"{query.get('query_id')}: D1 cần đúng 5 negatives")
-        document_ids = [str(row["candidate_document_id"]) for row in selected]
-        if len(set(document_ids)) != 5:
-            raise ValueError(f"{query.get('query_id')}: selected docs không unique")
-        gold_ids = {str(value) for value in query["all_gold_document_ids"]}
-        if gold_ids & set(document_ids):
-            raise ValueError(f"{query.get('query_id')}: selected known positive")
-        for expected_index, row in enumerate(selected, start=1):
-            if int(row["selection_index"]) != expected_index:
-                raise ValueError(f"{query.get('query_id')}: selection order sai")
-            if row.get("guard_status") != "safe":
-                raise ValueError(f"{query.get('query_id')}: selected guard violation")
-            if row["training_chunk_id"] != row["maxp_argmax_chunk_id"]:
-                raise ValueError(f"{query.get('query_id')}: passage không phải MaxP argmax")
+        validate_selection_row(query)
+
+
+def selection_query_to_pair_rows(
+    query: Mapping[str, Any],
+    *,
+    pair_contract: str = D1_PAIR_CONTRACT,
+    pair_policy_version: str,
+    seed: int = D1_SEED,
+    selection_hash: str,
+    provenance: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Materialize 6 pair rows cho một eligible selection query row.
+
+    Body dùng chung cho :func:`materialize_pair_rows` và pipeline streaming —
+    cùng keys, cùng thứ tự rows.
+    """
+
+    positive = query.get("selected_positive")
+    if not positive:
+        raise ValueError(f"{query.get('query_id')}: thiếu selected positive")
+    common = {
+        "question_id": query["query_id"],
+        "query": query["query"],
+        "pair_contract": pair_contract,
+        "pair_policy_version": pair_policy_version,
+        "seed": seed,
+        "selection_manifest_sha256": selection_hash,
+        "provenance": copy.deepcopy(provenance),
+    }
+    rows = [
+        {
+            **common,
+            "document_id": positive["document_id"],
+            "chunk_id": positive["chunk_id"],
+            "passage": positive["passage"],
+            "passage_sha256": positive["passage_sha256"],
+            "label": 1,
+            "retrieval_score": float(positive["sigmoid_score"]),
+            "selection_index": 0,
+            "selection_bucket": "positive_production_sparse_best",
+        }
+    ]
+    for negative in query["selected_negatives"]:
+        rows.append(
+            {
+                **common,
+                "document_id": negative["candidate_document_id"],
+                "chunk_id": negative["training_chunk_id"],
+                "passage": negative["training_passage"],
+                "passage_sha256": negative["training_passage_sha256"],
+                "maxp_argmax_chunk_id": negative["maxp_argmax_chunk_id"],
+                "label": 0,
+                "retrieval_score": float(negative["serving_score"]),
+                "maxp_raw_logit": float(negative["maxp_raw_logit"]),
+                "selection_index": int(negative["selection_index"]),
+                "selection_bucket": negative["selection_bucket"],
+            }
+        )
+    return rows
 
 
 def materialize_pair_rows(selection_manifest: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -1108,47 +1259,16 @@ def materialize_pair_rows(selection_manifest: Mapping[str, Any]) -> list[dict[st
     for query in selection_manifest["queries"]:
         if not query.get("eligible"):
             continue
-        positive = query.get("selected_positive")
-        if not positive:
-            raise ValueError(f"{query.get('query_id')}: thiếu selected positive")
-        common = {
-            "question_id": query["query_id"],
-            "query": query["query"],
-            "pair_contract": D1_PAIR_CONTRACT,
-            "pair_policy_version": selection_manifest["policy_version"],
-            "seed": D1_SEED,
-            "selection_manifest_sha256": selection_hash,
-            "provenance": copy.deepcopy(selection_manifest["provenance"]),
-        }
-        rows.append(
-            {
-                **common,
-                "document_id": positive["document_id"],
-                "chunk_id": positive["chunk_id"],
-                "passage": positive["passage"],
-                "passage_sha256": positive["passage_sha256"],
-                "label": 1,
-                "retrieval_score": float(positive["sigmoid_score"]),
-                "selection_index": 0,
-                "selection_bucket": "positive_production_sparse_best",
-            }
-        )
-        for negative in query["selected_negatives"]:
-            rows.append(
-                {
-                    **common,
-                    "document_id": negative["candidate_document_id"],
-                    "chunk_id": negative["training_chunk_id"],
-                    "passage": negative["training_passage"],
-                    "passage_sha256": negative["training_passage_sha256"],
-                    "maxp_argmax_chunk_id": negative["maxp_argmax_chunk_id"],
-                    "label": 0,
-                    "retrieval_score": float(negative["serving_score"]),
-                    "maxp_raw_logit": float(negative["maxp_raw_logit"]),
-                    "selection_index": int(negative["selection_index"]),
-                    "selection_bucket": negative["selection_bucket"],
-                }
+        rows.extend(
+            selection_query_to_pair_rows(
+                query,
+                pair_contract=D1_PAIR_CONTRACT,
+                pair_policy_version=selection_manifest["policy_version"],
+                seed=D1_SEED,
+                selection_hash=selection_hash,
+                provenance=selection_manifest["provenance"],
             )
+        )
     validate_d1_pair_rows(rows)
     return rows
 
@@ -1164,38 +1284,50 @@ def replay_pair_jsonl(selection_manifest: Mapping[str, Any]) -> bytes:
     return pair_jsonl_bytes(selection_manifest)
 
 
+def validate_d1_pair_row(row: Mapping[str, Any]) -> None:
+    """Per-row checks của :func:`validate_d1_pair_rows` — dùng được khi streaming."""
+
+    if row.get("pair_contract") != D1_PAIR_CONTRACT:
+        raise ValueError("Pair thiếu/sai D1 contract")
+    if row.get("pair_policy_version") not in D1_POLICIES:
+        raise ValueError("Pair thiếu/sai policy version")
+    if int(row.get("seed", -1)) != D1_SEED:
+        raise ValueError("Pair sai seed")
+    _validate_hash(row.get("selection_manifest_sha256"), "candidate_cache_sha256")
+    validate_provenance(row.get("provenance", {}))
+    passage = str(row.get("passage", ""))
+    if sha256_bytes(passage.encode("utf-8")) != row.get("passage_sha256"):
+        raise ValueError("Pair passage hash mismatch")
+
+
+def validate_d1_pair_group(question_id: str, group: list[dict[str, Any]]) -> None:
+    """Per-group checks của :func:`validate_d1_pair_rows` — dùng được khi streaming."""
+
+    positives = [row for row in group if int(row["label"]) == 1]
+    negatives = [row for row in group if int(row["label"]) == 0]
+    if len(positives) != 1 or len(negatives) != 5 or len(group) != 6:
+        raise ValueError(f"{question_id}: D1 group phải đúng 1:5")
+    if [int(row["selection_index"]) for row in group] != list(range(6)):
+        raise ValueError(f"{question_id}: D1 row order phải là 0..5")
+    negative_ids = [str(row["document_id"]) for row in negatives]
+    if len(set(negative_ids)) != 5:
+        raise ValueError(f"{question_id}: negative document IDs trùng")
+    if positives[0]["document_id"] in set(negative_ids):
+        raise ValueError(f"{question_id}: positive document bị dùng làm negative")
+    for row in negatives:
+        if row.get("chunk_id") != row.get("maxp_argmax_chunk_id"):
+            raise ValueError(f"{question_id}: negative passage không phải MaxP argmax")
+
+
 def validate_d1_pair_rows(rows: list[dict[str, Any]]) -> None:
     if not rows:
         raise ValueError("D1 pairs rỗng")
     by_question: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
-        if row.get("pair_contract") != D1_PAIR_CONTRACT:
-            raise ValueError("Pair thiếu/sai D1 contract")
-        if row.get("pair_policy_version") not in D1_POLICIES:
-            raise ValueError("Pair thiếu/sai policy version")
-        if int(row.get("seed", -1)) != D1_SEED:
-            raise ValueError("Pair sai seed")
-        _validate_hash(row.get("selection_manifest_sha256"), "candidate_cache_sha256")
-        validate_provenance(row.get("provenance", {}))
-        passage = str(row.get("passage", ""))
-        if sha256_bytes(passage.encode("utf-8")) != row.get("passage_sha256"):
-            raise ValueError("Pair passage hash mismatch")
+        validate_d1_pair_row(row)
         by_question.setdefault(str(row["question_id"]), []).append(row)
     for question_id, group in by_question.items():
-        positives = [row for row in group if int(row["label"]) == 1]
-        negatives = [row for row in group if int(row["label"]) == 0]
-        if len(positives) != 1 or len(negatives) != 5 or len(group) != 6:
-            raise ValueError(f"{question_id}: D1 group phải đúng 1:5")
-        if [int(row["selection_index"]) for row in group] != list(range(6)):
-            raise ValueError(f"{question_id}: D1 row order phải là 0..5")
-        negative_ids = [str(row["document_id"]) for row in negatives]
-        if len(set(negative_ids)) != 5:
-            raise ValueError(f"{question_id}: negative document IDs trùng")
-        if positives[0]["document_id"] in set(negative_ids):
-            raise ValueError(f"{question_id}: positive document bị dùng làm negative")
-        for row in negatives:
-            if row.get("chunk_id") != row.get("maxp_argmax_chunk_id"):
-                raise ValueError(f"{question_id}: negative passage không phải MaxP argmax")
+        validate_d1_pair_group(question_id, group)
 
 
 def build_hash_manifest(files: Mapping[str, bytes]) -> dict[str, dict[str, Any]]:

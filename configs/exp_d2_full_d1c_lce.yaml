@@ -1,0 +1,107 @@
+# Isolated V5-full D1-C experiment config — frozen copy of production values (do not edit production).
+# =====================================================================================
+# PRODUCTION — Task 1 LegalIR, toàn bộ chain reproduce dùng CHUNG file này.
+# (05/09: gộp 6 file ir_mine/index/train/preltr/ltr/champion — mỗi bước đọc đúng
+# section của mình, command nào cũng chỉ `--config configs/production.yaml`.)
+#
+# Bước → section đọc:
+#   mine-negatives    → data + retrieval (mặc định sparse-only; thêm
+#                       --use-dense-positive để dùng dense consensus) + training.pairs_path
+#   index-dense       → data + retrieval.dense
+#   train-transformer → training.* (LoRA full-v3, 1 epoch — 2-epoch overfit 13/09, revert)
+#   evaluate (dump)   → data.dev_questions + retrieval + reranker
+#                       + output.rankings_out
+#   train-ltr         → ltr.* (chỉ dùng khi chạy nhánh optional)
+#   predict/validate  → retrieval + reranker + output.*; LTR chỉ bật khi
+#                       command truyền explicit reranker.ltr_model override
+# =====================================================================================
+seed: 2026
+
+data:
+  documents: data/legalir/selected_contexts
+  train_questions: data/legalir/train.json        # mine trên FULL train.json 7.000 câu, thứ tự gốc (đúng protocol mine gốc 17/08); dev loại ở tầng pairs qua training.exclude_dev
+  dev_questions: data/legalir/dev_500.json        # gate + dump rankings + exclude_dev của mine
+  test_questions: data/legalir/private_test/private-official.json
+
+retrieval:
+  word_weight: 0.55
+  char_weight: 0.35
+  reference_weight: 0.10
+  metadata_weight: 0.10
+  word_ngram_range: [1, 2]
+  char_ngram_range: [3, 5]
+  chunking:
+    max_chars: 3500
+    overlap_chars: 250
+  max_word_features: 250000
+  max_char_features: 350000
+  candidate_k: 250         # pool first-stage toàn corpus (khác reranker.candidate_k=40 là head rerank)
+  dense:
+    enabled: true
+    model: AITeamVN/Vietnamese_Embedding_v2
+    weight: 0.4            # chỉ dùng khi fusion=weighted; fusion=rrf hiện tại BỎ QUA weight
+    batch_size: 64         # encode corpus (index step); query encode cùng giá trị — throughput knob
+    max_length: 1024
+    fusion: rrf            # rrf dùng hạng (k=60), weighted mới dùng dense.weight
+
+reranker:
+  type: transformer
+  model_path: artifacts/models/reranker-v5
+  candidate_k: 40
+  batch_size: 64
+  max_length: 2048
+  chunk_k: 5
+  chunk_selection: dense   # sparse|dense — chọn chunk/doc cho reranker. sparse: doc dense-only lấy 5 chunk đầu (header, không có đáp án) → rerank phá giá trị dense (74% miss 17/09). dense đã đo +0.6 dev (02/09)
+  retrieval_blend: 0.25
+  # Fusion tầng chấm: weighted (linear blend champion) | rrf (rank fusion
+  # rerank × combined — offline sweep 17/09: dev 0.9127 → 0.9353, +2.26).
+  # RRF dùng hạng nên bất biến thang đo; near_tie bị bỏ qua khi fusion=rrf.
+  fusion: rrf
+  rrf_k: 60
+  # near_tie: chỉ áp dụng khi `fusion=weighted` (linear blend champion).
+  # Khi `fusion=rrf` (default từ 19/09): RRF gộp near-tie bằng HẠNG → eps của
+  # near_tie vô nghĩa trên thang RRF (ranking.py warn và bỏ qua).
+  # Giữ cấu hình để rollback fusion=weighted + near_tie=dense (dev 0.9203).
+  near_tie:
+    rule: none        # none|dense — chỉ áp dụng khi fusion=weighted
+    eps: 0.05
+
+training:
+  pairs_path: artifacts/training_pairs_v3.jsonl    # output của mine-negatives, input của train
+  cap_pos: 1                                       # champion protocol 17/08: 1 positive đầu/câu theo thứ tự sample
+  cap_hard: 5                                      # 5 hard negative đầu/câu (không sort — giữ thứ tự window)
+  exclude_dev: true                                # loại 500 câu dev khỏi pairs (mine đủ để giữ rng stream)
+  output: artifacts/models/reranker-lora
+  base_model: BAAI/bge-reranker-v2-m3
+  epochs: 1.0
+  max_steps: 2351                               # cap champion 02/09 (≈1 epoch) — khóa số steps, chống drift khi pairs đổi
+  max_length: 2048
+  batch_size: 8
+  gradient_accumulation: 1
+  save_steps: 400
+  save_total_limit: 2
+  warmup_ratio: 0.1
+  weight_decay: 0.01
+  lr_scheduler_type: cosine
+  logging_steps: 10
+  gradient_checkpointing: true
+  pos_per_question: 1
+  neg_hard_per_question: 5
+  neg_random_per_question: 0
+
+# LTR được giữ lại như một combiner tùy chọn. Production rerank-only
+# không khai báo reranker.ltr_model, nên section này không tự thay đổi inference.
+ltr:
+  rankings: artifacts/rankings_dev_full.json
+  save_model: artifacts/ltr_rerank_cross_fullv3.txt
+  oof_out: artifacts/ltr_oof_orders.json
+  cross_variant: v3
+  folds: 5
+
+output:
+  rankings_out: artifacts/rankings_dev_full.json
+  # BTC chấm 0 nếu bất kỳ câu hỏi nào trả hơn 5 document_id.
+  top_k: 5
+  minimum_documents: 3
+  maximum_documents: 5
+  submission: submissions/ir/submission.zip

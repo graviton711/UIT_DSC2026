@@ -19,6 +19,7 @@ from legal.training.d1_self_mining import (
     build_candidate_manifest,
     make_serving_candidate_provider,
     pair_jsonl_bytes,
+    rebind_candidate_manifest_provenance,
     score_candidate_manifest,
     select_from_scored_manifest,
     sha256_file,
@@ -49,12 +50,27 @@ def _write_json(path: Path, value: object) -> None:
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def _write_json_stream(path: Path, value: object) -> None:
+    """Ghi JSON với cùng bytes như ``_write_json`` nhưng không materialize
+    toàn bộ string trong RAM (manifest GB-scale)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        json.dump(value, handle, ensure_ascii=False, indent=2)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="configs/production.yaml")
-    parser.add_argument("--incumbent", required=True)
+    parser.add_argument("--incumbent", required=True,
+                        help="Explicit incumbent checkpoint (grouped-BCE V5 or grouped-LCE V5 adapter dir)")
     parser.add_argument("--out", default="artifacts/training_pairs_d1c.jsonl")
     parser.add_argument("--manifest-dir", default="artifacts/d1c_self_mining")
+    parser.add_argument("--candidate-manifest", default=None,
+                        help="Reuse frozen D1 candidate_manifest.json (from a prior D1-C mining) "
+                             "to skip retrieval rebuild — required for future BCE-incumbent branch "
+                             "without rerunning retrieval")
+    parser.add_argument("--policy", default=D1_POLICY_SEMI_HARD,
+                        help="D1 selection policy (default D1-C-SH6-40-v1)")
     args = parser.parse_args()
 
     setup_logging()
@@ -121,26 +137,45 @@ def main() -> None:
     retrieval_config = json.loads(json.dumps(config))
     retrieval_config["reranker"]["type"] = "none"
     retrieval_config["reranker"].pop("ltr_model", None)
-    ranker = HybridRanker(
-        retrieval_config,
-        documents,
-        cache_dir=cache_dir,
-        reranker=None,
-    )
-    provider = make_serving_candidate_provider(ranker, documents)
-    candidates = build_candidate_manifest(
-        questions,
-        dev_ids,
-        provider,
-        provenance,
-    )
-    logger.info("D1-C candidate manifest: %d non-dev queries", candidates["query_count"])
+    if args.candidate_manifest:
+        frozen_path = project_path(config, args.candidate_manifest)
+        if not frozen_path.is_file():
+            raise FileNotFoundError(f"Frozen candidate manifest thiếu: {frozen_path}")
+        frozen = json.loads(frozen_path.read_text(encoding="utf-8"))
+        candidates = rebind_candidate_manifest_provenance(frozen, provenance)
+        logger.info("D1-C reuse frozen candidates: %d queries <- %s",
+                    candidates["query_count"], frozen_path)
+    else:
+        ranker = HybridRanker(
+            retrieval_config,
+            documents,
+            cache_dir=cache_dir,
+            reranker=None,
+        )
+        provider = make_serving_candidate_provider(ranker, documents)
+        candidates = build_candidate_manifest(
+            questions,
+            dev_ids,
+            provider,
+            provenance,
+        )
+        logger.info("D1-C candidate manifest: %d non-dev queries", candidates["query_count"])
 
     scorer = TransformerReranker(
         incumbent,
         batch_size=int(config["reranker"].get("batch_size", 16)),
         max_length=int(config["reranker"].get("max_length", 2048)),
     )
+    manifest_dir = project_path(config, args.manifest_dir)
+    if manifest_dir.exists():
+        raise FileExistsError(f"D1-C manifest dir đã tồn tại, không ghi đè: {manifest_dir}")
+    manifest_dir.mkdir(parents=True, exist_ok=False)
+    # Ghi candidate manifest NGAY sau retrieval: vừa cho phép resume qua
+    # --candidate-manifest nếu scoring fail, vừa checkpoint tiến độ.
+    # scored_manifest giữ deepcopy riêng nên xóa bản gốc để giảm peak RAM
+    # (candidate + scored + selection đồng thời là điểm OOM chính ở full scale).
+    _write_json_stream(manifest_dir / "candidate_manifest.json", candidates)
+    logger.info("D1-C candidate manifest đã ghi: %s", manifest_dir / "candidate_manifest.json")
     scored = score_candidate_manifest(
         candidates,
         scorer,
@@ -149,24 +184,25 @@ def main() -> None:
         rrf_k=float(config["reranker"].get("rrf_k", 60.0)),
         progress_label="D1-C full incumbent MaxP scoring",
     )
+    del candidates
     selection = select_from_scored_manifest(
-        scored, policy_version=D1_POLICY_SEMI_HARD
+        scored, policy_version=args.policy
     )
     eligible = [row for row in selection["queries"] if row.get("eligible")]
     if not eligible:
         raise ValueError("D1-C không có query eligible")
     pair_bytes = pair_jsonl_bytes(selection)
     out_path = project_path(config, args.out)
+    if out_path.exists():
+        raise FileExistsError(f"D1-C output đã tồn tại, không ghi đè: {out_path}")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(pair_bytes)
 
-    manifest_dir = project_path(config, args.manifest_dir)
-    _write_json(manifest_dir / "candidate_manifest.json", candidates)
-    _write_json(manifest_dir / "scored_manifest.json", scored)
-    _write_json(manifest_dir / "selection_manifest.json", selection)
+    _write_json_stream(manifest_dir / "scored_manifest.json", scored)
+    _write_json_stream(manifest_dir / "selection_manifest.json", selection)
     report = {
         "seed": seed,
-        "policy": D1_POLICY_SEMI_HARD,
+        "policy": args.policy,
         "source_queries": len(selection["queries"]),
         "eligible_queries": len(eligible),
         "ineligible_queries": len(selection["queries"]) - len(eligible),
@@ -176,6 +212,7 @@ def main() -> None:
         "incumbent": str(incumbent),
         "incumbent_adapter_sha256": adapter_sha,
         "reranker_fusion": config["reranker"].get("fusion", "weighted"),
+        "reused_candidate_manifest": str(args.candidate_manifest) if args.candidate_manifest else None,
     }
     _write_json(manifest_dir / "run_manifest.json", report)
     logger.info("D1-C self-mining complete: %s", report)
