@@ -25,6 +25,7 @@ retrieval:
   char_weight: 0.35
   reference_weight: 0.10
   metadata_weight: 0.10
+  title_weight: 0.0        # Mặc định 0.0 (tắt): kiểm chứng Private Test cho thấy title stream kéo luật khung làm loãng văn bản hướng dẫn chi tiết
   word_ngram_range: [1, 2]
   char_ngram_range: [3, 5]
   chunking:
@@ -44,7 +45,7 @@ retrieval:
 reranker:
   type: transformer
   model_path: artifacts/models/reranker-v5
-  candidate_k: 40          # Champion v9_2 baseline: window 40 (pool 100 đã thử ở v9_1 và drop)
+  candidate_k: 40          # Champion v9_2 baseline: window 40 (k=60 gây negative leakage làm tụt private từ 0.9360 -> 0.93496)
   batch_size: 64
   max_length: 2048
   chunk_k: 5

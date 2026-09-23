@@ -130,3 +130,14 @@ def test_score_all_tai_dung_chunk_scores(tmp_path):
     np.testing.assert_array_equal(word, word0)
     np.testing.assert_array_equal(char, char0)
     np.testing.assert_array_equal(refs, refs0)
+
+
+def test_score_title_all_retrieves_exact_title_match(tmp_path):
+    lexical, documents = _tiny_lexical(tmp_path)
+    # Query exact title of doc 0
+    title_0 = documents[0].title
+    scores = lexical.score_title_all(title_0)
+    assert len(scores) == len(documents)
+    assert scores[0] == float(np.max(scores))
+    assert scores[0] > 0.0
+

@@ -128,6 +128,7 @@ class HybridRanker:
         started = time.perf_counter()
         word, char, references = self.lexical.score_all(query)
         metadata_scores = self.lexical.metadata_scores_all(query)
+        title_scores = self.lexical.score_title_all(query)
         dense = np.zeros(len(self.documents), dtype=np.float32)
         if dense_scores is not None:
             # Batch cross-question tính sẵn (score_all_batch) — cùng hợp đồng
@@ -141,16 +142,27 @@ class HybridRanker:
             + float(retrieval_config.get("reference_weight", 0.10)) * references
             + float(retrieval_config.get("metadata_weight", 0.10)) * metadata_scores
         )
+        title_weight = float(retrieval_config.get("title_weight", 0.0))
         if self.dense is not None:
             dense_config = retrieval_config.get("dense", {})
             fusion = str(dense_config.get("fusion", "weighted"))
             if fusion == "rrf":
-                combined = rrf_fuse(sparse_combined, dense)
+                if title_weight > 0.0:
+                    combined = rrf_fuse(
+                        sparse_combined, dense, title_scores, weights=[1.0, 1.0, title_weight]
+                    )
+                else:
+                    combined = rrf_fuse(sparse_combined, dense)
             else:
                 dense_weight = float(dense_config.get("weight", 0.7))
                 combined = (1.0 - dense_weight) * _minmax(sparse_combined) + dense_weight * _minmax(dense)
+                if title_weight > 0.0:
+                    combined += title_weight * title_scores
         else:
-            combined = sparse_combined
+            if title_weight > 0.0:
+                combined = rrf_fuse(sparse_combined, title_scores, weights=[1.0, title_weight])
+            else:
+                combined = sparse_combined
         self._stage_times["score_all"] = time.perf_counter() - started
         return combined, word + char, dense, references, metadata_scores
 

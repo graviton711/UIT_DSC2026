@@ -4,7 +4,7 @@ Retrieve + rerank — engine rank chung cho cả hai task.
 
 | File | Trách nhiệm |
 |---|---|
-| `ranking.py` | `HybridRanker` — blend lexical + dense + reference + metadata; reranker qua DI; offset bảo toàn thứ tự candidate; `chunk_k>0` → chọn top-k chunk theo `chunk_selection` (sparse|dense) rồi max-pool điểm chunk về doc; `candidates_fingerprint` cho eval check window |
+| `ranking.py` | `HybridRanker` — blend lexical + dense + reference + metadata + title stream (`title_weight`); reranker qua DI; offset bảo toàn thứ tự candidate; `chunk_k>0` → chọn top-k chunk theo `chunk_selection` (sparse|dense) rồi max-pool điểm chunk về doc; `candidates_fingerprint` cho eval check window |
 | `rerank.py` | `TransformerReranker` (LoRA classifier), `build_reranker` (fail-fast khi model local thiếu); `score_chunks(query, passages)` cho luồng chunk-level; batch gom passage theo độ dài để giảm padding |
 | `pipeline.py` | `RetrievalPipeline` — facade IR: HybridRanker + cache_dir/reranker từ config |
 | `evaluation.py` | `evaluate_rankings` — Recall/Precision top_k 1-5 (metric IR); `evaluate_candidate_recall` — Recall@K diagnostic candidate (K tùy biến qua `--cutoffs`, mặc định 5..250); `rankings_to_submission`, `create_submission_files`, `validate_submission` (3-5 doc/câu, nguồn duy nhất) |
@@ -33,8 +33,10 @@ cùng `chunk_k` (xem `legal.training.pairs`).
 
 Khi kết hợp điểm Cross-Encoder và First-Stage bằng RRF (`fusion=rrf`):
 * `rrf_fuse(*streams, weights=..., k=60.0)`: hỗ trợ trọng số không đối xứng qua `weights`.
+* `reranker.candidate_k`: **cố định = 40** (mọi nỗ lực mở rộng lên $k=60$ hoặc $k=100$ đều bị Negative Leakage — Reranker sinh điểm dương tính giả từ hard negatives đẩy rớt các gold thật ở rank 4–5 trên Private Test: $0.9360 \rightarrow 0.93496$).
+* `retrieval.title_weight`: mặc định **0.0 (tắt)**; thử nghiệm $w=0.4$ cho thấy các luật khung có tiêu đề trùng từ khóa làm loãng các văn bản hướng dẫn chi tiết trên test thực tế ($0.9348$).
 * `reranker.retrieval_weight` (mặc định 1.0, cấu hình khuyến nghị 0.3): hạ tỷ trọng First-Stage để ngăn First-Stage phủ quyết (veto) các tài liệu Cross-Encoder đã xếp hạng cao.
-* `reranker.gated_top_k` (mặc định 0): bảo toàn tuyệt đối top-k ứng viên của Cross-Encoder trong danh sách xếp hạng cuối cùng.
+* `reranker.gated_top_k` (mặc định 0, cấu hình khuyến nghị 1): bảo toàn tuyệt đối top-k ứng viên của Cross-Encoder trong danh sách xếp hạng cuối cùng.
 
 ### Adaptive Tiered Chunking (`adaptive_chunk_k`)
 

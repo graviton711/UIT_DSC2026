@@ -227,6 +227,14 @@ class LexicalRetriever:
         self.bm25_vectorizer = None
         self.bm25_matrix = None
         self.bm25_avgdl: float | None = None
+        self.title_vectorizer = TfidfVectorizer(
+            lowercase=True,
+            ngram_range=(1, 2),
+            min_df=1,
+            sublinear_tf=True,
+            dtype=np.float32,
+        )
+        self.title_matrix = None
         self.chunk_document_indices: np.ndarray | None = None
         self.document_indices: dict[str, int] = {}
         self.reference_index: dict[str, dict[str, list[int]]] = {}
@@ -287,10 +295,23 @@ class LexicalRetriever:
             self.reference_index = cached["reference_index"]
             self.metadata_index = cached["metadata_index"]
             self.metadata_active = cached["metadata_active"]
+            self.title_vectorizer = cached.get("title_vectorizer")
+            self.title_matrix = cached.get("title_matrix")
+            if self.title_matrix is None:
+                title_texts = [normalize_text(document.title) for document in documents]
+                self.title_vectorizer = TfidfVectorizer(
+                    lowercase=True,
+                    ngram_range=(1, 2),
+                    min_df=1,
+                    sublinear_tf=True,
+                    dtype=np.float32,
+                )
+                self.title_matrix = self.title_vectorizer.fit_transform(title_texts).tocsc()
             logger.info(
-                "Đã nạp lexical index từ cache (word %s, char %s, mode %s)",
+                "Đã nạp lexical index từ cache (word %s, char %s, title %s, mode %s)",
                 self.word_matrix.shape,
                 self.char_matrix.shape,
+                self.title_matrix.shape,
                 self.word_scoring,
             )
             return self
@@ -316,6 +337,10 @@ class LexicalRetriever:
             self.char_matrix = self.char_vectorizer.fit_transform(texts).tocsc()
         char_features = len(self.char_vectorizer.get_feature_names_out())
         logger.info("Char matrix %s, %d features", self.char_matrix.shape, char_features)
+        with stage(logger, f"fit title TF-IDF ({len(documents)} docs)"):
+            title_texts = [normalize_text(document.title) for document in documents]
+            self.title_matrix = self.title_vectorizer.fit_transform(title_texts).tocsc()
+        logger.info("Title matrix %s, %d features", self.title_matrix.shape, len(self.title_vectorizer.get_feature_names_out()))
         with stage(logger, f"precompute legal references ({len(documents)} docs)"):
             document_refs = [
                 extract_references(document.searchable_text) for document in documents
@@ -354,6 +379,8 @@ class LexicalRetriever:
                         "bm25_avgdl": self.bm25_avgdl,
                         "bm25_k1": self.bm25_k1,
                         "bm25_b": self.bm25_b,
+                        "title_vectorizer": self.title_vectorizer,
+                        "title_matrix": self.title_matrix,
                         "reference_index": self.reference_index,
                         "metadata_index": self.metadata_index,
                         "metadata_active": self.metadata_active,
@@ -392,6 +419,14 @@ class LexicalRetriever:
         if not self.reference_index:
             raise RuntimeError("LexicalRetriever chưa được fit")
         return _reference_scores(query, self.reference_index, len(self.documents))
+
+    def score_title_all(self, query: str) -> np.ndarray:
+        """Điểm TF-IDF tiêu đề văn bản (title stream) cho toàn bộ documents."""
+        if self.title_matrix is None or self.title_vectorizer is None:
+            return np.zeros(len(self.documents), dtype=np.float32)
+        q_vec = self.title_vectorizer.transform([normalize_text(query)]).T.tocsc()
+        scores = np.asarray((self.title_matrix @ q_vec).toarray()).reshape(-1).astype(np.float32)
+        return _minmax(scores)
 
     def score_all(
         self,
