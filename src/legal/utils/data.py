@@ -201,10 +201,6 @@ def load_documents(path: str | Path) -> list[Document]:
         metadata = {**meta, **metadata}
         if not title:
             title = meta["title"]
-        if not content or (content.startswith("http") and len(content.splitlines()) <= 1):
-            slug_text = meta.get("title", "").replace("-", " ")
-            fallback_text = f"{title}\n{slug_text}".strip()
-            content = f"{fallback_text}\n{content}".strip() if content else fallback_text
         documents.append(Document(document_id, title, content, metadata))
     if len(documents) < 3:
         raise ValueError("Corpus phải có ít nhất 3 văn bản để tạo bài nộp hợp lệ")
